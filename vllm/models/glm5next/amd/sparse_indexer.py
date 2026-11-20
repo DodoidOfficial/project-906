@@ -755,10 +755,16 @@ class SparseAttnIndexerKpool(CustomOp):
             "AMD sparse_attn_indexer expects a single FP8 q_quant tensor"
         )
         if not rocm_aiter_ops.is_enabled():
-            raise RuntimeError(
-                "Sparse attention indexer ROCm path is only supported on AITER. "
-                "Please enable aiter with VLLM_ROCM_USE_AITER=1"
-            )
+            # gfx906 (CDNA1) has no AITER. The kpool>1 path below degrades to
+            # torch / in-tree Triton fallbacks (fp8_mqa_logits_torch,
+            # deep_select_topk) -- opt in via VLLM_GLM5NEXT_DSA_FORCE=1. The
+            # index_kpool<=1 path calls an AITER-only op and still can't run.
+            # See docs/gfx906/plan-glm5-dsa-gfx906.md.
+            if index_kpool <= 1 or not envs.VLLM_GLM5NEXT_DSA_FORCE:
+                raise RuntimeError(
+                    "Sparse attention indexer ROCm path is only supported on AITER. "
+                    "Please enable aiter with VLLM_ROCM_USE_AITER=1"
+                )
         if index_kpool <= 1:
             return torch.ops.vllm.rocm_aiter_sparse_attn_indexer(
                 hidden_states,

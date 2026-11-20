@@ -1581,6 +1581,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # CDNA3 -- gfx906); changes attention semantics, see
     # models/glm5next/common/attention.py::_dense_mla_requested.
     "VLLM_GLM5NEXT_DENSE_MLA": lambda: os.environ.get("VLLM_GLM5NEXT_DENSE_MLA", "0") == "1",
+    # Opt in to running GLM-5.3-Flash's REAL DSA sparse path on gfx906 (no
+    # AITER). The indexer's kpool>1 path degrades to torch / in-tree Triton
+    # fallbacks (fp8_mqa_logits_torch, deep_select_topk); without this the ROCm
+    # indexer raises. See models/glm5next/amd/sparse_indexer.py::forward_hip and
+    # docs/gfx906/plan-glm5-dsa-gfx906.md. SLOW (torch fallbacks) -- capability,
+    # not decode perf.
+    "VLLM_GLM5NEXT_DSA_FORCE": lambda: os.environ.get("VLLM_GLM5NEXT_DSA_FORCE", "0") == "1",
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
