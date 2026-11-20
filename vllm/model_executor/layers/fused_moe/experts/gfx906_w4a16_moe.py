@@ -288,7 +288,12 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         """
         if os.environ.get("VLLM_GFX906_MOE_G1V2", "")[:1] == "0":
             return False
-        if block_size_m != 1 or M != 1:
+        if block_size_m != 1:
+            # gemm1 v2 fires for the whole block_size_m==1 bucket (em<=32, i.e.
+            # M<=4 at topk=8 -- includes MTP-on M=3 verify). The v2 kernel's
+            # grid covers all em rows, so w1_out is fully direct-stored for any
+            # such M; the zero is redundant. C++ dispatch keys on the same
+            # (case 1 / output_topk==0) with no M check, so this stays in sync.
             return False
         if K != 4096 or N % 128 != 0 or (K // 8) % 32 != 0:
             return False
