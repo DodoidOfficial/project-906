@@ -19,11 +19,21 @@ def _has_tilelang_mhc() -> bool:
     if current_platform.is_cuda():
         return True
     if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx942
+        from vllm.platforms.rocm import on_gfx906, on_gfx942
 
         # TileLang MHC currently produces incorrect results on gfx942. Keep
         # gfx942 on the existing torch/triton fallbacks until that path is fixed.
-        return not on_gfx942()
+        if on_gfx942():
+            return False
+        # The TileLang mHC kernels are BF16-only by construction: every entry
+        # point asserts ``residual.dtype == torch.bfloat16`` and allocates its
+        # ``layer_input`` in BF16 (see kernels/mhc/tilelang.py). gfx906 has no
+        # BF16, so vLLM forces fp16 there ("this device has no native bfloat16
+        # support") and the kernel can never be handed a legal tensor -- it
+        # asserts before launching. Keep gfx906 on the dtype-generic torch
+        # reference (a fused gfx906 mHC kernel is the real fix).
+        if on_gfx906():
+            return False
     return False
 
 

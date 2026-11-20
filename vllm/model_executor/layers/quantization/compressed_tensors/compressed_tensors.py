@@ -1026,9 +1026,14 @@ class CompressedTensorsConfig(QuantizationConfig):
 
         """
         # TODO (@kylesayrs): support ignore module names with ct matching utils
-        if should_ignore_layer(
+        _hit = should_ignore_layer(
             layer_name, ignore=self.ignore, fused_mapping=self.packed_modules_mapping
-        ):
+        )
+        import os as _os
+        if _os.environ.get("GLM5_QDEBUG") and "45" in str(layer_name):
+            import sys as _sys
+            print(f"[qdebug] {layer_name!r} ignored={_hit}", file=_sys.stderr)
+        if _hit:
             return None
 
         # Will be empty for models with only sparsity

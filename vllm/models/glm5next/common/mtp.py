@@ -157,7 +157,12 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         """Gather the top-k index rows at ``slot_ids`` to the front of the buffer."""
         num_slots = slot_ids.numel()
         for mla_attn in self._mtp_mla_attns:
-            topk_indices_buffer = mla_attn.topk_indices_buffer
+            # Dense-MLA mode (VLLM_GLM5NEXT_DENSE_MLA=1, see
+            # common/attention.py::_dense_mla_requested) never builds a top-k
+            # buffer, so there is nothing to compact.
+            topk_indices_buffer = getattr(mla_attn, "topk_indices_buffer", None)
+            if topk_indices_buffer is None:
+                return
             assert topk_indices_buffer is not None
             topk_indices_buffer[:num_slots] = topk_indices_buffer[slot_ids]
 
@@ -319,6 +324,15 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         )
 
         params_dict = dict(self.named_parameters())
+        import os
+        if os.environ.get("GLM5_MTP_DEBUG"):
+            import sys
+            ks = [k for k in params_dict if "experts" in k]
+            print(f"[mtp-debug] expert params: {len(ks)}", file=sys.stderr)
+            for k in ks[:8]:
+                print(f"[mtp-debug]   {k}", file=sys.stderr)
+            for mapping in expert_params_mapping[:3]:
+                print(f"[mtp-debug]   mapping {mapping}", file=sys.stderr)
         loaded_params: set[str] = set()
         _pending_wk_fp8: dict = {}
         # GLM-5.3-Flash NoPE checkpoints omit the RoPE rows from

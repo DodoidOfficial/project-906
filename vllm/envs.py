@@ -1576,6 +1576,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_W8A16_INT8": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8", "0") == "1",
     # w8a16 int8 CUDA-byte-load GEMV
     "VLLM_GFX906_W8A16_INT8_CUDA": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8_CUDA", "0") == "1",
+    # GLM-5.3-Flash: serve its DSA layers as full attention. Needed on targets
+    # with no sparse-MLA backend (ROCm without AITER, i.e. anything below
+    # CDNA3 -- gfx906); changes attention semantics, see
+    # models/glm5next/common/attention.py::_dense_mla_requested.
+    "VLLM_GLM5NEXT_DENSE_MLA": lambda: os.environ.get("VLLM_GLM5NEXT_DENSE_MLA", "0") == "1",
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.
