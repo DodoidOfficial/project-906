@@ -597,6 +597,200 @@ void launch_moe_gemm_q4_v2(
           expert_zeros_stride, mul_topk_weight, output_topk, zero_offset);
 }
 
+// ---------------------------------------------------------------------------
+// M=1 gemm2 single-CTA-per-token (Change B, docs/gfx906/plan-moe-m1-zeros.md).
+// One CTA per OUTPUT token loops the token's `output_topk` expert slots, dequant
+//+GEMV each expert against that slot's activation row, accumulates the
+// topk-weighted partials in registers, and DIRECT-stores the reduced row once.
+// Removes output.zero_() (no cross-CTA atomics) and the 8-way CAS contention of
+// the v2 gemm2 tile. M=1 ONLY: dispatched when size_m==output_topk (single
+// token), so iterating tb=0..output_topk-1 covers exactly that token's experts
+// regardless of the expert-sort order. Opt-in via VLLM_GFX906_MOE_G2V3=1;
+// default OFF so it can never change a production run until validated.
+// ---------------------------------------------------------------------------
+
+template <int THREADS, int NPT, int SLICE>
+__global__ void __launch_bounds__(THREADS)
+    moe_gemm_q4_v3_kernel_gfx906(const half* __restrict__ a,
+                                 half* __restrict__ c,
+                                 const uint32_t* __restrict__ b_q_weight,
+                                 const half* __restrict__ b_scales,
+                                 const uint32_t* __restrict__ b_qzeros,
+                                 const float* __restrict__ topk_weights,
+                                 const int32_t* __restrict__ sorted_token_ids,
+                                 const int32_t* __restrict__ expert_ids,
+                                 const int32_t* __restrict__ num_tokens_post_padded,
+                                 const int size_m, const int size_n,
+                                 const int size_k, const int groups,
+                                 const int top_k,
+                                 const int expert_weight_stride,
+                                 const int expert_scales_stride,
+                                 const int expert_zeros_stride,
+                                 const bool mul_topk_w, const int output_topk,
+                                 const int zero_offset) {
+  static_assert(NPT == 2 || NPT == 4);
+  static_assert(SLICE % 32 == 0 && SLICE >= 64);
+  constexpr int NWAVES = THREADS / 64;
+  constexpr int BLOCK_COLS = 64 * NPT;
+  constexpr int LDS_PAD = 8;
+  const int t = threadIdx.x;
+  const int w = t / 64;
+  const int tl = t % 64;
+  const int token = blockIdx.x;              // output token (M=1: only 0)
+  const int offset_n = blockIdx.y * BLOCK_COLS;
+  const int n = offset_n + tl * NPT;
+  const int slice_k = size_k / NWAVES;
+  const int offset_k = w * slice_k;
+  const int end_k = min(offset_k + slice_k, size_k);
+
+  if (token * output_topk >= num_tokens_post_padded[0]) return;
+
+  __shared__ half block_a[NWAVES][SLICE + LDS_PAD];
+  __shared__ float partial[NWAVES][64][NPT];
+
+  const int groupsize = size_k / groups;
+  const int n_slots = output_topk;           // == num_tokens_post_padded[0]
+
+  float total[NPT];
+  #pragma unroll
+  for (int i = 0; i < NPT; ++i) total[i] = 0.0f;
+
+  for (int e = 0; e < n_slots; ++e) {
+    const int tb = token * top_k + e;        // M=1, top_k==1 -> tb == e
+    const int expert_id = expert_ids[tb];
+    const int32_t tok_id = sorted_token_ids[tb];
+    if (expert_id == -1) continue;
+    const int token_row = tok_id / (top_k > 0 ? top_k : 1);
+
+    // Load this slot's activation row (act_out[token_row]) into LDS, per wave.
+    #pragma unroll
+    for (int i = 0; i < SLICE / 64; ++i) {
+      int pos = tl + i * 64;
+      if (offset_k + pos < end_k) {
+        block_a[w][pos] = (token_row < size_m)
+                              ? a[(int64_t)token_row * size_k + offset_k + pos]
+                              : __float2half_rn(0.0f);
+      }
+    }
+    __syncthreads();
+
+    const uint32_t* expert_weights =
+        b_q_weight + (int64_t)expert_id * expert_weight_stride;
+    const half* expert_scales =
+        b_scales + (int64_t)expert_id * expert_scales_stride;
+    const uint32_t* expert_qzeros =
+        b_qzeros ? b_qzeros + (int64_t)expert_id * expert_zeros_stride : nullptr;
+
+    int group = offset_k / groupsize;
+    int nextgroup = (group + 1) * groupsize;
+    const uint32_t* b_ptr = expert_weights + (offset_k / 8) * size_n + n;
+
+    half2 z1z16_h[NPT][2], y1y16_h[NPT][2];
+    auto refresh_group = [&](int g) {
+      const half* sc_row = expert_scales + g * size_n;
+      int zeros[NPT];
+      if (b_qzeros == nullptr) {
+        #pragma unroll
+        for (int i = 0; i < NPT; ++i) zeros[i] = 8;
+      } else {
+        const uint32_t* qz_row = expert_qzeros + g * (size_n / 8);
+        uint32_t d = qz_row[n / 8] >> ((n & 0x07) * 4);
+        #pragma unroll
+        for (int i = 0; i < NPT; ++i) zeros[i] = (int)((d >> (4 * i)) & 0xF);
+      }
+      #pragma unroll
+      for (int i = 0; i < NPT; ++i) {
+        half scale = sc_row[n + i];
+        prep_zero_scale_fp16((uint32_t)(zeros[i] + zero_offset), scale,
+                             z1z16_h[i], y1y16_h[i]);
+      }
+    };
+    refresh_group(group);
+
+    float acc[NPT];
+    #pragma unroll
+    for (int i = 0; i < NPT; ++i) acc[i] = 0.0f;
+    int k = offset_k;
+    uint32_t b_w[4][NPT];
+    while (k < end_k) {
+      if (k == nextgroup) {
+        group++;
+        nextgroup += groupsize;
+        refresh_group(group);
+      }
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        if (NPT == 4) {
+          uint4 v = *(const uint4*)(b_ptr + j * size_n);
+          b_w[j][0] = v.x; b_w[j][1] = v.y; b_w[j][2] = v.z; b_w[j][3] = v.w;
+        } else {
+          uint2 v = *(const uint2*)(b_ptr + j * size_n);
+          b_w[j][0] = v.x; b_w[j][1] = v.y;
+        }
+      }
+      b_ptr += 4 * size_n;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        half2 dq[NPT][4];
+        #pragma unroll
+        for (int i = 0; i < NPT; ++i)
+          dequant_4bit_8_fp16(b_w[j][i], dq[i], z1z16_h[i], y1y16_h[i]);
+        const half* a_ptr =
+            reinterpret_cast<const half*>(&block_a[w][(k - offset_k) + 8 * j]);
+        #pragma unroll
+        for (int i = 0; i < NPT; ++i) acc[i] += dot22_8_f(dq[i], a_ptr);
+      }
+      k += 32;
+    }
+
+    // Cross-wave K reduction through LDS (same lane across waves).
+    #pragma unroll
+    for (int i = 0; i < NPT; ++i) partial[w][tl][i] = acc[i];
+    __syncthreads();
+    float tw = (mul_topk_w && topk_weights != nullptr) ? topk_weights[tok_id]
+                                                       : 1.0f;
+    #pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+      float r = 0.0f;
+      #pragma unroll
+      for (int ww = 0; ww < NWAVES; ++ww) r += partial[ww][tl][i];
+      total[i] += r * tw;
+    }
+    __syncthreads();   // before the next slot overwrites block_a / partial
+  }
+
+  if (w != 0) return;
+  half* out = c + (int64_t)token * size_n + n;
+  if (NPT == 4) {
+    *(half2*)out = __halves2half2(__float2half_rn(total[0]),
+                                  __float2half_rn(total[1]));
+    *(half2*)(out + 2) = __halves2half2(__float2half_rn(total[2]),
+                                        __float2half_rn(total[3]));
+  } else {
+    *(half2*)out = __halves2half2(__float2half_rn(total[0]),
+                                  __float2half_rn(total[1]));
+  }
+}
+
+template <int THREADS, int NPT, int SLICE>
+void launch_moe_gemm_q4_v3(
+    const half* a, half* c, const uint32_t* b_q_weight, const half* b_scales,
+    const uint32_t* b_qzeros, const float* topk_weights,
+    const int32_t* sorted_token_ids, const int32_t* expert_ids,
+    const int32_t* num_tokens_post_padded, int num_token_blocks, int size_m,
+    int size_n, int size_k, int groups, int top_k, int expert_weight_stride,
+    int expert_scales_stride, int expert_zeros_stride, bool mul_topk_weight,
+    int output_topk, int zero_offset, cudaStream_t stream) {
+  dim3 block(THREADS);
+  dim3 grid(num_token_blocks, (size_n + 64 * NPT - 1) / (64 * NPT));
+  moe_gemm_q4_v3_kernel_gfx906<THREADS, NPT, SLICE>
+      <<<grid, block, 0, stream>>>(
+          a, c, b_q_weight, b_scales, b_qzeros, topk_weights, sorted_token_ids,
+          expert_ids, num_tokens_post_padded, size_m, size_n, size_k, groups,
+          top_k, expert_weight_stride, expert_scales_stride, expert_zeros_stride,
+          mul_topk_weight, output_topk, zero_offset);
+}
+
 // N_PER_THREAD selection. BM < 8 keeps the original 4-column layout (decode
 // regime is latency-bound, not occupancy-bound). For BM >= 8 the default is
 // 2 columns/thread: ~half the accumulator/dequant register pressure,
@@ -677,6 +871,24 @@ void dispatch_moe_gemm_q4(
   // (Qwen3.5-35B-A3B, pp2048/tg256, graph): +2.72 % vs off; see
   // docs/gfx906/DEVLOG-moe-c2v.md "C2 combined TP=2 M=1 A/B".
   if (block_size_m == 1 && output_topk > 0 && size_m == output_topk) {
+    // Change B (docs/gfx906/plan-moe-m1-zeros.md): single-CTA-per-token gemm2.
+    // Opt-in (VLLM_GFX906_MOE_G2V3=1); default falls through to the v2/legacy
+    // path below. Removes output.zero_() + the 8-way CAS. Python apply() drops
+    // output.zero_() under the SAME predicate. Shape-gated to the SLICE=64 tile.
+    const char* g2v3_env = getenv("VLLM_GFX906_MOE_G2V3");
+    const bool g2_v3_shape_ok =
+        size_k % 256 == 0 && size_k <= 512 && size_n % 256 == 0 &&
+        groups > 0 && (size_k / groups) % 32 == 0 && (size_k / 8) % 32 == 0;
+    if (g2v3_env != nullptr && g2v3_env[0] == '1' && g2_v3_shape_ok) {
+      const int num_out_tokens = size_m / output_topk;   // 1 at M=1
+      moe_m1_dispatch_path.store(5);        // path 5: v3 single-token gemm2
+      launch_moe_gemm_q4_v3<512, 4, 64>(
+          a, c, b_q_weight, b_scales, b_qzeros, topk_weights, sorted_token_ids,
+          expert_ids, num_tokens_post_padded, num_out_tokens, size_m, size_n,
+          size_k, groups, top_k, expert_weight_stride, expert_scales_stride,
+          expert_zeros_stride, mul_topk_weight, output_topk, zero_offset, stream);
+      return;
+    }
     const bool v2_shape_ok =
         size_n % 256 == 0 && size_k % 256 == 0 && size_k <= 2048 &&
         groups > 0 && (size_k / groups) % 32 == 0;

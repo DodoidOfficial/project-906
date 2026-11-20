@@ -298,6 +298,35 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             return False
         return groups > 0 and (K // groups) % 32 == 0
 
+    def _gemm2_v3_direct_store(
+        self, M: int, N: int, K: int, block_size_m: int,
+        activation: "MoEActivation",
+    ) -> bool:
+        """True iff gemm2 dispatch takes the v3 single-CTA-per-token kernel
+        (path 5), i.e. `output` is fully direct-stored and needs no pre-zero.
+        MUST stay in sync with dispatch_moe_gemm_q4 in
+        csrc/rocm/moe_q_gemm_gfx906.cu. Default-safe: returns False (keeps the
+        zero) on any uncertainty. Opt-in only (VLLM_GFX906_MOE_G2V3=1).
+        """
+        if os.environ.get("VLLM_GFX906_MOE_G2V3", "")[:1] != "1":
+            return False
+        if block_size_m != 1 or M != 1:
+            return False
+        g2_k = self.adjust_N_for_activation(N, activation)  # gemm2 contraction
+        g2_n = K                                            # gemm2 output
+        if (
+            g2_k % 256 != 0
+            or g2_k > 512
+            or g2_n % 256 != 0
+            or (g2_k // 8) % 32 != 0
+        ):
+            return False
+        try:
+            groups2 = self.quant_config.w2_scale.size(1)
+        except (AttributeError, TypeError):
+            return False
+        return groups2 > 0 and (g2_k // groups2) % 32 == 0
+
     def apply(
         self,
         output: torch.Tensor,
@@ -409,7 +438,10 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         # --- gemm2: [M*topk, N/2] -> [M, K] (fused weight + reduce) ---
         # output may alias workspace13's storage (see workspace_shapes):
         # safe because the activation above has finished reading w1_out.
-        output.zero_()
+        # Skips the pre-zero when the v3 single-CTA-per-token gemm2 runs (it
+        # direct-stores the reduced row); see _gemm2_v3_direct_store.
+        if not self._gemm2_v3_direct_store(M, N, K, block_size_m, activation):
+            output.zero_()
         ops.moe_gptq_gemm_gfx906(
             act_out,
             output,
