@@ -728,6 +728,29 @@ void dispatch_moe_gemm_q4(
   switch (block_size_m) {
     case 1:
       if (output_topk == 0) {
+        // Change A (docs/gfx906/plan-moe-m1-zeros.md): gemm1 v2 direct-store
+        // for size_k==4096 (SLICE=512). The v2 kernel reduces K within the CTA
+        // via LDS and DIRECT-stores (no K-split atomics), so w1_out need not be
+        // pre-zeroed -- removing one memset launch per layer. Gated off by
+        // VLLM_GFX906_MOE_G1V2=0 (escape hatch / A/B); the Python apply() drops
+        // w1_out.zero_() under the IDENTICAL predicate (keep them in sync).
+        // Shape-gated: any other gemm1 shape falls through to legacy + zero.
+        const char* g1v2_env = getenv("VLLM_GFX906_MOE_G1V2");
+        const bool g1v2_enabled =
+            !(g1v2_env != nullptr && g1v2_env[0] == '0');
+        const bool g1_v2_shape_ok =
+            size_k == 4096 && size_n % 128 == 0 && (size_k / 8) % 32 == 0 &&
+            groups > 0 && (size_k / groups) % 32 == 0;
+        if (g1v2_enabled && g1_v2_shape_ok) {
+          moe_m1_dispatch_path.store(4);      // path 4: v2 gemm1 (SLICE=512)
+          launch_moe_gemm_q4_v2<512, 2, 512>(
+              a, c, b_q_weight, b_scales, b_qzeros, topk_weights,
+              sorted_token_ids, expert_ids, num_tokens_post_padded,
+              num_token_blocks, size_m, size_n, size_k, groups, top_k,
+              expert_weight_stride, expert_scales_stride, expert_zeros_stride,
+              mul_topk_weight, output_topk, zero_offset, stream);
+          return;
+        }
         // gemm1: <1,2> is the default since the C2 combined A/B; MOE_NPT=4
         // forces the legacy <1,4> tile.
         if (m1_npt4) {

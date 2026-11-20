@@ -275,6 +275,29 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         # The w2 kernel applies router weights and reduces over top-k itself.
         return TopKWeightAndReduceNoOP()
 
+    def _gemm1_v2_direct_store(
+        self, M: int, N: int, K: int, block_size_m: int
+    ) -> bool:
+        """True iff the C++ gemm1 dispatch takes the v2 direct-store kernel
+        (dispatch_moe_gemm_q4 path 4), i.e. w1_out is fully overwritten and
+        needs no pre-zero.
+
+        MUST stay in sync with dispatch_moe_gemm_q4 in
+        csrc/rocm/moe_q_gemm_gfx906.cu (case 1 / output_topk==0). Default-safe:
+        any uncertainty returns False so the zero is kept (correct, slower).
+        """
+        if os.environ.get("VLLM_GFX906_MOE_G1V2", "")[:1] == "0":
+            return False
+        if block_size_m != 1 or M != 1:
+            return False
+        if K != 4096 or N % 128 != 0 or (K // 8) % 32 != 0:
+            return False
+        try:
+            groups = self.quant_config.w1_scale.size(1)
+        except (AttributeError, TypeError):
+            return False
+        return groups > 0 and (K // groups) % 32 == 0
+
     def apply(
         self,
         output: torch.Tensor,
@@ -352,9 +375,14 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             w1_tw = empty_topk_w
             w2_tw = topk_weights.view(-1).float()
 
-        # --- gemm1: [M, K] -> [M*topk, N] (atomic into zeroed workspace) ---
+        # --- gemm1: [M, K] -> [M*topk, N] ---
+        # Skips the pre-zero when the v2 direct-store gemm1 kernel runs (it
+        # overwrites every w1_out cell once, no K-split atomics); see
+        # _gemm1_v2_direct_store and csrc/rocm/moe_q_gemm_gfx906.cu. Default
+        # legacy path still zeroes.
         w1_out = _resize_cache(workspace13, (em, N))
-        w1_out.zero_()
+        if not self._gemm1_v2_direct_store(M, N, K, block_size_m):
+            w1_out.zero_()
         ops.moe_gptq_gemm_gfx906(
             hidden_states,
             w1_out,
