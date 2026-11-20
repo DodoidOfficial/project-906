@@ -606,6 +606,12 @@ def _get_backend_priorities(
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 
     if use_sparse:
+        # gfx906 (CDNA1) has no AITER, and ROCM_AITER_MLA_SPARSE hard-imports it.
+        # Route to the gfx906 gather+decode_attention_fwd sparse backend instead
+        # (docs/gfx906/plan-glm5-dsa-gfx906.md route b). Requires the sparse path
+        # to be enabled (VLLM_GLM5NEXT_DENSE_MLA off + VLLM_GLM5NEXT_DSA_FORCE=1).
+        if on_gfx906():
+            return [AttentionBackendEnum.GFX906_MLA_SPARSE]
         return [AttentionBackendEnum.ROCM_AITER_MLA_SPARSE]
 
     if use_mla:
