@@ -11,6 +11,7 @@ prefill is a later optimization.
 Opt-in: selected only when ``VLLM_GLM5NEXT_DENSE_MLA`` is off and
 ``VLLM_GLM5NEXT_DSA_FORCE=1`` (see platforms/rocm.py::_get_backend_priorities).
 """
+import math
 from typing import Any
 
 import torch
@@ -42,12 +43,75 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Prefill: use dense MLA (correct, O(n^2)) -- the parent's masked FA4
-        # prefill hard-imports the CUDA flash-attn extension, absent on gfx906.
-        self._sparse_mla_force_dense_mha = True
+        # Prefill: run the ABSORBED sparse path via the QSA paged kernel
+        # (forward_mha override below). Escape hatch: VLLM_GFX906_DSA_DENSE_PREFILL=1
+        # reverts to dense MLA prefill (correct, O(n^2)) -- the parent's masked
+        # FA4 prefill hard-imports CUDA flash-attn, so the dense fallback here is
+        # the parent GRANDPARENT's dense MLA path, forced via the parent flag.
+        import os
+        self._dsa_dense_prefill = (
+            os.environ.get("VLLM_GFX906_DSA_DENSE_PREFILL", "0") == "1"
+        )
+        if self._dsa_dense_prefill:
+            self._sparse_mla_force_dense_mha = True
         assert self.topk_indices_buffer is not None, (
             "Gfx906MLASparseImpl requires an indexer / topk_indices_buffer"
         )
+
+    def forward_mha(  # type: ignore[override]
+        self,
+        q: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: "SparseMLACommonMetadata",
+        k_scale: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+    ) -> None:
+        if self._dsa_dense_prefill:
+            return super().forward_mha(
+                q, kv_c_normed, k_pe, kv_c_and_k_pe_cache, attn_metadata,
+                k_scale, output, output_scale,
+            )
+        # Absorbed (data-movement-friendly) sparse MLA prefill over the top-k
+        # selected paged kv_c -- see mla_attention.py forward_mqa doc:
+        #   ql_nope = einsum("snh,lnh->snl", q_nope, W_UK)   # into kv_lora space
+        #   sdpa_o  = sparseattn(ql_nope, kv_c)              # over the top-k
+        #   o       = einsum("snl,lnv->snv", sdpa_o, W_UV)
+        from vllm.models.qwen4_exp.amd.ops.qsa import qsa_sparse_paged_attention
+        from vllm.model_executor.layers.attention.mla_attention import (
+            split_kv_b_proj,
+        )
+
+        Sq = q.shape[0]
+        if Sq == 0:
+            return
+        qk_nope = self.qk_nope_head_dim
+        D = self.kv_lora_rank
+        W_UK, W_UV = split_kv_b_proj(
+            self.kv_b_proj, q.dtype, D, self.num_heads, qk_nope, self.v_head_dim
+        )
+        q_nope = q[..., :qk_nope]  # [Sq, N, qk_nope] (qk_rope_head_dim==0 here)
+        ql_nope = torch.einsum("snh,lnh->snl", q_nope, W_UK)  # [Sq, N, D]
+        # QSA scales internally by D**-0.5; rescale so the effective scale is
+        # self.scale (MLA's 1/sqrt(qk_head_dim)).
+        ql_nope = ql_nope * (self.scale * math.sqrt(D))
+
+        # Paged kv_c as [num_blocks, block_size, 1, D] (MQA: one shared kv head).
+        kv_paged = kv_c_and_k_pe_cache[..., :D].unsqueeze(2)
+        logical_indices = self.topk_indices_buffer[:Sq].to(torch.int32)
+
+        sdpa_o = qsa_sparse_paged_attention(
+            ql_nope,
+            kv_paged,
+            kv_paged,
+            logical_indices,
+            attn_metadata.block_table,
+            attn_metadata.req_id_per_token,
+        )  # [Sq, N, D]
+        attn_out = torch.einsum("snl,lnv->snv", sdpa_o, W_UV)  # [Sq, N, v_head_dim]
+        output.copy_(attn_out.flatten(start_dim=-2))
 
     def forward_mqa(
         self,
