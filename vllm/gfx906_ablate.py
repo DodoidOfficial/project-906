@@ -54,6 +54,21 @@ byte-identical production run)
                  so the step structure does not change under the measurement.
     lmhead       the vocab-parallel logits GEMM + gather (target and draft
                  heads alike). The per-token fp16 mass here is ~2.4 GiB.
+    mhc          the whole mHC hyper-connection block (hc_pre / hc_post /
+                 hc_fused_post_pre), replaced by shape-correct zeros. On gfx906
+                 these ops fall through AITER and TileLang to the PyTorch
+                 reference (layers/mhc.py::forward_hip -> forward_native,
+                 "no fused kernel available"), which per layer runs an fp32
+                 matmul over hc_mult*hidden = 16384 elements/token, an fp32 cast
+                 of that residual, the sigmoid/softmax mixes and a
+                 hc_sinkhorn_iters=20 Sinkhorn loop. Two seams are provided
+                 because those parts are priced very differently.
+    mhc_sinkhorn same ops, but Sinkhorn forced to ONE iteration: deletes the
+                 19-iteration loop (~76 tiny dependent reductions/divisions per
+                 layer, 45 layers => ~3.4k serialized kernels per step) while
+                 keeping the pre GEMM, the fp32 cast and the mixes. The delta vs
+                 baseline is therefore the loop's marginal cost and a LOWER
+                 bound on it; `mhc` minus `mhc_sinkhorn` prices the GEMM+casts.
     ar           tensor-parallel all-reduce, replaced by a memcpy. The clone is
                  NOT an optimisation: returning ``input_`` itself would let the
                  caller's in-place bias add scribble on a graph-static buffer.
@@ -90,6 +105,8 @@ ARMS: tuple[str, ...] = (
     "draft",
     "lmhead",
     "ar",
+    "mhc",
+    "mhc_sinkhorn",
 )
 
 _RAW = os.environ.get("VLLM_GFX906_ABLATE", "") or ""

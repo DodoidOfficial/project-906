@@ -47,6 +47,11 @@ SEAM_SITES: dict[str, tuple[str, str]] = {
         "vllm/distributed/communication_op.py",
         '_ablate_on("ar")',
     ),
+    "mhc": ("vllm/models/glm5next/common/model.py", '_ablate.on("mhc")'),
+    "mhc_sinkhorn": (
+        "vllm/models/glm5next/common/model.py",
+        '_ablate.on("mhc_sinkhorn")',
+    ),
 }
 
 
@@ -171,6 +176,61 @@ def test_seam_precedes_the_work_it_replaces(arm, scope_marker, launch_marker):
 def test_arms_tuple_and_site_table_agree():
     assert set(SEAM_SITES) == set(ablate.ARMS), (
         "add the new arm to both vllm/gfx906_ablate.ARMS and SEAM_SITES"
+    )
+
+
+def test_mhc_zero_out_matches_the_reference_kernel_contract():
+    """The mhc arm must hand back exactly the shapes/dtypes the reference kernel
+    returns, or an 'ablated' boot dies during capture instead of measuring --
+    and a wrong-but-valid shape would silently change the step's shape."""
+    import types
+
+    import torch
+
+    from vllm.models.glm5next.common.model import Glm5NextDecoderLayer
+
+    fake = types.SimpleNamespace(mhc_num_residual_streams=4)
+    zero = Glm5NextDecoderLayer._mhc_zero_out
+
+    # hc_pre: x is the expanded multi-stream state (T, n, hidden).
+    x3 = torch.zeros(3, 4, 64, dtype=torch.float16)
+    res, post, comb, layer_in = zero(fake, x3)
+    assert tuple(post.shape) == (3, 4) and post.dtype == torch.float32
+    assert tuple(comb.shape) == (3, 4, 4) and comb.dtype == torch.float32
+    assert tuple(layer_in.shape) == (3, 64), "layer_input must drop the stream dim"
+    assert layer_in.dtype == torch.float16, "layer_input stays in the act dtype"
+    assert tuple(res.shape) == (3, 4, 64)
+
+    # hc_fused_post_pre: x is the previous block's (T, hidden) output and the
+    # (T, n, hidden) state arrives separately as `residual`.
+    x2 = torch.zeros(3, 64, dtype=torch.float16)
+    res2, post2, comb2, layer2 = zero(fake, x2, x3)
+    assert tuple(res2.shape) == (3, 4, 64) and tuple(layer2.shape) == (3, 64)
+    assert res2.data_ptr() != x3.data_ptr(), (
+        "ablated residual aliased a graph-static buffer; the caller's in-place "
+        "residual update would scribble on the producer"
+    )
+
+
+def test_mhc_sinkhorn_and_iters_are_decided_before_capture():
+    """Both knobs must be read at __init__ time: capture freezes what runs, so a
+    seam applied per-forward would report a delta the graph never paid."""
+    src = (REPO / "vllm/models/glm5next/common/model.py").read_text().splitlines()
+
+    def _line(sub: str) -> int:
+        hits = [i for i, l in enumerate(src) if sub in l]
+        assert hits, f"marker not found in model.py: {sub!r}"
+        return hits[0]
+
+    cls = _line("class Glm5NextDecoderLayer(")
+    assigned = _line("self.mhc_sinkhorn_iterations = config.hc_sinkhorn_iters")
+    iters = _line('os.environ.get("VLLM_GFX906_HC_ITERS"')
+    loop = _line('_ablate.on("mhc_sinkhorn")')
+    fwd = _line("    def hc_pre(")
+    assert cls < assigned < iters < loop < fwd, (
+        f"Sinkhorn overrides must sit next to the config assignment inside "
+        f"__init__ and before any forward; got class={cls} assigned={assigned} "
+        f"iters={iters} loop={loop} hc_pre={fwd}"
     )
 
 

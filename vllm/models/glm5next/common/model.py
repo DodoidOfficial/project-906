@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from collections.abc import Iterable
 from typing import ClassVar, Literal
 
@@ -461,6 +462,21 @@ class Glm5NextDecoderLayer(nn.Module):
             self.mhc_sinkhorn_iterations = config.hc_sinkhorn_iters
             self.mhc_post_mult_value = _MHC_POST_MULT_VALUE
 
+            # gfx906 marginal-cost arms (vllm/gfx906_ablate.py). Applied here in
+            # __init__ because CUDA-graph capture freezes what runs: a toggle that
+            # could change after capture would be a lie. Both are opt-in and unset
+            # by default, so a production boot is untouched.
+            #   VLLM_GFX906_HC_ITERS=N -- Sinkhorn with N iterations instead of
+            #       config.hc_sinkhorn_iters (20 on this checkpoint). CHANGES
+            #       NUMERICS: only ever a measured A/B, never a silent default.
+            #   VLLM_GFX906_ABLATE=mhc_sinkhorn -- one iteration, i.e. delete the
+            #       loop and keep everything else (see the arm's docstring).
+            _iters = os.environ.get("VLLM_GFX906_HC_ITERS", "")
+            if _iters.strip().isdigit():
+                self.mhc_sinkhorn_iterations = int(_iters.strip())
+            if _ablate.on("mhc_sinkhorn"):
+                self.mhc_sinkhorn_iterations = 1
+
             n = config.hc_mult
             d_model = n * self.hidden_size
             mix_hc = (2 + n) * n
@@ -640,6 +656,33 @@ class Glm5NextDecoderLayer(nn.Module):
 
         return x, residual, post, comb
 
+    def _mhc_zero_out(
+        self, x: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Shape-correct zeros standing in for the mHC ops (ablation only).
+
+        Contract taken from the reference kernel it replaces,
+        ``vllm/model_executor/kernels/mhc/torch.py::mhc_pre_torch``: ``post_mix``
+        is ``(T, n)`` fp32, ``comb_mix`` is ``(T, n, n)`` fp32, and ``layer_input``
+        is ``(T, hidden)`` in the ACTIVATION dtype (the reference casts it back
+        with ``.to(residual.dtype)``). The multi-stream residual state is
+        ``(T, n, hidden)``. Values are garbage but finite, which is all a
+        marginal-cost arm needs -- never read a token diff from this arm.
+
+        Allocation-only, so it stays capture-safe (no host sync, no D2H).
+        """
+        n = self.mhc_num_residual_streams
+        t, h = x.shape[0], x.shape[-1]
+        post = torch.zeros((t, n), dtype=torch.float32, device=x.device)
+        comb = torch.zeros((t, n, n), dtype=torch.float32, device=x.device)
+        layer_in = torch.zeros((t, h), dtype=x.dtype, device=x.device)
+        res = (
+            torch.zeros_like(residual)
+            if residual is not None
+            else torch.zeros((t, n, h), dtype=x.dtype, device=x.device)
+        )
+        return res, post, comb, layer_in
+
     def hc_pre(
         self,
         x: torch.Tensor,
@@ -649,6 +692,11 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
+        if _ablate.on("mhc"):
+            # Deletes the fp32 pre-GEMM over hc_mult*hidden, the fp32 residual
+            # cast, the mixes and the Sinkhorn loop. See vllm/gfx906_ablate.py.
+            _, post_mix, res_mix, layer_input = self._mhc_zero_out(x)
+            return post_mix, res_mix, layer_input
         post_mix, res_mix, layer_input = self.mhc_pre_op(
             residual=x,
             fn=hc_fn,
@@ -671,6 +719,8 @@ class Glm5NextDecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
+        if _ablate.on("mhc"):
+            return torch.zeros_like(residual)
         return self.mhc_post_op(x, residual, post, comb)
 
     def hc_fused_post_pre(
@@ -685,6 +735,10 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
+        if _ablate.on("mhc"):
+            # The fused post+pre is what every layer but the first runs, so this
+            # is where the mhc arm actually deletes its work.
+            return self._mhc_zero_out(x, residual)
         return self.mhc_fused_post_pre_op(
             x=x,
             residual=residual,
