@@ -268,12 +268,35 @@ class CustomAllreduce:
             assert current_platform.is_cuda_alike()
             fully_connected = current_platform.is_fully_connected(physical_device_ids)
         if same_node and world_size > 2 and not fully_connected:
-            logger.warning(
-                "Custom allreduce is disabled because it's not supported on"
-                " more than two PCIe-only GPUs. To silence this warning, "
-                "specify disable_custom_all_reduce=True explicitly."
-            )
-            return
+            if envs.VLLM_GFX906_CUSTOM_AR:
+                # Lab opt-in. Upstream requires a fully-connected (xGMI/NVLink)
+                # mesh for >2 ranks, and these MI50s are 2-hop PCIe, so the
+                # check declines and the arm silently measures RCCL again
+                # (measured 2026-11-21: custom_ar landed within drift of
+                # baseline *because it never engaged*).
+                #
+                # Why bypassing is defensible but not free: the check is a
+                # performance judgement upstream made on NVIDIA parts, and our
+                # alternative is a 353 us RCCL collective for a 24 kB message
+                # (0.12 GB/s, flat with size = protocol latency, ~92 per step).
+                # The residual risk is the memory model: one-shot reads peer HBM
+                # over PCIe and trusts the writer's system fence to order data
+                # before its flag. If that ordering fails here the result is
+                # silently wrong sums, which shows up as garbage logits, so an
+                # arm using this flag MUST be checked against baseline for
+                # output divergence depth, not just for ms/step.
+                logger.warning(
+                    "gfx906: custom all-reduce enabled on a PCIe-only mesh "
+                    "(world_size=%d, fully_connected=%s) because "
+                    "VLLM_GFX906_CUSTOM_AR=1. Verify numerics against baseline.",
+                    world_size, fully_connected)
+            else:
+                logger.warning(
+                    "Custom allreduce is disabled because it's not supported on"
+                    " more than two PCIe-only GPUs. To silence this warning, "
+                    "specify disable_custom_all_reduce=True explicitly."
+                )
+                return
         # test P2P capability, this checks software/cudaruntime support
         # this is expensive to compute at the first time
         # then we cache the result
