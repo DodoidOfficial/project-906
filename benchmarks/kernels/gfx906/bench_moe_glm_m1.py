@@ -71,11 +71,15 @@ SERVING_MOE_SHARE = 0.76  # STATUS R5 bucket share
 DEV = "cuda"
 
 # Dispatch env per arm (see csrc/rocm/moe_q_gemm_gfx906.cu::dispatch_moe_gemm_q4).
+# An arm is an env set plus an optional "fuse the act into gemm2" switch
+# (the bench mirrors what apply() does under VLLM_GFX906_MOE_FUSED2: no act
+# launch, no output.zero_(), gemm1's buffer must not alias the output).
 ARMS = {
     "baseline": {},                                   # current defaults
     "g1v2_off": {"VLLM_GFX906_MOE_G1V2": "0"},        # legacy gemm1 + zero
     "g2v3": {"VLLM_GFX906_MOE_G2V3": "1"},            # v3 single-CTA gemm2
     "m1_off": {"VLLM_GFX906_MOE_M1": "0"},            # legacy gemm2 <1,4>
+    "fused2": {"VLLM_GFX906_MOE_FUSED2": "1", "fused2": True},
 }
 
 _PATH_NAMES = {
@@ -85,6 +89,7 @@ _PATH_NAMES = {
     3: "<1,2> gemm1",
     4: "v2 gemm1 (SLICE=512, direct-store)",
     5: "v3 gemm2 (single CTA / token)",
+    6: "fused act+gemm2+topk reduce (path 6)",
 }
 
 
@@ -218,14 +223,18 @@ def main() -> int:
             print(f"unknown arm {arm!r}; have {sorted(ARMS)}", file=sys.stderr)
             return 2
         for k, v in ARMS[arm].items():
+            if k == "fused2":
+                continue   # bench-side switch, not an env knob
             os.environ[k] = v
         for k in ("VLLM_GFX906_MOE_G1V2", "VLLM_GFX906_MOE_G2V3",
-                  "VLLM_GFX906_MOE_M1"):
+                  "VLLM_GFX906_MOE_M1", "VLLM_GFX906_MOE_FUSED2"):
             if k not in ARMS[arm]:
                 os.environ.pop(k, None)
 
+        f2 = bool(ARMS[arm].get("fused2"))
         print(f"== arm {arm}: "
-              f"{ARMS[arm] or 'defaults (G1V2 on, G2V3 off, M1 on)'}")
+              f"{({k: v for k, v in ARMS[arm].items() if k != 'fused2'} or 'defaults (G1V2 on, G2V3 off, M1 on)')}"
+              f"{'  [act fused into gemm2: no act launch, no zero]' if f2 else ''}")
         hdr = (f"{'M':>2} {'em':>3} {'bm':>3} | {'align':>7} {'gemm1':>8} "
                f"{'act':>7} {'gzero':>7} {'gemm2':>8} | {'chain':>8} "
                f"{'g1 GB/s':>8} {'g2 GB/s':>8} | {'x vs serv':>9}")
@@ -260,15 +269,27 @@ def main() -> int:
                 out.zero_()
 
             def g2():
-                ops.moe_gptq_gemm_gfx906(
-                    act_out, out, w2, s2, empty_z, topk_w, *ids, 1, bm, True,
-                    TOPK, 0)
+                if f2:
+                    ops.moe_gptq_gemm_gfx906(
+                        w1_out, out, w2, s2, empty_z, topk_w, *ids, 1, bm, True,
+                        TOPK, 0, act_cfg.clamp_limit or -1.0, act_cfg.alpha,
+                        True)
+                else:
+                    ops.moe_gptq_gemm_gfx906(
+                        act_out, out, w2, s2, empty_z, topk_w, *ids, 1, bm, True,
+                        TOPK, 0)
 
             def chain():
                 s, e, p = align()
                 i = (s, e, p)
                 ops.moe_gptq_gemm_gfx906(x, w1_out, w1, s1, empty_z, empty_w,
                                          *i, TOPK, bm, False, 0, 0)
+                if f2:
+                    ops.moe_gptq_gemm_gfx906(
+                        w1_out, out, w2, s2, empty_z, topk_w, *i, 1, bm, True,
+                        TOPK, 0, act_cfg.clamp_limit or -1.0, act_cfg.alpha,
+                        True)
+                    return
                 apply_moe_activation(MoEActivation.SILU, act_out, w1_out,
                                      activation_config=act_cfg)
                 out.zero_()
@@ -286,8 +307,8 @@ def main() -> int:
 
             t_align = _time(align, args.iters)
             t_g1 = _time(g1, args.iters)
-            t_act = _time(act, args.iters)
-            t_zero = _time(zero2, args.iters)
+            t_act = 0.0 if f2 else _time(act, args.iters)
+            t_zero = 0.0 if f2 else _time(zero2, args.iters)
             t_g2 = _time(g2, args.iters)
             chain_us = t_align + t_g1 + t_act + t_zero + t_g2
 

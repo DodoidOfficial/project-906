@@ -732,7 +732,7 @@ def test_gfx906_moe_fused2_act_gemm2(M, clamp):
     torch.manual_seed(0)
 
     w13, s13, z13, _, _ = _make_layer(N13, K13, "gptq_kfirst_sym")
-    w2, s2, z2, _, _ = _make_layer(N2, K2, "gptq_kfirst_sym")
+    w2, s2, z2, q2, zz2 = _make_layer(N2, K2, "gptq_kfirst_sym")
     wq13, sc13, zp13 = _repack_w4a16_gfx906_expert(w13, s13, z13)
     wq2, sc2, zp2 = _repack_w4a16_gfx906_expert(w2, s2, z2)
 
@@ -743,21 +743,19 @@ def test_gfx906_moe_fused2_act_gemm2(M, clamp):
     empty_tw = torch.empty(0, dtype=torch.float32, device=dev)
     em = M * TOPK
 
-    def gemm1(dst):
-        # Same call in both chains: K13=1024 does not qualify for the v2 gemm1
-        # (that one is size_k==4096), so it takes the default <1,2> tile and
-        # needs the pre-zero. Deliberately identical across chains.
-        dst.zero_()
-        ops.moe_gptq_gemm_gfx906(
-            x, dst, wq13, sc13, zp13, empty_tw, sorted_ids, expert_ids, ntp,
-            TOPK, 1, False, 0, 0,
-        )
-        _take_path()
-
     # ---- chain A: what ships (act launch + zeroed output + v2 CAS gemm2) ----
     os.environ.pop("VLLM_GFX906_MOE_FUSED2", None)
+    # ONE gemm1 buffer feeds both chains. K13=1024 does not qualify for the v2
+    # gemm1 (that one is size_k==4096), so gemm1 takes the default <1,2> tile:
+    # CAS-accumulated, therefore NOT bit-reproducible run to run — re-running it
+    # for chain B would compare two different rounding orders instead of
+    # comparing the thing under test.
     c1_ref = torch.zeros(em, N13, device=dev, dtype=torch.float16)
-    gemm1(c1_ref)
+    ops.moe_gptq_gemm_gfx906(
+        x, c1_ref, wq13, sc13, zp13, empty_tw, sorted_ids, expert_ids, ntp,
+        TOPK, 1, False, 0, 0,
+    )
+    _take_path()
     inter = torch.empty(em, K2, device=dev, dtype=torch.float16)
     # Exactly the production activation: silu_and_mul_with_clamp(out, in,
     # limit, alpha=1.0, beta=0.0) -- GLM sets swiglu_limit=10.0, so this is NOT
@@ -768,14 +766,23 @@ def test_gfx906_moe_fused2_act_gemm2(M, clamp):
         inter, out_ref, wq2, sc2, zp2, topk_w.view(-1), sorted_ids, expert_ids,
         ntp, 1, 1, True, TOPK, 0,
     )
+    # The shipped M=1 re-tiles (v2 path 1 / v3 path 5) are gated size_m ==
+    # output_topk, i.e. M=1 ONLY: an M=3 verify step runs the LEGACY <1,4>
+    # gemm2 (path 2) today. That asymmetry is part of why path 6 is gated to
+    # em <= 32 rather than to M == 1.
+    want_ref = 1 if M == 1 else 2
     path_ref = _take_path()
-    assert path_ref == 1, f"reference gemm2 did not take the v2 tile (marker={path_ref})"
+    assert path_ref == want_ref, (
+        f"reference gemm2 took path {path_ref}, expected {want_ref} at M={M}"
+    )
 
     # ---- chain B: path 6 (no act launch, no zero, one fused kernel) ----
-    c1_fused = torch.zeros(em, N13, device=dev, dtype=torch.float16)
-    gemm1(c1_fused)
-    assert torch.equal(c1_fused, c1_ref), "gemm1 differs between the chains"
-    out_fused = torch.full((M, N2), 7.0, device=dev, dtype=torch.float16)
+    c1_fused = c1_ref
+    # Pre-fill with NaN: a direct-store kernel that misses a block leaves NaN
+    # behind. (A numeric sentinel like 7.0 does NOT work — with a few thousand
+    # cells one legitimately rounds onto it.)
+    out_fused = torch.full((M, N2), float("nan"), device=dev,
+                           dtype=torch.float16)
     ops.moe_gptq_gemm_gfx906(
         c1_fused, out_fused, wq2, sc2, zp2, topk_w.view(-1), sorted_ids,
         expert_ids, ntp, 1, 1, True, TOPK, 0,
@@ -786,11 +793,35 @@ def test_gfx906_moe_fused2_act_gemm2(M, clamp):
 
     scale = out_ref.float().abs().max().item()
     rel = ((out_fused.float() - out_ref.float()).abs().max().item() / scale)
+    print(f"[fused2] M={M} clamp={clamp} maxrel-vs-unfused={rel:.2e}", flush=True)
     assert rel < 5e-2, f"fused act+gemm2 drifts from the unfused chain: {rel:.2e}"
-    # A direct store must overwrite EVERY cell (a missed block would leave the
-    # sentinel row of the pre-filled output behind).
-    assert not torch.isnan(out_fused).any() and not torch.isinf(out_fused).any()
-    assert (out_fused != 7.0).all(), "fused2 left pre-filled output cells behind"
+    # Every cell written, and finite (the reference chain is finite too, so a
+    # NaN here means an unwritten row/column block, not a numeric edge case).
+    assert torch.isfinite(out_ref).all() and torch.isfinite(out_fused).all(), (
+        "fused2 left pre-filled (NaN) output cells behind or produced "
+        "non-finite values"
+    )
+
+    # ---- an independent fp32 reference, so "both chains agree" cannot mean
+    # "both chains are wrong the same way" (this is the clamped swiglu, which
+    # the unclamped _run_case reference above does not cover) ----
+    wdeq2 = _dequant_ref(w2, s2, zz2, q2)
+    g = c1_ref[:, :K2].float().clamp(max=clamp)
+    u = c1_ref[:, K2:].float().clamp(-clamp, clamp)
+    act_ref = torch.nn.functional.silu(g) * u
+    ref32 = torch.zeros(M, N2, device=dev, dtype=torch.float32)
+    for e in range(E):
+        sel = (topk_ids == e).nonzero()
+        if not len(sel):
+            continue
+        tok, slot_in_tok = sel[:, 0], sel[:, 1]
+        rows = tok * TOPK + slot_in_tok
+        h = act_ref[rows] @ wdeq2[e].t()
+        h *= topk_w[tok, slot_in_tok].float().unsqueeze(1)
+        ref32.index_add_(0, tok, h)
+    rel32 = ((out_fused.float() - ref32).abs().max() / ref32.abs().max()).item()
+    print(f"[fused2] M={M} clamp={clamp} maxrel-vs-fp32={rel32:.2e}", flush=True)
+    assert rel32 < 5e-2, f"fused2 too far from the fp32 reference: {rel32:.2e}"
 
     # ---- the clamp is really applied (only provable when it bites) ----
     if clamp == 2.0:
