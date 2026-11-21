@@ -704,3 +704,115 @@ def test_gfx906_moe_gemm_m1_shape_gate(layout):
 
 if __name__ == "__main__":
     print("run via pytest")
+
+
+# --------------------------------------------------------------------------------
+# Path 6: fused clamped-swiglu + gemm2 + top-k reduce (VLLM_GFX906_MOE_FUSED2,
+# docs/gfx906/plan-moe-megakernel.md). Opt-in, so it is default-inert; this test
+# is the correctness half of its gate (the speed half is a serving A/B).
+#
+# It compares the FUSED chain against the UNFUSED production chain rather than
+# against the fp32 dequant reference: what a fusion may not do is change the
+# answer, and the unfused chain is the thing being replaced. Shapes follow
+# GLM-5.3-Flash at TP=8 scaled down (N13=512 -> K2=256, group-128 symmetric);
+# E/TOPK stay at the module defaults (16/4), which also covers the
+# top_k < NWAVES case (4 of the 8 waves carry a slot, the rest contribute 0).
+# --------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("M", [1, 3])           # M=3 == the MTP N=2 verify step
+@pytest.mark.parametrize("clamp", [10.0, 2.0])  # 10.0 == GLM config.swiglu_limit
+def test_gfx906_moe_fused2_act_gemm2(M, clamp):
+    import os
+
+    from vllm import _custom_ops as ops
+
+    N13, K13, N2, K2 = 512, 1024, 1024, 256
+    dev = "cuda"
+    torch.manual_seed(0)
+
+    w13, s13, z13, _, _ = _make_layer(N13, K13, "gptq_kfirst_sym")
+    w2, s2, z2, _, _ = _make_layer(N2, K2, "gptq_kfirst_sym")
+    wq13, sc13, zp13 = _repack_w4a16_gfx906_expert(w13, s13, z13)
+    wq2, sc2, zp2 = _repack_w4a16_gfx906_expert(w2, s2, z2)
+
+    x = (torch.randn(M, K13, dtype=torch.float16) * 2.0).to(dev)
+    topk_ids = torch.randint(0, E, (M, TOPK), dtype=torch.int32).to(dev)
+    topk_w = torch.rand(M, TOPK, dtype=torch.float32).to(dev)
+    sorted_ids, expert_ids, ntp = moe_align_block_size(topk_ids, 1, E)
+    empty_tw = torch.empty(0, dtype=torch.float32, device=dev)
+    em = M * TOPK
+
+    def gemm1(dst):
+        # Same call in both chains: K13=1024 does not qualify for the v2 gemm1
+        # (that one is size_k==4096), so it takes the default <1,2> tile and
+        # needs the pre-zero. Deliberately identical across chains.
+        dst.zero_()
+        ops.moe_gptq_gemm_gfx906(
+            x, dst, wq13, sc13, zp13, empty_tw, sorted_ids, expert_ids, ntp,
+            TOPK, 1, False, 0, 0,
+        )
+        _take_path()
+
+    # ---- chain A: what ships (act launch + zeroed output + v2 CAS gemm2) ----
+    os.environ.pop("VLLM_GFX906_MOE_FUSED2", None)
+    c1_ref = torch.zeros(em, N13, device=dev, dtype=torch.float16)
+    gemm1(c1_ref)
+    inter = torch.empty(em, K2, device=dev, dtype=torch.float16)
+    # Exactly the production activation: silu_and_mul_with_clamp(out, in,
+    # limit, alpha=1.0, beta=0.0) -- GLM sets swiglu_limit=10.0, so this is NOT
+    # plain silu_and_mul and a fused act that drops the clamp must fail here.
+    torch.ops._C.silu_and_mul_with_clamp(inter, c1_ref, clamp, 1.0, 0.0)
+    out_ref = torch.zeros(M, N2, device=dev, dtype=torch.float16)
+    ops.moe_gptq_gemm_gfx906(
+        inter, out_ref, wq2, sc2, zp2, topk_w.view(-1), sorted_ids, expert_ids,
+        ntp, 1, 1, True, TOPK, 0,
+    )
+    path_ref = _take_path()
+    assert path_ref == 1, f"reference gemm2 did not take the v2 tile (marker={path_ref})"
+
+    # ---- chain B: path 6 (no act launch, no zero, one fused kernel) ----
+    c1_fused = torch.zeros(em, N13, device=dev, dtype=torch.float16)
+    gemm1(c1_fused)
+    assert torch.equal(c1_fused, c1_ref), "gemm1 differs between the chains"
+    out_fused = torch.full((M, N2), 7.0, device=dev, dtype=torch.float16)
+    ops.moe_gptq_gemm_gfx906(
+        c1_fused, out_fused, wq2, sc2, zp2, topk_w.view(-1), sorted_ids,
+        expert_ids, ntp, 1, 1, True, TOPK, 0,
+        act_limit=clamp, act_alpha=1.0, fused2=True,
+    )
+    path_f = _take_path()
+    assert path_f == 6, f"fused2 did not select path 6 (marker={path_f})"
+
+    scale = out_ref.float().abs().max().item()
+    rel = ((out_fused.float() - out_ref.float()).abs().max().item() / scale)
+    assert rel < 5e-2, f"fused act+gemm2 drifts from the unfused chain: {rel:.2e}"
+    # A direct store must overwrite EVERY cell (a missed block would leave the
+    # sentinel row of the pre-filled output behind).
+    assert not torch.isnan(out_fused).any() and not torch.isinf(out_fused).any()
+    assert (out_fused != 7.0).all(), "fused2 left pre-filled output cells behind"
+
+    # ---- the clamp is really applied (only provable when it bites) ----
+    if clamp == 2.0:
+        out_noclamp = torch.zeros(M, N2, device=dev, dtype=torch.float16)
+        ops.moe_gptq_gemm_gfx906(
+            c1_fused, out_noclamp, wq2, sc2, zp2, topk_w.view(-1), sorted_ids,
+            expert_ids, ntp, 1, 1, True, TOPK, 0,
+            act_limit=-1.0, act_alpha=1.0, fused2=True,
+        )
+        assert _take_path() == 6
+        d = ((out_noclamp.float() - out_ref.float()).abs().max() / scale).item()
+        assert d > 5e-2, (
+            "dropping the swiglu clamp did not change the result: the fused "
+            "activation is not honouring act_limit"
+        )
+
+    # ---- the C++ structural guard fails CLOSED ----
+    # fused2 must never be entered with an already-activated buffer: that is
+    # exactly the Python/C++ predicate skew that would silently corrupt output.
+    with pytest.raises(RuntimeError, match="fused2 needs a=\\[em, 2\\*size_k\\]"):
+        ops.moe_gptq_gemm_gfx906(
+            inter, out_fused, wq2, sc2, zp2, topk_w.view(-1), sorted_ids,
+            expert_ids, ntp, 1, 1, True, TOPK, 0,
+            act_limit=clamp, act_alpha=1.0, fused2=True,
+        )

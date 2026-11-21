@@ -77,13 +77,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
 
   // W4A16 fused MoE GEMM for gfx906 (Vega 20, no MFMA). Works on any ROCm
   // target; selected at runtime on gfx906.
+  // act_limit/act_alpha describe the gated activation for the fused path 6
+  // (act_limit <= 0 = no clamp); they default to "not a fused call" together
+  // with fused2=False, so every existing caller is byte-identical.
   rocm_ops.def(
       "moe_gptq_gemm_gfx906(Tensor a, Tensor! c, Tensor b_q_weight, "
       "Tensor b_scales, Tensor b_qzeros, Tensor topk_weights, "
       "Tensor sorted_token_ids, Tensor expert_ids, "
       "Tensor num_tokens_post_padded, "
       "int top_k, int block_size_m, bool mul_topk_weight, "
-      "int output_topk, int zero_offset) -> ()");
+      "int output_topk, int zero_offset, float act_limit = -1.0, "
+      "float act_alpha = 1.0, bool fused2 = False) -> ()");
   rocm_ops.impl("moe_gptq_gemm_gfx906", torch::kCUDA,
                 &moe_gptq_gemm_gfx906);
 

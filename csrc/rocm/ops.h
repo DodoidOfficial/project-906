@@ -41,6 +41,13 @@ void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
                          int64_t block_size_m, bool mul_topk_weight,
                          int64_t output_topk);
 
+// `fused2` selects path 6: the kernel does the gated activation, the W4 gemm2
+// and the router-weighted top-k reduce in one launch, so `a` is the GEMM1
+// output [em, 2*size_k] ([gate | up]) rather than an activated [em, size_k],
+// `c` is NOT pre-zeroed, and `act_limit`/`act_alpha` carry the activation
+// config (act_limit <= 0 = no clamp; beta is unsupported and gated out in
+// Python). See csrc/rocm/moe_q_gemm_gfx906.cu and
+// docs/gfx906/plan-moe-megakernel.md.
 void moe_gptq_gemm_gfx906(torch::Tensor a, torch::Tensor c,
                           torch::Tensor b_q_weight, torch::Tensor b_scales,
                           torch::Tensor b_qzeros, torch::Tensor topk_weights,
@@ -49,12 +56,14 @@ void moe_gptq_gemm_gfx906(torch::Tensor a, torch::Tensor c,
                           torch::Tensor num_tokens_post_padded,
                           int64_t top_k, int64_t block_size_m,
                           bool mul_topk_weight, int64_t output_topk,
-                          int64_t zero_offset);
+                          int64_t zero_offset, double act_limit,
+                          double act_alpha, bool fused2);
 
 // Test-only: returns the M=1 gemm dispatch-path marker set by the most recent
 // moe_gptq_gemm_gfx906 call (0 = legacy <1,4> gemm1 opt-out, 1 = v2 512-thread
-// gemm2, 2 = legacy <1,4> gemm2 fallback, 3 = default <1,2> gemm1) and resets
-// it to 0. Needed because the M=1 kernels are atomic-accumulated and therefore
+// gemm2, 2 = legacy <1,4> gemm2 fallback, 3 = default <1,2> gemm1, 4 = v2
+// gemm1 direct-store, 5 = v3 single-CTA gemm2, 6 = fused act+gemm2+reduce)
+// and resets it to 0. Needed because the M=1 kernels are atomic-accumulated and therefore
 // not bit-reproducible run-to-run — output comparison cannot prove which tile
 // ran (see csrc/rocm/moe_q_gemm_gfx906.cu). Returns int64_t (schema "int").
 int64_t take_moe_m1_dispatch_path();

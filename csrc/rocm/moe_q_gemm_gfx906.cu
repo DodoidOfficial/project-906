@@ -772,6 +772,261 @@ __global__ void __launch_bounds__(THREADS)
   }
 }
 
+// ---------------------------------------------------------------------------
+// Fused activation + gemm2 + top-k reduce (path 6; design + measurements:
+// docs/gfx906/plan-moe-megakernel.md §4). ONE kernel for the whole gemm2 half
+// of a decode MoE layer-call:
+//   clamped swiglu(gate)*up  ->  W4 gemm2  ->  router-weighted top-k reduce
+//   ->  one direct store per output row.
+// It consumes the gemm1 output directly (`a` = w1_out [em, 2*size_k]: gate =
+// cols [0,size_k), up = cols [size_k,2size_k)), so the `silu_and_mul` launch,
+// the `output.zero_()` memset and gemm2's 8-way CAS all disappear.
+//
+// Structure: NWAVES waves per CTA, ONE EXPERT SLOT PER WAVE (top_k > NWAVES
+// loops in rounds). Wave w owns slot (base+w) of this token, computes that
+// slot's activation into its own LDS row, streams the WHOLE size_k contraction
+// for one 64*NPT-wide n-block, scales its fp32 partial by the router weight,
+// and the top-k reduce is the cross-wave LDS reduction that was already there.
+// Deliberately NOT the v3 shape (slots serial within a wave): v3 chains one
+// 32-k iteration per slot behind a cross-wave reduce, so its loads for slot
+// e+1 cannot issue until slot e drained. Here each wave streams
+// size_k/32 = 8 consecutive chunks of its own expert with no barrier between
+// them, which is the axis the isolated numbers say this kernel needs.
+//
+// Routing: no new tensors. `sorted_token_ids` is expert-sorted, so a token's
+// slots are scattered; each wave inverts the layout once with a ballot over
+// the (em <= 32) candidate positions and compacts the matches into LDS. The
+// ballot needs one wave, hence the em <= 32 gate at dispatch.
+// ---------------------------------------------------------------------------
+
+template <int THREADS, int NPT, int KMAX>
+__global__ void __launch_bounds__(THREADS)
+    moe_gemm_q4_fused2_kernel_gfx906(const half* __restrict__ a,
+                                     half* __restrict__ c,
+                                     const uint32_t* __restrict__ b_q_weight,
+                                     const half* __restrict__ b_scales,
+                                     const uint32_t* __restrict__ b_qzeros,
+                                     const float* __restrict__ topk_weights,
+                                     const int32_t* __restrict__ sorted_token_ids,
+                                     const int32_t* __restrict__ expert_ids,
+                                     const int32_t* __restrict__ num_tokens_post_padded,
+                                     const int size_m,   // em = M*output_topk
+                                     const int size_n,   // gemm2 out N (4096)
+                                     const int size_k,   // gemm2 contraction K
+                                     const int groups,
+                                     const int expert_weight_stride,
+                                     const int expert_scales_stride,
+                                     const int expert_zeros_stride,
+                                     const bool mul_topk_w, const int output_topk,
+                                     const int zero_offset,
+                                     const float clamp_limit,  // <=0: no clamp
+                                     const float alpha) {
+  static_assert(NPT == 2 || NPT == 4);
+  static_assert(KMAX % 32 == 0 && KMAX >= 32 && KMAX <= 512);
+  constexpr int NWAVES = THREADS / 64;
+  constexpr int BLOCK_COLS = 64 * NPT;
+  constexpr int LDS_PAD = 8;
+
+  const int t = threadIdx.x;
+  const int w = t / 64;
+  const int tl = t % 64;
+  const int token = blockIdx.x;                 // output token row
+  const int n = blockIdx.y * BLOCK_COLS + tl * NPT;
+  const int a_row_stride = 2 * size_k;          // w1_out row = [gate | up]
+
+  __shared__ half block_a[NWAVES][KMAX + LDS_PAD];
+  __shared__ float partial[NWAVES][64][NPT];
+  __shared__ int32_t slot_tb[NWAVES][64];
+
+  // --- invert the align layout for this token (one ballot per wave) ---
+  // Valid slots occupy positions [0, em); BM == 1, so num_tokens_post_padded
+  // == em and there is no padding block to skip.
+  const int ntp = min(num_tokens_post_padded[0], size_m);
+  bool mine = false;
+  int32_t my_tb = -1;
+  if (tl < ntp) {
+    const int32_t s = sorted_token_ids[tl];
+    if (s < size_m && s / output_topk == token) {
+      mine = true;
+      my_tb = tl;
+    }
+  }
+  // wave64: the ballot mask is 64-bit (a 32-bit literal trips the
+  // static_assert in amd_warp_sync_functions.h).
+  const uint64_t bmask = __ballot_sync(0xffffffffffffffffull, mine);
+  // Exclusive prefix of the ballot = this lane's position in the compacted
+  // list. 64-bit shift: a wave64 lane index reaches 63.
+  const int before = __popcll(bmask & ((1ULL << tl) - 1ULL));
+  if (mine && before < 64) slot_tb[w][before] = my_tb;
+  const int n_slots = __popcll(bmask);  // == top_k for a well-formed routing
+  __syncthreads();                     // slot_tb visible to the whole CTA
+
+  const int groupsize = size_k / groups;
+  float total[NPT];
+  #pragma unroll
+  for (int i = 0; i < NPT; ++i) total[i] = 0.0f;
+
+  for (int base = 0; base < n_slots; base += NWAVES) {
+    const int idx = base + w;
+    const bool active = idx < n_slots;
+    const int32_t tb = active ? slot_tb[w][idx] : 0;
+    const int32_t slot = active ? sorted_token_ids[tb] : 0;
+    const int32_t expert_id = active ? expert_ids[tb] : -1;
+    const bool use = active && expert_id >= 0;
+
+    // --- activation: this slot's clamped swiglu(gate)*up, this wave only ---
+    // Same math as csrc/activation_kernels.cu silu_and_mul_clamp (fp32, one
+    // rounding to fp16): out = (g'*sigmoid(alpha*g')) * (u' + beta) with
+    // g' = min(gate, limit), u' = clamp(up, +-limit). beta is gated out on the
+    // Python side (the kernel carries no beta).
+    half* act_row = block_a[w];
+    if (use) {
+      const half* g_ptr = a + (int64_t)slot * a_row_stride;
+      #pragma unroll
+      for (int pos = tl; pos < KMAX; pos += 64) {
+        if (pos < size_k) {
+          float g = __half2float(g_ptr[pos]);
+          float u = __half2float(g_ptr[pos + size_k]);
+          if (clamp_limit > 0.0f) {
+            g = fminf(g, clamp_limit);
+            u = fmaxf(fminf(u, clamp_limit), -clamp_limit);
+          }
+          float s = g / (1.0f + expf(-g * alpha));
+          act_row[pos] = __float2half_rn(s * u);
+        }
+      }
+    } else {
+      #pragma unroll
+      for (int pos = tl; pos < KMAX; pos += 64) {
+        if (pos < size_k) act_row[pos] = __float2half_rn(0.0f);
+      }
+    }
+    // The dot loop reads, per lane, 32 consecutive act values that were written
+    // by up to 32 DIFFERENT lanes above -> a barrier is required (the waves are
+    // independent, but the CTA barriers here are CTA-wide anyway).
+    __syncthreads();
+
+    // --- gemm2: this wave streams the whole K for its slot ---
+    float acc[NPT];
+    #pragma unroll
+    for (int i = 0; i < NPT; ++i) acc[i] = 0.0f;
+
+    if (use) {
+      const uint32_t* expert_weights =
+          b_q_weight + (int64_t)expert_id * expert_weight_stride;
+      const half* expert_scales =
+          b_scales + (int64_t)expert_id * expert_scales_stride;
+      const uint32_t* expert_qzeros =
+          b_qzeros ? b_qzeros + (int64_t)expert_id * expert_zeros_stride
+                   : nullptr;
+
+      half2 z1z16_h[NPT][2], y1y16_h[NPT][2];
+      auto refresh_group = [&](int g) {
+        const half* sc_row = expert_scales + g * size_n;
+        int zeros[NPT];
+        if (b_qzeros == nullptr) {
+          // Symmetric quantization: constant zero point 8, inlined.
+          #pragma unroll
+          for (int i = 0; i < NPT; ++i) zeros[i] = 8;
+        } else {
+          const uint32_t* qz_row = expert_qzeros + g * (size_n / 8);
+          uint32_t d = qz_row[n / 8] >> ((n & 0x07) * 4);
+          #pragma unroll
+          for (int i = 0; i < NPT; ++i) zeros[i] = (int)((d >> (4 * i)) & 0xF);
+        }
+        #pragma unroll
+        for (int i = 0; i < NPT; ++i) {
+          prep_zero_scale_fp16((uint32_t)(zeros[i] + zero_offset), sc_row[n + i],
+                               z1z16_h[i], y1y16_h[i]);
+        }
+      };
+      refresh_group(0);
+
+      const uint32_t* b_ptr = expert_weights + n;
+      int group = 0;
+      int nextgroup = groupsize;
+      #pragma unroll 1
+      for (int k = 0; k < size_k; k += 32) {
+        if (k == nextgroup) {
+          group++;
+          nextgroup += groupsize;
+          refresh_group(group);
+        }
+        uint32_t b_w[4][NPT];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (NPT == 4) {
+            uint4 v = *(const uint4*)(b_ptr + j * size_n);
+            b_w[j][0] = v.x; b_w[j][1] = v.y; b_w[j][2] = v.z; b_w[j][3] = v.w;
+          } else {
+            uint2 v = *(const uint2*)(b_ptr + j * size_n);
+            b_w[j][0] = v.x; b_w[j][1] = v.y;
+          }
+        }
+        b_ptr += 4 * size_n;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          half2 dq[NPT][4];
+          #pragma unroll
+          for (int i = 0; i < NPT; ++i)
+            dequant_4bit_8_fp16(b_w[j][i], dq[i], z1z16_h[i], y1y16_h[i]);
+          const half* a_ptr = reinterpret_cast<const half*>(&act_row[k + 8 * j]);
+          #pragma unroll
+          for (int i = 0; i < NPT; ++i) acc[i] += dot22_8_f(dq[i], a_ptr);
+        }
+      }
+    }
+
+    // --- top-k reduce: router weight in, cross-wave LDS sum ---
+    const float tw =
+        (use && mul_topk_w && topk_weights != nullptr) ? topk_weights[slot]
+                                                       : 1.0f;
+    #pragma unroll
+    for (int i = 0; i < NPT; ++i) partial[w][tl][i] = acc[i] * tw;
+    __syncthreads();
+    #pragma unroll
+    for (int i = 0; i < NPT; ++i) {
+      float r = 0.0f;
+      #pragma unroll
+      for (int ww = 0; ww < NWAVES; ++ww) r += partial[ww][tl][i];
+      total[i] += r;
+    }
+    __syncthreads();   // next round rewrites block_a / partial
+  }
+
+  if (w != 0) return;
+  half* out = c + (int64_t)token * size_n + n;
+  if (NPT == 4) {
+    *(half2*)out = __halves2half2(__float2half_rn(total[0]),
+                                  __float2half_rn(total[1]));
+    *(half2*)(out + 2) = __halves2half2(__float2half_rn(total[2]),
+                                        __float2half_rn(total[3]));
+  } else {
+    *(half2*)out = __halves2half2(__float2half_rn(total[0]),
+                                  __float2half_rn(total[1]));
+  }
+}
+
+template <int THREADS, int NPT, int KMAX>
+void launch_moe_gemm_q4_fused2(
+    const half* a, half* c, const uint32_t* b_q_weight, const half* b_scales,
+    const uint32_t* b_qzeros, const float* topk_weights,
+    const int32_t* sorted_token_ids, const int32_t* expert_ids,
+    const int32_t* num_tokens_post_padded, int num_out_tokens, int size_m,
+    int size_n, int size_k, int groups, int expert_weight_stride,
+    int expert_scales_stride, int expert_zeros_stride, bool mul_topk_weight,
+    int output_topk, int zero_offset, float act_limit, float act_alpha,
+    cudaStream_t stream) {
+  dim3 block(THREADS);
+  dim3 grid(num_out_tokens, size_n / (64 * NPT));
+  moe_gemm_q4_fused2_kernel_gfx906<THREADS, NPT, KMAX>
+      <<<grid, block, 0, stream>>>(
+          a, c, b_q_weight, b_scales, b_qzeros, topk_weights, sorted_token_ids,
+          expert_ids, num_tokens_post_padded, size_m, size_n, size_k, groups,
+          expert_weight_stride, expert_scales_stride, expert_zeros_stride,
+          mul_topk_weight, output_topk, zero_offset, act_limit, act_alpha);
+}
+
 template <int THREADS, int NPT, int SLICE>
 void launch_moe_gemm_q4_v3(
     const half* a, half* c, const uint32_t* b_q_weight, const half* b_scales,
@@ -832,8 +1087,10 @@ static int select_n_per_thread(int block_size_m) {
 // dispatch-path marker is therefore the only deterministic way for a test to
 // verify which tile actually ran. Values: 0 = legacy <1,4> gemm1 (MOE_NPT=4
 // opt-out), 1 = v2 512-thread gemm2, 2 = legacy <1,4> gemm2 (shape-gate
-// fallback / MOE_M1=0), 3 = <1,2> gemm1 (default). Non-M=1 calls never touch
-// it. Single-writer by construction (one dispatch per call).
+// fallback / MOE_M1=0), 3 = <1,2> gemm1 (default), 4 = v2 gemm1 direct-store
+// (Change A), 5 = v3 single-CTA gemm2 (Change B), 6 = fused act+gemm2+topk
+// reduce (path 6). Non-M=1 calls never touch it. Single-writer by construction
+// (one dispatch per call).
 std::atomic<int> moe_m1_dispatch_path{0};
 
 int64_t take_moe_m1_dispatch_path_impl() {
@@ -847,8 +1104,57 @@ void dispatch_moe_gemm_q4(
     const int32_t* num_tokens_post_padded, int num_token_blocks, int size_m,
     int size_n, int size_k, int groups, int top_k, int block_size_m,
     int expert_weight_stride, int expert_scales_stride, int expert_zeros_stride,
-    bool mul_topk_weight, int output_topk, int zero_offset, cudaStream_t stream) {
+    bool mul_topk_weight, int output_topk, int zero_offset, int fused2,
+    float act_limit, float act_alpha, cudaStream_t stream) {
   const int npt = select_n_per_thread(block_size_m);
+  if (fused2) {
+    // Path 6: fused clamped-swiglu + gemm2 + top-k reduce (see the kernel
+    // comment). The ON/OFF decision lives in Python
+    // (gfx906_w4a16_moe.py::_fused2_path, env VLLM_GFX906_MOE_FUSED2), NOT
+    // here: the caller has to make three coupled changes at once (skip the
+    // silu_and_mul launch, skip output.zero_(), and point gemm1 at a buffer
+    // that does not alias `output`), and a C++-side silent fallback would
+    // then read an un-activated activation buffer and/or CAS into an
+    // un-zeroed output. So anything the kernel cannot satisfy is a hard error,
+    // not a fallback. Numerics: same dequant/dot path as v2 gemm2; the top-k
+    // reduce order differs from the CAS path (~1 fp16 ulp, as in Change A/B).
+    const char* npt_env = getenv("VLLM_GFX906_MOE_NPT");
+    const int npt2 = (npt_env != nullptr && npt_env[0] == '4') ? 4 : 2;
+    TORCH_CHECK(size_k <= 256 && size_k % 32 == 0 && size_k >= 32 &&
+                    output_topk > 0 && block_size_m == 1 && size_m <= 32 &&
+                    (size_m % output_topk) == 0 && groups > 0 &&
+                    (size_k / groups) % 32 == 0,
+                "moe_gptq_gemm_gfx906: fused2 was requested but the shape does "
+                "not qualify (need gemm2 (output_topk>0), block_size_m==1, "
+                "em<=32, 32<=size_k<=256 with size_k%32==0, groupsize%32==0); "
+                "got size_m=", size_m, " size_n=", size_n, " size_k=", size_k,
+                " groups=", groups, " output_topk=", output_topk,
+                " block_size_m=", block_size_m);
+    if (npt2 == 4) {
+      TORCH_CHECK(size_n % 256 == 0,
+                  "moe_gptq_gemm_gfx906: fused2 <512,4> needs size_n%256==0, got ",
+                  size_n);
+      moe_m1_dispatch_path.store(6);   // path 6: fused act+gemm2+reduce
+      launch_moe_gemm_q4_fused2<512, 4, 256>(
+          a, c, b_q_weight, b_scales, b_qzeros, topk_weights, sorted_token_ids,
+          expert_ids, num_tokens_post_padded, size_m / output_topk, size_m,
+          size_n, size_k, groups, expert_weight_stride, expert_scales_stride,
+          expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+          act_limit, act_alpha, stream);
+    } else {
+      TORCH_CHECK(size_n % 128 == 0,
+                  "moe_gptq_gemm_gfx906: fused2 <512,2> needs size_n%128==0, got ",
+                  size_n);
+      moe_m1_dispatch_path.store(6);   // path 6: fused act+gemm2+reduce
+      launch_moe_gemm_q4_fused2<512, 2, 256>(
+          a, c, b_q_weight, b_scales, b_qzeros, topk_weights, sorted_token_ids,
+          expert_ids, num_tokens_post_padded, size_m / output_topk, size_m,
+          size_n, size_k, groups, expert_weight_stride, expert_scales_stride,
+          expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+          act_limit, act_alpha, stream);
+    }
+    return;
+  }
   // M=1 decode fast path (VLLM_GFX906_MOE_M1, default ON since the C2
   // combined A/B): the gemm2 fused topk-weight/CAS path is re-tiled to the
   // 512-thread lane-column kernel (26.8 -> 22.3 us/call in-model). The
@@ -1060,12 +1366,19 @@ void moe_gptq_gemm_gfx906(torch::Tensor a, torch::Tensor c,
                           torch::Tensor expert_ids,
                           torch::Tensor num_tokens_post_padded, int64_t top_k,
                           int64_t block_size_m, bool mul_topk_weight,
-                          int64_t output_topk, int64_t zero_offset) {
+                          int64_t output_topk, int64_t zero_offset,
+                          double act_limit, double act_alpha,
+                          bool fused2) {
   TORCH_CHECK(a.is_cuda(), "a must be a CUDA/HIP tensor");
   TORCH_CHECK(c.is_cuda(), "c must be a CUDA/HIP tensor");
   TORCH_CHECK(b_q_weight.is_cuda(), "b_q_weight must be a CUDA/HIP tensor");
   TORCH_CHECK(a.dim() == 2, "a must be 2D");
   TORCH_CHECK(c.dim() == 2, "c must be 2D");
+  // Path 6 (fused act+gemm2+reduce) is handed the GEMM1 output, whose row is
+  // [gate | up]: the contraction length comes from the WEIGHT and is HALF the
+  // row width, so size_k has to be re-derived below. Every other path
+  // contracts over the whole row.
+  const int64_t w_k = b_q_weight.size(1) * 8;
   TORCH_CHECK(b_q_weight.dim() == 3, "b_q_weight must be 3D [E, K/8, N]");
   TORCH_CHECK(b_scales.dim() == 3, "b_scales must be 3D [E, groups, N]");
   // An empty b_qzeros (numel()==0) selects the symmetric path: the kernels
@@ -1096,6 +1409,19 @@ void moe_gptq_gemm_gfx906(torch::Tensor a, torch::Tensor c,
   int size_k = (int)a.size(1);
   int size_n = (int)b_q_weight.size(2);
   int groups = (int)b_scales.size(1);
+
+  if (fused2) {
+    // Structural check rather than a duplicate of the Python predicate: if the
+    // caller asked for the fused path it MUST have handed us the [gate|up]
+    // buffer, and if it did not, we are not reached at all (the flag is the
+    // caller's). Getting this wrong is silent garbage, so fail loudly.
+    TORCH_CHECK(a.size(1) == 2 * w_k,
+                "moe_gptq_gemm_gfx906: fused2 needs a=[em, 2*size_k] (the gemm1 "
+                "output), got a.size(1)=", a.size(1), " but the weights imply "
+                "size_k=", w_k, ". The caller must not have run the "
+                "activation -- its _fused2_path predicate is out of sync.");
+    size_k = (int)w_k;
+  }
 
   // Caller contract: the kernel derives group boundaries as
   // (size_k / groups) and packs 8 nibbles per int32, so a mismatched or
@@ -1141,5 +1467,6 @@ void moe_gptq_gemm_gfx906(torch::Tensor a, torch::Tensor c,
       num_tokens_post_padded.data_ptr<int32_t>(), num_token_blocks, size_m,
       size_n, size_k, groups, (int)top_k, (int)block_size_m,
       expert_weight_stride, expert_scales_stride, expert_zeros_stride,
-      mul_topk_weight, (int)output_topk, (int)zero_offset, stream);
+      mul_topk_weight, (int)output_topk, (int)zero_offset, fused2 ? 1 : 0,
+      (float)act_limit, (float)act_alpha, stream);
 }
