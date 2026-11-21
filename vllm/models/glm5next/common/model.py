@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+import sys
 from collections.abc import Iterable
 from typing import ClassVar, Literal
 
@@ -357,6 +358,11 @@ class Glm5NextMoE(nn.Module):
         return final_hidden_states.view(num_tokens, hidden_dim)
 
 
+# Set once per process so the VLLM_GFX906_HC_ITERS override is announced exactly
+# once in every worker's log rather than 45 times.
+_HC_ITERS_LOGGED = False
+
+
 class Glm5NextDecoderLayer(nn.Module):
     def __init__(
         self,
@@ -474,6 +480,23 @@ class Glm5NextDecoderLayer(nn.Module):
             _iters = os.environ.get("VLLM_GFX906_HC_ITERS", "")
             if _iters.strip().isdigit():
                 self.mhc_sinkhorn_iterations = int(_iters.strip())
+                # Audit trail, and not only for tidiness: window 20261121-1544
+                # measured this knob with nothing in the log proving it applied,
+                # so the arm had to be believed from its delta alone. A serve log
+                # line makes "that arm changed numerics" checkable.
+                global _HC_ITERS_LOGGED
+                if not _HC_ITERS_LOGGED:
+                    # Once per process, not per layer: 45 layers x 8 workers
+                    # would otherwise bury the line it exists to prove.
+                    print(
+                        f"[gfx906-hc] Sinkhorn iterations {config.hc_sinkhorn_iters}"
+                        f" -> {self.mhc_sinkhorn_iterations} "
+                        f"(VLLM_GFX906_HC_ITERS={_iters!r}): NUMERICS CHANGED, "
+                        f"this boot is not production",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    _HC_ITERS_LOGGED = True
             if _ablate.on("mhc_sinkhorn"):
                 self.mhc_sinkhorn_iterations = 1
 
