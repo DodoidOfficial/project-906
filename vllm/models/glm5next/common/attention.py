@@ -7,6 +7,7 @@ from torch import nn
 from transformers import Glm5NextTextConfig
 
 from vllm import envs
+from vllm import gfx906_ablate as _ablate
 from vllm.config import (
     CacheConfig,
     VllmConfig,
@@ -621,4 +622,12 @@ class Glm5NextMLAAttention(nn.Module):
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         # The wrapper also runs the sparse indexer before MLA attention.
+        if _ablate.on("attn_mla"):
+            # Marginal-cost seam: latent projections, the QSA indexer, the FA
+            # decode kernel, o_proj and this block's all-reduce. Note the KV
+            # CACHE READ disappears with it -- that is the point (it is the one
+            # O(S) term in the step), but it means the arm is not "attention
+            # math", it is "attention including its memory traffic".
+            # See vllm/gfx906_ablate.py.
+            return torch.zeros_like(hidden_states)
         return self.mla_attn(positions, hidden_states)

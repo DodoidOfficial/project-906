@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Tests for the marginal-cost ablation seams (vllm/gfx906_ablate.py).
+
+CPU-only, no device, no distributed init. Two jobs:
+
+1. The mask is parsed from the environment at import and each arm switches
+   exactly its own seam -- an arm that silently does nothing would produce a
+   delta of ~0 and be read as "that subsystem is free".
+2. Every arm in `ARMS` still has a call site in the tree. That is the failure
+   mode that matters over here: seams get moved or renamed during refactors, a
+   seamless arm measures the baseline, and the resulting table looks like the
+   whole step is free.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+import vllm.gfx906_ablate as ablate
+
+REPO = Path(__file__).resolve().parents[1]
+
+#: arm -> (file, marker) that must exist for the arm to be real.
+SEAM_SITES: dict[str, tuple[str, str]] = {
+    "moe_kernels": (
+        "vllm/model_executor/layers/fused_moe/experts/gfx906_w4a16_moe.py",
+        '_ablate.on("moe_kernels")',
+    ),
+    "moe": ("vllm/models/glm5next/common/model.py", '_ablate.on("moe")'),
+    "mlp": ("vllm/models/glm5next/common/model.py", '_ablate.on("mlp")'),
+    "attn_mla": (
+        "vllm/models/glm5next/common/attention.py",
+        '_ablate.on("attn_mla")',
+    ),
+    "attn_kda": ("vllm/models/glm5next/common/kda.py", '_ablate.on("attn_kda")'),
+    "draft": ("vllm/models/glm5next/common/mtp.py", '_ablate.on("draft")'),
+    "lmhead": (
+        "vllm/model_executor/layers/logits_processor.py",
+        '_ablate.on("lmhead")',
+    ),
+    "ar": (
+        "vllm/distributed/communication_op.py",
+        '_ablate_on("ar")',
+    ),
+}
+
+
+def _run_with_env(code: str, env_extra: dict[str, str] | None):
+    env = dict(os.environ)
+    env.pop("VLLM_GFX906_ABLATE", None)
+    env.update(env_extra or {})
+    out = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=REPO,
+        timeout=600,
+    )
+    assert out.returncode == 0, out.stderr[-2000:]
+    # Importing vllm can print to stdout; the probe's own line is the last one.
+    return out.stdout.strip().splitlines()[-1]
+
+
+def test_default_off_in_a_fresh_process():
+    """Unset env => no seam active, so a production boot is untouched."""
+    code = (
+        "import vllm.gfx906_ablate as a;"
+        "print(len(a.MASK), a.active(), a.on('moe'), a.on('ar'))"
+    )
+    assert _run_with_env(code, None) == "0 False False False"
+
+
+@pytest.mark.parametrize(
+    "spec,expected",
+    [
+        ("moe", {"moe"}),
+        ("moe_kernels", {"moe_kernels"}),
+        (" attn_kda , lmhead ", {"attn_kda", "lmhead"}),
+        ("ar;draft", {"ar", "draft"}),
+        ("moe,moe", {"moe"}),
+    ],
+)
+def test_mask_parsing(spec: str, expected: set[str]):
+    code = (
+        "import vllm.gfx906_ablate as a;"
+        "print(sorted(a.MASK), "
+        + ", ".join(f"a.on({n!r})" for n in ablate.ARMS)
+        + ")"
+    )
+    out = _run_with_env(code, {"VLLM_GFX906_ABLATE": spec})
+    # printed looks like: "['moe'] True False False False False False False False"
+    listed, rest = out.split("]", 1)
+    assert eval(listed + "]") == sorted(expected)  # noqa: S307 - test-local
+    flags = [f.strip() for f in rest.split()]
+    assert flags == [str(n in expected) for n in ablate.ARMS], (
+        f"spec={spec!r}: arm switched the wrong seam"
+    )
+
+
+def test_unknown_arm_is_reported_and_not_active():
+    code = (
+        "import vllm.gfx906_ablate as a;"
+        "print(a.unknown(), a.on('typo_arm'), a.active())"
+    )
+    out = _run_with_env(code, {"VLLM_GFX906_ABLATE": "typo_arm,moe"})
+    assert out == "['typo_arm'] False True"
+
+
+def test_unknown_arm_banner_separates_live_from_typo():
+    saved_mask, saved_raw = ablate.MASK, ablate._RAW
+    try:
+        ablate.MASK = frozenset({"moe", "bogus"})
+        ablate._RAW = "moe,bogus"
+        line = ablate.banner()
+        assert "ACTIVE ARMS ['moe']" in line, line
+        assert "UNKNOWN ARMS IGNORED: ['bogus']" in line, line
+        # A typo-only setting must not claim an active arm.
+        ablate.MASK = frozenset({"bogus"})
+        assert "no known arm active" in ablate.banner()
+    finally:
+        ablate.MASK, ablate._RAW = saved_mask, saved_raw
+
+
+@pytest.mark.parametrize("arm", ablate.ARMS)
+def test_every_arm_still_has_a_call_site(arm: str):
+    """An arm whose seam was refactored away measures the baseline: 0 delta,
+    and the table then claims the subsystem costs nothing."""
+    path, marker = SEAM_SITES[arm]
+    src = (REPO / path).read_text()
+    assert marker in src, f"seam for arm {arm!r} vanished from {path}"
+    assert "gfx906_ablate" in src, f"{path} no longer imports the ablate helper"
+
+
+@pytest.mark.parametrize(
+    "arm,scope_marker,launch_marker",
+    [
+        # The routed-expert seam has to fire BEFORE any routing/GEMM launch, or
+        # an "ablated" arm still pays for the kernels it claims to delete.
+        # Scoped to the enclosing function: the align helper is *defined* above
+        # apply(), so a whole-file line search would find the definition.
+        (
+            "moe_kernels",
+            "    def apply(",
+            "_moe_align_block_size_fused_m1(",
+        ),
+        (
+            "ar",
+            "def tensor_model_parallel_all_reduce(",
+            "get_tp_group().all_reduce(",
+        ),
+    ],
+)
+def test_seam_precedes_the_work_it_replaces(arm, scope_marker, launch_marker):
+    path = SEAM_SITES[arm][0]
+    src = (REPO / path).read_text().splitlines()
+    start = next(i for i, l in enumerate(src) if l.startswith(scope_marker))
+    body = src[start:]
+    seam = next(i for i, l in enumerate(body) if SEAM_SITES[arm][1] in l)
+    work = next(i for i, l in enumerate(body) if launch_marker in l)
+    assert seam < work, (
+        f"{path}:{start}: seam at +{seam} sits after the work at +{work}"
+    )
+
+
+def test_arms_tuple_and_site_table_agree():
+    assert set(SEAM_SITES) == set(ablate.ARMS), (
+        "add the new arm to both vllm/gfx906_ablate.ARMS and SEAM_SITES"
+    )
+
+
+def test_ar_seam_replaces_the_collective_with_a_clone(monkeypatch):
+    """`ar` must not alias its input: the caller adds bias IN PLACE into the
+    returned tensor, which under graph capture is a producer's static buffer."""
+    import torch
+
+    import vllm.distributed.communication_op as comm
+
+    calls: list[int] = []
+
+    class _FakeGroup:
+        def all_reduce(self, t):
+            calls.append(1)
+            return t * 8  # distinguishable, so the test can see it ran
+
+    monkeypatch.setattr(comm, "get_tp_group", lambda: _FakeGroup())
+    saved = ablate.MASK
+    try:
+        x = torch.ones(4, 8)
+
+        ablate.MASK = frozenset()
+        out = comm.tensor_model_parallel_all_reduce(x)
+        assert calls == [1], "collective skipped with no arm set"
+        assert torch.equal(out, torch.full((4, 8), 8.0))
+
+        ablate.MASK = frozenset({"ar"})
+        out = comm.tensor_model_parallel_all_reduce(x)
+        assert calls == [1], "collective still ran while the ar arm is active"
+        assert torch.equal(out, x)
+        assert out.data_ptr() != x.data_ptr(), "ar seam aliased instead of cloning"
+        out += 1.0  # the caller's in-place bias add
+        assert torch.equal(x, torch.ones(4, 8)), "in-place bias wrote through"
+    finally:
+        ablate.MASK = saved

@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm import gfx906_ablate as _ablate
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
@@ -455,6 +456,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        if _ablate.on("attn_kda"):
+            # Marginal-cost seam for the GDN/KDA hybrid layers (in_proj GEMMs,
+            # the recurrent kernel, out_proj, its all-reduce). The recurrent
+            # STATE is stateful KV-like memory: skipping its update is fine for
+            # timing (temp=0, garbage text) and would be fatal for accuracy --
+            # never read a token diff out of this arm. vllm/gfx906_ablate.py.
+            return torch.zeros_like(hidden_states)
         num_tokens = hidden_states.size(0)
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]

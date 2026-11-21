@@ -21,6 +21,7 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
 from vllm import envs
+from vllm import gfx906_ablate as _ablate
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEActivationFormat,
     FusedMoEExpertsModular,
@@ -441,6 +442,15 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             "gfx906 W4A16 MoE kernel requires fp16 activations, "
             f"got {hidden_states.dtype}"
         )
+
+        # Marginal-cost seam (VLLM_GFX906_ABLATE=moe_kernels): no align / gemm1 /
+        # act / gemm2 launches. The memset is not lazy padding -- `output` is
+        # read by the MoE all-reduce downstream, and the validation asserts
+        # above stay live so the arm remains shape-faithful. Read
+        # vllm/gfx906_ablate.py before quoting a number from this arm.
+        if _ablate.on("moe_kernels"):
+            output.zero_()
+            return
 
         # BM=8 (NPT=2, 3 blocks/CU) beats BM=16 at prefill sizes: measured
         # M=512 w13 2917->2247us, M=128 1811->933us. BM=8 loses below em~1024

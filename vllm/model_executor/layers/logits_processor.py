@@ -8,6 +8,7 @@ from functools import cache
 import torch
 import torch.nn.functional as F
 
+from vllm import gfx906_ablate as _ablate
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
@@ -104,6 +105,26 @@ class LogitsProcessor(PluggableLayer):
     ) -> torch.Tensor | None:
         if self.logits_as_input:
             logits = hidden_states
+        elif _ablate.on("lmhead"):
+            # Marginal-cost seam: the vocab-parallel logits GEMM plus its
+            # gather/all-reduce, for the target verify head AND the draft head
+            # (both come through here). ~2.4 GiB/token of fp16 weight at
+            # TP=8 -- the largest single weight read in the step. Logits are a
+            # constant zero row, so sampling is degenerate but well-formed and
+            # the step shape is untouched. See vllm/gfx906_ablate.py.
+            # Shape must match what _get_logits would have returned, including
+            # the skip_gather callers that expect the UNSHARDED local slab.
+            width = (
+                lm_head.num_embeddings_per_partition
+                if skip_gather
+                else self.vocab_size
+            )
+            logits = torch.zeros(
+                hidden_states.shape[0],
+                width,
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
         else:
             # Get the logits for the next tokens.
             logits = self._get_logits(

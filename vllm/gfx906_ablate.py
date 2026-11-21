@@ -1,0 +1,164 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Marginal-cost ablation seams for the gfx906 decode step.
+
+WHY THIS EXISTS
+    The graphed GLM-5.3-Flash decode step is ~122 ms/token and nobody had ever
+    attributed it. The fork's existing attribution tool is a CUDA-event
+    forward-hook plugin (``docs/gfx906/DEVLOG-profiling-tooling.md``,
+    ``phase_profile_results.md``), and for THIS workload that tool is not merely
+    noisy, it is structurally incapable of the job: under FULL-graph replay the
+    Python ``forward`` of every module is *never called* -- the captured graph
+    replays kernels and the host does nothing. An eager-mode hook ledger
+    therefore measures a different program. That is exactly how "MoE is 76 % of
+    the step" was produced and then quoted for three rounds: the R5 artifact
+    (``/home/user/tmp-gfx906-native/prof_out.json``, boot log
+    ``prof_boot12.log`` ``enforce_eager=True``) sums its buckets to 420.4 ms/step
+    against a 257.5 ms wall step in the *same* boot, counts 121.8 MoE calls per
+    step where serving runs 44, and prices a MoE call at 2 330 us against the
+    ~110 us the kernels actually need (measured, graph-replayed,
+    ``docs/gfx906/plan-moe-megakernel.md`` sec.7). See also
+    ``PROFILE-k4-step-ledger.md``: "the ledger's relative breakdown is
+    trustworthy ... its absolute per-bucket numbers overstate eager-only costs".
+
+    The same argument kills any *runtime* toggle of a seam: whether a kernel
+    runs is decided at capture time, so the mask is parsed ONCE, at import, and
+    each arm needs its own boot + capture. ``~/vllm-native/_glm53_ablate.py``
+    already boots one server per arm, so arms cost ~10 min each and there is no
+    cheaper honest option.
+
+METHOD
+    Delete a subsystem's GPU work, keep every shape, re-measure ms/step. The
+    difference is that subsystem's marginal cost in the production graph --
+    collectives included on both sides unless the seam is itself a collective
+    arm. Numbers come out of ``VLLM_GFX906_STEP_TIMER`` (wall ms/step,
+    ``vllm/gfx906_step_timer.py``), never tokens/s: ablating anything changes
+    the logits, hence the accept length, hence tokens-per-step, so t/s confounds
+    exactly what is being measured. ms/step is robust because the verify width
+    (M = 1 + N) and the draft-pass count are fixed per step regardless of
+    acceptance.
+
+ARMS (``VLLM_GFX906_ABLATE``, comma-separated, default unset = no seams = a
+byte-identical production run)
+
+    moe_kernels  routed-expert kernels only (align, gemm1, act, gemm2) in
+                 Gfx906WNA16Experts.apply(). Gate, shared expert, MoE
+                 all-reduce and prepare/finalize all still run.
+    moe          the whole Glm5NextMoE: gate, routed experts, shared expert and
+                 the MoE's own all-reduce.
+    mlp          Glm5NextMLP (dense layers + shared experts when unfused).
+    attn_mla     Glm5NextMLAAttention.forward -- Q projection, the sparse
+                 indexer, the FA decode kernel, o projection, its all-reduce.
+    attn_kda     Glm5NextLinearAttention.forward (the GDN/KDA hybrid layers).
+    draft        Glm5NextMultiTokenPredictorLayer: the MTP block, keeping the
+                 proposer loop, the draft head and the M=3 verify shape intact
+                 so the step structure does not change under the measurement.
+    lmhead       the vocab-parallel logits GEMM + gather (target and draft
+                 heads alike). The per-token fp16 mass here is ~2.4 GiB.
+    ar           tensor-parallel all-reduce, replaced by a memcpy. The clone is
+                 NOT an optimisation: returning ``input_`` itself would let the
+                 caller's in-place bias add scribble on a graph-static buffer.
+                 Consequence: this arm measures "collectives minus a ~24 KB
+                 copy", i.e. it UNDERSTATES the collective cost slightly.
+
+RULES FOR A SEAM HERE
+    * Off by default. ``on()`` returns False unless the arm is named.
+    * The replacement must be shape-correct and allocation-only (``zeros_like``
+      / ``clone``): capture-safe, no host sync, no D2H.
+    * Ablated output is garbage but finite. Never read a token diff from an
+     ablated arm; only ms/step.
+    * A seam that silently changes the *shape* of the step (draft pass count,
+      verify width, number of collectives) invalidates the comparison -- say so
+      in the arm's comment if it does.
+
+Not registered in ``vllm/envs.py``: every other ``VLLM_GFX906_*`` knob is read
+straight from ``os.environ`` (``gfx906_step_timer._flag``), and this one must be
+readable before ``vllm.envs`` is importable from the low-level modules that
+carry seams (``vllm.distributed.communication_op``).
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+ARMS: tuple[str, ...] = (
+    "moe_kernels",
+    "moe",
+    "mlp",
+    "attn_mla",
+    "attn_kda",
+    "draft",
+    "lmhead",
+    "ar",
+)
+
+_RAW = os.environ.get("VLLM_GFX906_ABLATE", "") or ""
+
+
+def _parse(raw: str) -> frozenset[str]:
+    names = {n.strip() for n in raw.replace(";", ",").split(",") if n.strip()}
+    return frozenset(names)
+
+
+#: Parsed at import on purpose: capture freezes what runs, so a mask that can
+#: change later would be a lie.
+MASK = _parse(_RAW)
+KNOWN = frozenset(ARMS)
+_logged: set[str] = set()
+
+
+def active() -> bool:
+    """True if any arm is requested (including an unknown name)."""
+    return bool(MASK)
+
+
+def on(arm: str) -> bool:
+    """True iff `arm` is a known arm and is requested. Logs once per process.
+
+    Unknown names are False by construction: a typo in VLLM_GFX906_ABLATE must
+    read as "that seam never fired", never as a seam that quietly does nothing
+    while the table claims a measurement. `banner()` reports the typos.
+
+    The log line is the audit trail: any serve log containing it must have its
+    numbers labelled as ablation numbers, not production numbers. It goes to
+    stderr so stdout stays machine-readable.
+    """
+    if arm not in MASK or arm not in KNOWN:
+        return False
+    if arm not in _logged:
+        _logged.add(arm)
+        # print(), not the vllm logger: seams live in modules imported before
+        # logging is configured, and this line must survive into server.log.
+        print(
+            f"[gfx906-ablate] seam {arm!r} ACTIVE -- this run measures marginal "
+            f"cost, not production (VLLM_GFX906_ABLATE={_RAW!r}). Metric: "
+            f"steptimer ms/step, never t/s.",
+            file=sys.stderr,
+            flush=True,
+        )
+    return True
+
+
+def unknown() -> list[str]:
+    """Requested names that no seam implements (typo guard)."""
+    return sorted(MASK - KNOWN)
+
+
+def banner() -> str:
+    """One-line summary for the serve log, emitted right before graph capture."""
+    live = sorted(MASK & KNOWN)
+    if live:
+        line = (
+            f"[gfx906-ablate] ACTIVE ARMS {live} -- this boot measures "
+            f"marginal cost, not production; read ms/step, never t/s "
+            f"(VLLM_GFX906_ABLATE={_RAW!r})"
+        )
+    else:
+        line = (
+            f"[gfx906-ablate] no known arm active (VLLM_GFX906_ABLATE={_RAW!r}) "
+            f"-- this boot is production"
+        )
+    bad = unknown()
+    if bad:
+        line += f"  |  UNKNOWN ARMS IGNORED: {bad}; known: {', '.join(ARMS)}"
+    return line

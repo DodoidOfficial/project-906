@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm import gfx906_step_timer
+from vllm import gfx906_ablate, gfx906_step_timer
 from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
@@ -908,6 +908,13 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        # Last moment before CUDA graphs freeze what actually runs: an ablation
+        # seam decided after this point would change Python but not the replayed
+        # graph, so announce the arms here and leave them in the log.
+        # See vllm/gfx906_ablate.py.
+        if gfx906_ablate.active():
+            print(gfx906_ablate.banner(), flush=True)
+
         warmup_sizes: list[int] = []
 
         if (

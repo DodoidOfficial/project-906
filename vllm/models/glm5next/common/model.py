@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm import gfx906_ablate as _ablate
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -201,6 +202,11 @@ class Glm5NextMLP(nn.Module):
             self.act_fn = SiluAndMul()
 
     def forward(self, x):
+        if _ablate.on("mlp"):
+            # Marginal-cost seam: dense FFNs and the shared expert (when it is
+            # not fused into the MoE). Covers the down_proj all-reduce too, so
+            # read it together with the `ar` arm. vllm/gfx906_ablate.py.
+            return torch.zeros_like(x)
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -321,6 +327,13 @@ class Glm5NextMoE(nn.Module):
         already_sequence_parallel: bool = False,
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
+
+        # Marginal-cost seam (VLLM_GFX906_ABLATE=moe): gate + routed experts +
+        # shared expert + the MoE's own TP all-reduce. The routed-kernel-only
+        # slice is the separate `moe_kernels` arm inside
+        # Gfx906WNA16Experts.apply(). See vllm/gfx906_ablate.py.
+        if _ablate.on("moe"):
+            return torch.zeros_like(hidden_states)
 
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
