@@ -1592,9 +1592,26 @@ class RocmPlatform(Platform):
         else:
             return torch.float8_e4m3fn
 
+    _gfx906_ar_logged = False
+
     @classmethod
     def use_custom_allreduce(cls) -> bool:
         # We only enable custom allreduce for MI300 series
+        if envs.VLLM_GFX906_CUSTOM_AR and "gfx94" not in _GCN_ARCH:
+            # Lab opt-in (VLLM_GFX906_CUSTOM_AR=1). The kernel is already built
+            # for this arch; upstream simply never whitelists CDNA1. Everything
+            # that could make it unsafe is still checked downstream by
+            # CustomAllreduce.__init__ (P2P reachability, world size, message
+            # size, capture registration), which disables itself and falls back
+            # to RCCL rather than failing -- so this flag can only ever change
+            # which all-reduce runs, never whether the step works.
+            if not RocmPlatform._gfx906_ar_logged:
+                RocmPlatform._gfx906_ar_logged = True
+                logger.info(
+                    "gfx906: custom all-reduce requested via "
+                    "VLLM_GFX906_CUSTOM_AR=1 (arch=%s); RCCL stays as the "
+                    "fallback if CustomAllreduce declines.", _GCN_ARCH)
+            return True
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 
     @classmethod

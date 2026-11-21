@@ -1581,6 +1581,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # CDNA3 -- gfx906); changes attention semantics, see
     # models/glm5next/common/attention.py::_dense_mla_requested.
     "VLLM_GLM5NEXT_DENSE_MLA": lambda: os.environ.get("VLLM_GLM5NEXT_DENSE_MLA", "0") == "1",
+    # Opt in to vLLM's custom (IPC one-shot) all-reduce kernel on gfx906. The
+    # kernel itself is compiled (csrc/custom_all_reduce.cu is in
+    # VLLM_STABLE_EXT_SRC); upstream only whitelists gfx94x/95x, and
+    # RocmPlatform.use_custom_allreduce() is what hides it. Measured reason to
+    # care: RCCL costs 353 us for a 24 kB all-reduce on 8 MI50s (size-flat from
+    # 24 kB to 512 kB, i.e. protocol latency) and a decode step does ~92 of them.
+    "VLLM_GFX906_CUSTOM_AR": lambda: os.environ.get("VLLM_GFX906_CUSTOM_AR", "0") == "1",
     # Opt in to running GLM-5.3-Flash's REAL DSA sparse path on gfx906 (no
     # AITER). The indexer's kpool>1 path degrades to torch / in-tree Triton
     # fallbacks (fp8_mqa_logits_torch, deep_select_topk); without this the ROCm
