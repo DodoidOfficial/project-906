@@ -1598,20 +1598,22 @@ class RocmPlatform(Platform):
     def use_custom_allreduce(cls) -> bool:
         # We only enable custom allreduce for MI300 series
         if envs.VLLM_GFX906_CUSTOM_AR and "gfx94" not in _GCN_ARCH:
-            # Lab opt-in (VLLM_GFX906_CUSTOM_AR=1). The kernel is already built
-            # for this arch; upstream simply never whitelists CDNA1. Everything
-            # that could make it unsafe is still checked downstream by
-            # CustomAllreduce.__init__ (P2P reachability, world size, message
-            # size, capture registration), which disables itself and falls back
-            # to RCCL rather than failing -- so this flag can only ever change
-            # which all-reduce runs, never whether the step works.
+            # NOTE (measured 2026-11-21): clearing THIS gate is not enough. On a
+            # PCIe-only mesh CustomAllreduce.__init__ and should_custom_ar()
+            # apply the same fully_connected condition, and the C++ kernel
+            # declines as well -- silently, because the low-level all_reduce()
+            # discards its status. So this flag currently changes nothing; the
+            # first line below says so instead of implying success.
             if not RocmPlatform._gfx906_ar_logged:
                 RocmPlatform._gfx906_ar_logged = True
-                logger.info(
-                    "gfx906: custom all-reduce requested via "
-                    "VLLM_GFX906_CUSTOM_AR=1 (arch=%s); RCCL stays as the "
-                    "fallback if CustomAllreduce declines.", _GCN_ARCH)
-            return True
+                logger.warning(
+                    "gfx906: VLLM_GFX906_CUSTOM_AR=1 is a no-op on this box. "
+                    "arch=%s is 2-hop PCIe and not fully connected, so "
+                    "CustomAllreduce declines and every collective goes to RCCL "
+                    "(353 us per 24 kB, ~92 per step). Turning this on needs a "
+                    "gfx906 one-shot kernel, not a flag: "
+                    "docs/gfx906/plan-allreduce-one-shot.md", _GCN_ARCH)
+            return False
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 
     @classmethod
