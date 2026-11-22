@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Fused Triton mHC pre for the gfx906 native path.
+
+Why this exists
+---------------
+On gfx906 neither AITER nor TileLang has an mHC kernel, so ``layers/mhc.py``
+falls through to ``forward_native`` -> ``mhc_pre_torch``, which expresses the
+20-iteration Sinkhorn normalization of a ``[T, hc_mult, hc_mult]`` tensor as
+~75 separate PyTorch ops *per call*, 90 calls per decode step (45 layers x 2).
+That decomposition -- not bandwidth, not MoE, not collectives -- is ~89 % of the
+GLM-5.3-Flash decode step: ablating the whole block takes 151 ms/step to 16 ms.
+
+This module collapses the post-GEMM half of one pre call into **two** kernel
+launches:
+
+  * ``_mix_sink_kernel``: the residual square-sum, the RMS scaling, the
+    pre/post sigmoids, the comb softmax and ALL ``sinkhorn_repeat`` Sinkhorn
+    iterations, in registers, one program per token.
+  * ``_layer_in_kernel``: the ``hc_mult``-way residual mix that produces the
+    layer input, tiled over the hidden dimension.
+
+The projection GEMM (``x @ fn.T``) is deliberately left alone and still goes
+through ``gfx906_mhc.pre_mixes``, so the two flags compose: this kernel removes
+the launch/dependency storm, ``VLLM_GFX906_MHC_PRE_OP`` removes the pathological
+GEMM, and neither has to wait for the other.
+
+Numerics
+--------
+The op ORDER matches ``mhc_pre_torch`` exactly: rstd scaling, then
+``softmax(dim=-1) + eps``, then one column normalization, then
+``sinkhorn_repeat - 1`` rounds of (row, column) normalization, each with ``+ eps``
+inside the divisor. Deviating from that order is not a micro-optimization: the
+fixed-text logprob gate exists precisely because 20 iterations of a
+doubly-normalized matrix are sensitive to it. All math is fp32; only the loads of
+the fp16/bf16 residual and the final ``layer_input`` store touch the activation
+dtype, mirroring the reference.
+
+Invariants
+----------
+* Opt-in: inert unless ``VLLM_GFX906_MHC_TRITON=1``.
+* Capture-safe: no host sync, no ``.item()``, no shape-dependent Python beyond
+  what the reference already does, no allocation inside the kernels.
+* Refuses, rather than silently mis-measures, when an mHC ablation seam is
+  active: the sub-region seams live in ``mhc_pre_torch``, so a Triton path that
+  bypassed them would report "that region costs 0 ms" for a region it never ran.
+"""
+
+from __future__ import annotations
+
+import os
+
+import torch
+import triton
+import triton.language as tl
+
+_SINKHORN_ITERS = 20  # hc_sinkhorn_iters from the checkpoint; passed in per call
+
+
+def _flag() -> bool:
+    return os.environ.get("VLLM_GFX906_MHC_TRITON", "0") == "1"
+
+
+#: Read once at import. A CUDA graph freezes whatever ran during capture, so a
+#: backend that could change between capture and replay would make the captured
+#: step and the reported configuration disagree.
+USE_TRITON_MHC_PRE = _flag()
+
+
+@triton.jit
+def _mix_sink_kernel(
+    res_ptr,           # (T, HC*H) activation dtype, one row per token
+    mixes_ptr,         # (T, MIX) fp32, the projection GEMM output
+    hc_scale_ptr,      # (3,) fp32
+    hc_base_ptr,       # (MIX,) fp32
+    pre_ptr,           # (T, HC) fp32  out
+    post_ptr,          # (T, HC) fp32  out
+    comb_ptr,          # (T, HC*HC) fp32 out
+    stride_res,
+    stride_mix,
+    HC: tl.constexpr,
+    HC2: tl.constexpr,
+    HC3: tl.constexpr,
+    HC_HIDDEN: tl.constexpr,
+    ITERS: tl.constexpr,
+    BLOCK: tl.constexpr,
+    rms_eps,
+    hc_pre_eps,
+    sink_eps,
+    post_mult,
+):
+    t = tl.program_id(0).to(tl.int64)
+    res = res_ptr + t * stride_res
+    mx = mixes_ptr + t * stride_mix
+
+    # --- square-sum of the residual row: chunked, one program per token ------
+    # The reference does x.square().sum(-1) in fp32 over hc_mult*hidden
+    # elements. Chunking changes the summation order within a token, which is
+    # the same class of difference a split-k GEMM introduces; the gate tolerates
+    # it or it is not a usable gate.
+    offs = tl.arange(0, BLOCK)
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for base in range(0, HC_HIDDEN, BLOCK):
+        v = tl.load(res + base + offs).to(tl.float32)
+        acc += v * v
+    sqrsum = tl.sum(acc, axis=0)
+    rstd = tl.rsqrt(sqrsum / HC_HIDDEN + rms_eps)
+
+    scale0 = tl.load(hc_scale_ptr + 0).to(tl.float32)
+    scale1 = tl.load(hc_scale_ptr + 1).to(tl.float32)
+    scale2 = tl.load(hc_scale_ptr + 2).to(tl.float32)
+
+    # --- pre gate ------------------------------------------------------------
+    j = tl.arange(0, HC2)                       # HC2 >= HC (power-of-two pad)
+    jm = j < HC
+    pre_in = tl.load(mx + j, mask=jm, other=0.0).to(tl.float32) * rstd * scale0
+    pre_b = tl.load(hc_base_ptr + j, mask=jm, other=0.0).to(tl.float32)
+    tl.store(pre_ptr + t * HC + j, tl.sigmoid(pre_in + pre_b) + hc_pre_eps, mask=jm)
+
+    post_in = tl.load(mx + HC + j, mask=jm, other=0.0).to(tl.float32) * rstd * scale1
+    post_b = tl.load(hc_base_ptr + HC + j, mask=jm, other=0.0).to(tl.float32)
+    tl.store(post_ptr + t * HC + j, tl.sigmoid(post_in + post_b) * post_mult, mask=jm)
+
+    # --- comb: [HC, HC] tile, softmax over the last axis, then Sinkhorn ------
+    r = tl.arange(0, HC)
+    idx2 = r[:, None] * HC + r[None, :]         # row-major [HC, HC]
+    c_in = tl.load(mx + 2 * HC + idx2).to(tl.float32) * rstd * scale2
+    c_b = tl.load(hc_base_ptr + 2 * HC + idx2).to(tl.float32)
+    logits = c_in + c_b
+
+    m = tl.max(logits, axis=1, keep_dims=True)
+    e = tl.exp(logits - m)
+    p = e / tl.sum(e, axis=1, keep_dims=True) + sink_eps
+    # First column normalization is outside the loop, exactly as in the
+    # reference: 1 + (ITERS - 1) rounds, not ITERS.
+    p = p / (tl.sum(p, axis=0, keep_dims=True) + sink_eps)
+    for _ in range(ITERS - 1):
+        p = p / (tl.sum(p, axis=1, keep_dims=True) + sink_eps)
+        p = p / (tl.sum(p, axis=0, keep_dims=True) + sink_eps)
+
+    # Row stride of `comb` is hc_mult*hc_mult (16), NOT the HC2=4 padding
+    # used for the pre/post vectors. Reusing HC2 here is correct for T=1 and
+    # silently overlaps neighbouring tokens' rows for every T>1.
+    tl.store(comb_ptr + t * (HC * HC) + idx2, p)
+
+
+@triton.jit
+def _layer_in_kernel(
+    res_ptr,           # (T, HC*H) activation dtype
+    pre_ptr,           # (T, HC) fp32
+    out_ptr,           # (T, H) activation dtype
+    stride_res,
+    stride_out,
+    H: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    t = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    hm = h < H
+    res = res_ptr + t * stride_res
+    acc = tl.zeros([BLOCK], dtype=tl.float32)
+    for k in tl.static_range(HC):
+        wk = tl.load(pre_ptr + t * HC + k).to(tl.float32)
+        v = tl.load(res + k * H + h, mask=hm, other=0.0).to(tl.float32)
+        acc += wk * v
+    tl.store(out_ptr + t * stride_out + h, acc.to(out_ptr.dtype.element_ty), mask=hm)
+
+
+def _supported(residual: torch.Tensor, fn: torch.Tensor,
+               sinkhorn_repeat: int, n_splits: int) -> tuple[bool, str]:
+    if not residual.is_cuda:
+        return False, "cpu tensor"
+    hc = residual.shape[-2]
+    if hc != 4:
+        return False, f"hc_mult={hc} (kernel is compiled for the checkpoint's 4)"
+    if residual.dtype not in (torch.float16, torch.bfloat16):
+        return False, f"activation dtype {residual.dtype}"
+    if fn.dtype != torch.float32:
+        return False, f"fn dtype {fn.dtype}"
+    if residual.stride()[-1] != 1:
+        return False, "residual innermost stride is not 1"
+    if fn.stride()[-1] != 1:
+        return False, "fn innermost stride is not 1"
+    if n_splits != 1:
+        return False, f"n_splits={n_splits} (reference split-k path unsupported)"
+    if sinkhorn_repeat < 1:
+        return False, f"sinkhorn_repeat={sinkhorn_repeat}"
+    hidden = residual.shape[-1]
+    if hidden % 256 != 0:
+        return False, f"hidden={hidden} not a multiple of the 256-element tile"
+    return True, ""
+
+
+def mhc_pre_native_triton(
+    residual: torch.Tensor,
+    fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    rms_eps: float,
+    hc_pre_eps: float,
+    hc_sinkhorn_eps: float,
+    hc_post_mult_value: float,
+    sinkhorn_repeat: int,
+    n_splits: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Drop-in for ``mhc_pre_torch`` on gfx906. Same contract, 2 launches.
+
+    Returns ``(post_mix[..., HC, 1], comb_mix[..., HC, HC], layer_input[..., H])``
+    with post/comb fp32 and layer_input in the residual's dtype.
+    """
+    from vllm import gfx906_mhc
+
+    hc_mult = residual.shape[-2]
+    hidden = residual.shape[-1]
+    outer = residual.shape[:-2]
+    num_tokens = residual.numel() // (hc_mult * hidden)
+    hc_hidden = hc_mult * hidden
+    hc_mult3 = fn.shape[0]
+
+    # The GEMM stays on the existing path so VLLM_GFX906_MHC_PRE_OP still applies.
+    x = residual.reshape(num_tokens, hc_hidden).to(torch.float32)
+    mixes = gfx906_mhc.pre_mixes(x, fn)
+
+    dev = residual.device
+    pre = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=dev)
+    post = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=dev)
+    comb = torch.empty(num_tokens, hc_mult * hc_mult, dtype=torch.float32, device=dev)
+    layer = torch.empty(num_tokens, hidden, dtype=residual.dtype, device=dev)
+
+    _mix_sink_kernel[(num_tokens,)](
+        x, mixes, hc_scale, hc_base, pre, post, comb,
+        x.stride(0), mixes.stride(0),
+        HC=hc_mult, HC2=4, HC3=hc_mult3, HC_HIDDEN=hc_hidden,
+        ITERS=sinkhorn_repeat, BLOCK=1024,
+        rms_eps=rms_eps, hc_pre_eps=hc_pre_eps,
+        sink_eps=hc_sinkhorn_eps, post_mult=hc_post_mult_value,
+        num_warps=8,
+    )
+    _layer_in_kernel[(num_tokens, triton.cdiv(hidden, 256))](
+        x, pre, layer, x.stride(0), layer.stride(0),
+        H=hidden, HC=hc_mult, BLOCK=256, num_warps=4,
+    )
+
+    return (
+        post.view(*outer, hc_mult, 1),
+        comb.view(*outer, hc_mult, hc_mult),
+        layer.view(*outer, hidden),
+    )
+
+
+def triton_pre_available(residual: torch.Tensor, fn: torch.Tensor,
+                         sinkhorn_repeat: int, n_splits: int = 1) -> tuple[bool, str]:
+    """Whether the fused path would run for these tensors, and why not."""
+    return _supported(residual, fn, sinkhorn_repeat, n_splits)

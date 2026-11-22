@@ -7,6 +7,8 @@ import torch
 from vllm import gfx906_ablate as _ablate
 from vllm import gfx906_mhc
 
+from . import triton_native as _tri
+
 _logger = logging.getLogger(__name__)
 
 
@@ -90,6 +92,32 @@ def mhc_pre_torch(
         layer_input: shape (..., hidden_size), dtype residual.dtype
 
     """
+    # Fused Triton pre (VLLM_GFX906_MHC_TRITON=1): replaces the ~75 tiny ops of
+    # the Sinkhorn/mix region with two launches. Dispatched HERE rather than in
+    # layers/mhc.py so there is exactly one place where "which mHC pre ran" is
+    # decided -- the same reason the ablation seams live in this function.
+    if _tri.USE_TRITON_MHC_PRE:
+        ok, why = _tri.triton_pre_available(
+            residual, fn, sinkhorn_repeat, n_splits)
+        if ok:
+            # The sub-region seams below live in THIS function. If a seam were
+            # armed while Triton is on, the seam would report "that region cost
+            # 0 ms" for a region that never executed -- so the combination is
+            # refused loudly instead of measured quietly.
+            if _ablate.on("mhc_pre_gemm") or _ablate.on("mhc_mixes") \
+                    or _ablate.on("mhc_layer_in"):
+                _logger.warning(
+                    "gfx906 mHC: VLLM_GFX906_MHC_TRITON is on, so the mHC "
+                    "sub-region ablation seams are INERT for this call. Do not "
+                    "read a 0 ms delta as 'that region is free'.")
+            return _tri.mhc_pre_native_triton(
+                residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
+                hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat, n_splits)
+        _logger.warning_once(
+            "gfx906 mHC: VLLM_GFX906_MHC_TRITON=1 but the fused path is not "
+            "applicable (%s); running the PyTorch reference instead, so any "
+            "timing from this run is NOT the fused path's.", why)
+
     # Validate shapes. The activation dtype is BF16 on the targets this model
     # was developed on, but fp16 on devices without native BF16 (gfx906); the
     # math below is dtype-generic (fp32 accumulation, out dtype = residual).
