@@ -268,14 +268,42 @@ def capture(log: Path, out_root: Path, all_pids: dict[str, int],
                 summary.append((role, r["tid"], r["state"], r["cpu_pct"],
                                 st.get("pc_stable"),
                                 (st.get("instructions") or [None])[0]))
+        # A stable RIP says the thread is in a tight loop. It does NOT say the machine
+        # is stuck: a thread parked in a `sched_yield` retry loop is state=R, ~100% CPU
+        # and pc_stable=True, which RIP-stability alone cannot separate from "frozen on
+        # one instruction". Classify by the wait site, not by stability. Earlier
+        # captures on this box were read as a frozen-CPU host defect on the strength of
+        # pc_stable alone, and were wrong: the RIP was vLLM's own shm_broadcast spin.
+        def kind(stable, ins):
+            ins = ins or ""
+            if not stable:
+                return "EXECUTING"
+            if "sched_yield" in ins:
+                return "BUSY_WAIT(yield_peer_not_published)"
+            if any(w in ins for w in ("futex", "poll", "epoll", "wait")):
+                return "BLOCKED(futex_or_poll)"
+            return "FROZEN_RIP(non_wait_stable)"
+
+        lines = ["role tid state cpu% pc_stable instruction wait_kind"]
+        tally: dict[str, int] = {}
+        for role_, tid_, state_, cpu_, stable_, ins_ in summary:
+            k = kind(stable_, ins_)
+            tally[k] = tally.get(k, 0) + 1
+            lines.append(f"{role_} {tid_} {state_} {cpu_} {stable_} {ins_} {k}")
         (d / "pc_summary.txt").write_text(
-            "role tid state cpu% pc_stable instruction\n"
-            + "\n".join(f"{a} {b} {c} {dd} {e} {f}" for a, b, c, dd, e, f in summary)
-            + "\n\nREAD THIS FIRST: pc_stable=True with state=R and high cpu% is the"
-              " frozen-rip signature from cpu-stuck-threads.md. pc_stable=False with"
-              " state=R means it is genuinely executing -- read gdb_bt_*.txt to see"
-              " what it is spinning on (a collective wait loop would show here)."
-              " state=S means it is not spinning at all: check wchan.\n")
+            "\n".join(lines)
+            + "\n\nTALLY: "
+            + (", ".join(f"{k}={v}" for k, v in sorted(tally.items())) or "none")
+            + "\n\nHOW TO READ THIS: pc_stable=True alone is NOT a defect. A thread in"
+              " a `sched_yield` retry loop is state=R, ~100% CPU and pc_stable=True while"
+              " waiting correctly for a peer that never publishes -- vLLM spins that way"
+              " in shm_broadcast (the reader busy-loop, and the writer's 'block not read"
+              " by all readers' path). So BUSY_WAIT points at the peer or the engine,"
+              " FROZEN_RIP points at the CPU/host, and EXECUTING means nothing is stuck"
+              " there. gdb prints libc-internal frames as `??` because they are not"
+              " dynamic symbols: resolve them using maps_<pid>_maps.txt as"
+              " (frame_addr - map_start) = the libc file offset. Threads with state=S are"
+              " not spinning at all -- check wchan.\n")
         print("[hang_snapshot] pc_summary.txt: "
               + "; ".join(f"{a}/{b} state={c} pc_stable={e}" for a, b, c, dd, e, f
                           in summary), flush=True)
@@ -288,11 +316,27 @@ def capture(log: Path, out_root: Path, all_pids: dict[str, int],
             run(["py-spy", "dump", "--native", "--pid", str(pid)],
                 d / f"pyspy_{role}.txt", 60)
     else:
-        (d / "pyspy.txt").write_text("MISSING: py-spy (pip install py-spy). "
-                                     "Without it the user-space stack of the frozen "
-                                     "thread is not captured, which is the single "
-                                     "most useful artefact here.")
+        (d / "pyspy.txt").write_text(
+            "py-spy present but KNOWN BROKEN on this host: 0.4.4 fails in "
+            "PythonProcessInfo::new with 'Invalid argument (os error 22)' on both "
+            "python 3.12 and 3.14, as self AND as root (ptrace_scope=0), on kernel "
+            "7.1.13-p2p. Do not install or debug it; gdb is the only stack source "
+            "here, and its `??` libc frames resolve via maps_<pid>_maps.txt. "
+            "(the user-space stack of the waiting thread is the single most useful "
+            "artefact in this capture, so its absence costs the diagnosis).")
     run(["rocm-smi", "--showall"], d / "rocm_smi.txt", 60)
+    # gdb prints frames as "0xADDR in ?? () from libc.so.6" on this box: libc internal
+    # functions are not dynamic symbols, so the name is unrecoverable from the core
+    # dump alone. Saving the address maps makes the capture self-contained -- offline,
+    # (frame_addr - mapping_start) is the file offset to look up in libc's disassembly.
+    # Losing this is losing every backtrace in the capture.
+    for pid in sorted(int(x) for x in all_pids.values()):
+        for name in ("maps", "smaps_rollup"):
+            try:
+                shutil.copyfile(f"/proc/{pid}/{name}", d / f"maps_{pid}_{name}.txt")
+            except OSError:
+                pass
+
     run(["sudo", "-n", "dmesg"], d / "dmesg.txt", 60)
     # HSA topology / iommu settings are part of the defect's hypothesis space.
     run(["sudo", "-n", "cat", "/proc/cmdline"], d / "cmdline.txt", 15)
@@ -396,9 +440,14 @@ def main() -> int:
                   f"                {len(hot)} hot/blocked thread(s): "
                   f"{[(h['role'], h['tid'], h['state'], h['cpu_pct']) for h in hot[:6]]}",
                   flush=True)
-            print(f"[hang_snapshot] read the thread_*.json 'state' + 'kstack' "
-                  f"fields: R+empty kstack = the documented frozen-CPU defect; "
-                  f"R+kstack in an ioctl = a wait; S+wchan = blocked elsewhere.",
+            print(f"[hang_snapshot] triage in this order: pc_summary.txt wait_kind "
+                  f"first -- BUSY_WAIT = a peer/engine that never published, FROZEN_RIP "
+                  f"= the host, EXECUTING = nothing stuck there. thread_*.json 'kstack' "
+                  f"only says where the KERNEL sees the thread: an empty kstack means it "
+                  f"is running in user space, which is true of every spin loop and is "
+                  f"NOT evidence of a CPU defect (that misreading cost a whole "
+                  f"investigation). R + kstack in an ioctl = a driver wait; "
+                  f"S + wchan = blocked elsewhere.",
                   flush=True)
             if args.kill_after > 0:
                 time.sleep(args.kill_after)
