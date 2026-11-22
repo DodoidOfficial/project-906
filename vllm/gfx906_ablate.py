@@ -69,6 +69,27 @@ byte-identical production run)
                  keeping the pre GEMM, the fp32 cast and the mixes. The delta vs
                  baseline is therefore the loop's marginal cost and a LOWER
                  bound on it; `mhc` minus `mhc_sinkhorn` prices the GEMM+casts.
+    mhc_pre_gemm the fp32 GEMM `x @ fn.T` over hc_mult*hidden, WITH the fp32
+                 residual cast and the sqrsum/rsqrt that exist only to feed it
+                 (they are not separable; pricing the GEMM alone would strand the
+                 cast's cost). Mixes, Sinkhorn, layer_input and post all still run,
+                 on a constant `mixes`.
+    mhc_mixes    the slice/scale/bias + sigmoid x2 + softmax that turn `mixes` into
+                 pre/post/comb. The Sinkhorn loop still runs on constants, so this
+                 prices the mixes ALONE; pass `mhc_mixes,mhc_sinkhorn` for both.
+    mhc_layer_in the hc_mult-way residual mix that produces the layer input. The
+                 replacement is a VIEW (residual lane 0), i.e. zero kernels, so the
+                 delta is the deleted cast + scale + reduction and is not offset by
+                 a replacement allocation.
+    mhc_post     the post block: the hc_mult x hc_mult einsum over the residual
+                 stack plus the post-mix outer-product add. Replacement is a memset,
+                 so this one is a LOWER bound (the memset is inside the measurement).
+
+    ARITHMETIC CHECK: baseline - mhc_pre_gemm - mhc_mixes - (loop, via
+    mhc_sinkhorn) - mhc_layer_in - mhc_post should come back near baseline - mhc,
+    i.e. the block should price additively. If it does not, some region is being
+    attributed twice or a region is missing, and the fused-kernel target is not yet
+    trustworthy.
     ar           tensor-parallel all-reduce, replaced by a memcpy. The clone is
                  NOT an optimisation: returning ``input_`` itself would let the
                  caller's in-place bias add scribble on a graph-static buffer.
@@ -108,6 +129,14 @@ ARMS: tuple[str, ...] = (
     "ar",
     "mhc",
     "mhc_sinkhorn",
+    # Sub-region seams inside mHC, added because `mhc` (136 ms) and `mhc_sinkhorn`
+    # (119 ms) do not reconcile with the standalone microbench's ~47 ms projection for
+    # the same loop. Until these four plus the loop price the block additively, the
+    # fused-kernel target is a guess.
+    "mhc_pre_gemm",
+    "mhc_mixes",
+    "mhc_layer_in",
+    "mhc_post",
 )
 
 _RAW = os.environ.get("VLLM_GFX906_ABLATE", "") or ""

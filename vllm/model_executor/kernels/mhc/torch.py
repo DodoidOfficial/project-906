@@ -4,6 +4,7 @@ import logging
 
 import torch
 
+from vllm import gfx906_ablate as _ablate
 from vllm import gfx906_mhc
 
 _logger = logging.getLogger(__name__)
@@ -114,35 +115,67 @@ def mhc_pre_torch(
     num_tokens = residual_flat.shape[0]
     fn_flat = fn
 
-    x = residual_flat.view(num_tokens, hc_mult * hidden_size).to(torch.float32)
-    # Same pathological skinny fp32 GEMM as mhc_pre_delayed_torch: this is the one
-    # the gfx906 fallback actually executes, twice per decoder layer, at 240 us a
-    # call. Inert unless VLLM_GFX906_MHC_PRE_OP is set (vllm/gfx906_mhc.py).
-    gfx906_mhc.log_once(_logger)
-    mixes = gfx906_mhc.pre_mixes(x, fn_flat)
-    sqrsum = x.square().sum(dim=-1, keepdim=True)
-    mixes = mixes * torch.rsqrt(sqrsum / (hc_mult * hidden_size) + rms_eps)
+    if _ablate.on("mhc_pre_gemm"):
+        # Deletes the skinny fp32 GEMM AND the fp32 residual cast and the sqrsum
+        # reduction that feed it. They are not separable: `x` exists only as this
+        # GEMM's operand, so pricing "the GEMM" without the cast would leave the
+        # cast's cost attributed to nothing. Everything downstream (mixes, Sinkhorn,
+        # layer_input, post) still runs on a constant `mixes`, so the delta vs
+        # baseline is this region's marginal cost and nothing else.
+        mixes = torch.zeros(num_tokens, hc_mult3, dtype=torch.float32,
+                            device=residual.device)
+    else:
+        x = residual_flat.view(num_tokens, hc_mult * hidden_size).to(torch.float32)
+        # Same pathological skinny fp32 GEMM as mhc_pre_delayed_torch: this is the one
+        # the gfx906 fallback actually executes, twice per decoder layer, at 240 us a
+        # call. Inert unless VLLM_GFX906_MHC_PRE_OP is set (vllm/gfx906_mhc.py).
+        gfx906_mhc.log_once(_logger)
+        mixes = gfx906_mhc.pre_mixes(x, fn_flat)
+        sqrsum = x.square().sum(dim=-1, keepdim=True)
+        mixes = mixes * torch.rsqrt(sqrsum / (hc_mult * hidden_size) + rms_eps)
 
-    pre_logits = mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult]
-    pre_mix = torch.sigmoid(pre_logits) + hc_pre_eps
+    if _ablate.on("mhc_mixes"):
+        # The per-token slice/scale/bias plus sigmoid x2 and softmax that turn
+        # `mixes` into pre/post/comb. Constants keep every downstream op shape- and
+        # finiteness-correct (comb must stay row-stochastic-ish for Sinkhorn not to
+        # produce inf). The Sinkhorn loop deliberately STILL RUNS on these constants,
+        # so this prices the mixes alone; pass `mhc_mixes,mhc_sinkhorn` for both.
+        pre_mix = torch.ones(num_tokens, hc_mult, dtype=torch.float32,
+                             device=residual.device)
+        post_mix = torch.full((num_tokens, hc_mult), float(hc_post_mult_value),
+                              dtype=torch.float32, device=residual.device)
+        comb_mix = torch.full((num_tokens, hc_mult, hc_mult), 1.0 / hc_mult,
+                              dtype=torch.float32, device=residual.device)
+    else:
+        pre_logits = mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult]
+        pre_mix = torch.sigmoid(pre_logits) + hc_pre_eps
 
-    post_logits = (
-        mixes[:, hc_mult : 2 * hc_mult] * hc_scale[1] + hc_base[hc_mult : 2 * hc_mult]
-    )
-    post_mix = torch.sigmoid(post_logits) * hc_post_mult_value
+        post_logits = (
+            mixes[:, hc_mult : 2 * hc_mult] * hc_scale[1]
+            + hc_base[hc_mult : 2 * hc_mult]
+        )
+        post_mix = torch.sigmoid(post_logits) * hc_post_mult_value
 
-    comb_logits = mixes[:, 2 * hc_mult :].view(num_tokens, hc_mult, hc_mult) * hc_scale[
-        2
-    ] + hc_base[2 * hc_mult :].view(1, hc_mult, hc_mult)
-    comb_mix = torch.softmax(comb_logits, dim=-1) + hc_sinkhorn_eps
-    comb_mix = comb_mix / (comb_mix.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
+        comb_logits = mixes[:, 2 * hc_mult :].view(
+            num_tokens, hc_mult, hc_mult
+        ) * hc_scale[2] + hc_base[2 * hc_mult :].view(1, hc_mult, hc_mult)
+        comb_mix = torch.softmax(comb_logits, dim=-1) + hc_sinkhorn_eps
+        comb_mix = comb_mix / (comb_mix.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
     for _ in range(sinkhorn_repeat - 1):
         comb_mix = comb_mix / (comb_mix.sum(dim=-1, keepdim=True) + hc_sinkhorn_eps)
         comb_mix = comb_mix / (comb_mix.sum(dim=-2, keepdim=True) + hc_sinkhorn_eps)
 
-    layer_input = torch.sum(
-        pre_mix.unsqueeze(-1) * residual_flat.to(torch.float32), dim=1
-    ).to(residual.dtype)
+    if _ablate.on("mhc_layer_in"):
+        # A VIEW, not a kernel: selecting one residual lane costs nothing on the
+        # host, so the whole fp32 cast of the residual, the elementwise scale and
+        # the hc_mult-way reduction are all attributed to this seam. It is a view
+        # on purpose -- if it allocated, the delta would understate the deleted work
+        # by the cost of the replacement.
+        layer_input = residual_flat[:, 0]
+    else:
+        layer_input = torch.sum(
+            pre_mix.unsqueeze(-1) * residual_flat.to(torch.float32), dim=1
+        ).to(residual.dtype)
     return (
         post_mix.view(*outer_shape, hc_mult, 1),
         comb_mix.view(*outer_shape, hc_mult, hc_mult),
@@ -156,6 +189,11 @@ def mhc_post_torch(
     post_layer_mix: torch.Tensor,
     comb_res_mix: torch.Tensor,
 ) -> torch.Tensor:
+    if _ablate.on("mhc_post"):
+        # Deletes the hc_mult x hc_mult einsum over the residual stack and the
+        # post-mix outer-product add. The replacement is a memset, which is a real
+        # (small) kernel, so this arm's delta is a LOWER bound on the post cost.
+        return torch.zeros_like(residual)
     mixed_residual = torch.einsum(
         "...ij,...ih->...jh",
         comb_res_mix.to(torch.float32),

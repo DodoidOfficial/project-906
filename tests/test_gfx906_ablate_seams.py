@@ -48,6 +48,24 @@ SEAM_SITES: dict[str, tuple[str, str]] = {
         '_ablate_on("ar")',
     ),
     "mhc": ("vllm/models/glm5next/common/model.py", '_ablate.on("mhc")'),
+    # Sub-region seams live inside the reference kernel, which is the code path the
+    # gfx906 fallback actually executes (layers/mhc.py::forward_native -> mhc_pre_torch).
+    "mhc_pre_gemm": (
+        "vllm/model_executor/kernels/mhc/torch.py",
+        '_ablate.on("mhc_pre_gemm")',
+    ),
+    "mhc_mixes": (
+        "vllm/model_executor/kernels/mhc/torch.py",
+        '_ablate.on("mhc_mixes")',
+    ),
+    "mhc_layer_in": (
+        "vllm/model_executor/kernels/mhc/torch.py",
+        '_ablate.on("mhc_layer_in")',
+    ),
+    "mhc_post": (
+        "vllm/model_executor/kernels/mhc/torch.py",
+        '_ablate.on("mhc_post")',
+    ),
     "mhc_sinkhorn": (
         "vllm/models/glm5next/common/model.py",
         '_ablate.on("mhc_sinkhorn")',
@@ -158,6 +176,18 @@ def test_every_arm_still_has_a_call_site(arm: str):
             "ar",
             "def tensor_model_parallel_all_reduce(",
             "get_tp_group().all_reduce(",
+        ),
+        # Same trap for the new seams: a pre-GEMM guard placed after the matmul would
+        # report "the GEMM costs ~0 ms" while still launching it every step.
+        (
+            "mhc_pre_gemm",
+            "def mhc_pre_torch(",
+            "gfx906_mhc.pre_mixes(x, fn_flat)",
+        ),
+        (
+            "mhc_post",
+            "def mhc_post_torch(",
+            "torch.einsum(",
         ),
     ],
 )
