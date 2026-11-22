@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""hang_snapshot.py — catch a TP worker freeze IN THE ACT and record why.
+
+WHY THIS EXISTS
+
+On 2026-11-21, 7 of 9 GLM-5.3-Flash boots froze mid-decode. The engine did not
+crash: generation throughput went to 0.0 tokens/s with a request still running, a
+worker never printed again, and exactly 300 s later (VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS)
+the EngineCore's dequeue timed out and reported `RPC call to sample_tokens timed out`
+/ EngineDeadError. That message is the *report*, not the cause.
+
+The cause was never established, and afterwards it is unrecoverable: `sudo dmesg`
+proved the kernel ring buffer was live (a written marker appeared with the correct
+timestamp) and showed that amdgpu emitted **nothing** during any of the seven
+freezes -- no ring timeout, no GPU reset, no page fault, no IH entry, no ECC event.
+So this is not a GPU fault the driver noticed. The only known host defect with that
+profile is docs/gfx906/cpu-stuck-threads.md: threads frozen on a single instruction
+inside the HSA runtime's P2P-IPC handshake, ~100% user CPU each, **no kernel trace**,
+not cleared by a reboot.
+
+Reading a dead process is impossible, so the evidence has to be taken while the
+engine is frozen and still alive. That window is ~300 s wide. This script watches a
+server log for the stall signature and spends that window taking the measurements
+that separate the three candidate causes:
+
+    state R + ~100% CPU delta + empty kernel stack + constant rip  -> CPU-side stuck
+                                                                      state (the doc's
+                                                                      defect)
+    state R + ~100% CPU + user stack inside a spin loop            -> software spin
+                                                                      waiting on a peer
+                                                                      flag that never
+                                                                      becomes visible
+    state S + non-empty wchan                                      -> blocked in a
+                                                                      kernel wait, which
+                                                                      is a DIFFERENT bug
+                                                                      and would clear
+                                                                      most of this list
+
+Run it beside a window (it uses no GPU and no VRAM):
+
+    hang_snapshot.py --log .../01_mhc_pre_t/server.log --out hang_captures/ &
+
+Usage note: it must start BEFORE the window, and it must be a different process
+from the one that owns the server, because a killed window owner takes its children
+down with it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+WORKER_RE = re.compile(r"\((Worker_TP\d+|EngineCore|APIServer) pid=(\d+)\)")
+# The unambiguous stall signature: a request is in flight and zero tokens came out.
+# A slow step is NOT this; a step that never returns eventually is.
+STALL_RE = re.compile(r"Avg generation throughput: 0\.0 tokens/s.*Running: ([1-9]\d*) reqs")
+
+
+def read_tail(path: Path, pos: int) -> tuple[str, int]:
+    try:
+        with open(path, "r", errors="replace") as fh:
+            fh.seek(pos)
+            data = fh.read()
+            return data, fh.tell()
+    except OSError:
+        return "", pos
+
+
+def worker_pids(path: Path) -> dict[str, int]:
+    """Pids straight out of the log's own prefixes.
+
+    Cheaper and steadier than scraping `ps`: the log already labels every line with
+    its role and pid, and that survives pid reuse between boots better than a name
+    match does.
+    """
+    pids: dict[str, int] = {}
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return pids
+    for role, pid in WORKER_RE.findall(text):
+        pids[f"{role}"] = int(pid)
+    return pids
+
+
+def threads(pid: int) -> list[int]:
+    d = Path(f"/proc/{pid}/task")
+    try:
+        return [int(p.name) for p in d.iterdir() if p.name.isdigit()]
+    except OSError:
+        return []
+
+
+def thread_sample(pid: int) -> dict[str, dict]:
+    """Per-thread (state, utime+stime ticks). Two samples make a CPU delta."""
+    out = {}
+    for tid in threads(pid):
+        try:
+            stat = Path(f"/proc/{pid}/task/{tid}/stat").read_text()
+        except OSError:
+            continue
+        # comm can contain spaces and parens; everything after the last ')' is fixed
+        # field order, which is the only safe way to parse stat.
+        try:
+            rest = stat[stat.rindex(")") + 2:].split()
+            out[str(tid)] = {
+                "name": stat[stat.index("(") + 1:stat.rindex(")")],
+                "state": rest[0],
+                "cpu_ticks": int(rest[11]) + int(rest[12]),
+            }
+        except (ValueError, IndexError):
+            continue
+    return out
+
+
+def thread_detail(pid: int, tid: int) -> dict:
+    """Everything readable about one thread, including the kernel stack via sudo."""
+    base = Path(f"/proc/{pid}/task/{tid}")
+    d: dict = {}
+    for name in ("wchan", "syscall", "status"):
+        try:
+            txt = (base / name).read_text(errors="replace").strip()
+            if name == "status":
+                keep = ("State", "Threads", "SigPnd", "VmRSS")
+                picked = {}
+                for ln in txt.splitlines():
+                    key, sep, val = ln.partition(":")
+                    if sep and key in keep:
+                        picked[key] = val.strip()
+                d[name] = picked
+            else:
+                d[name] = txt
+        except OSError:
+            pass
+    try:
+        p = subprocess.run(["sudo", "-n", "cat", str(base / "stack")],
+                           capture_output=True, text=True, timeout=15)
+        d["kstack"] = p.stdout.strip() or p.stderr.strip()[:120] or "empty"
+    except (OSError, subprocess.SubprocessError) as ex:
+        d["kstack"] = f"unavailable ({type(ex).__name__})"
+    return d
+
+
+PC_RE = re.compile(r"0x[0-9a-f]+(?=\b)", re.I)
+
+
+def thread_pc(pid: int, tid: int) -> dict:
+    """Instruction pointer and the instruction there, via gdb.
+
+    This is the measurement that separates the two live hypotheses, and it is the
+    only one /proc cannot give: `/proc/<tid>/syscall` prints the literal word
+    "running" for a thread in user space (verified on this host), so there is no PC
+    to read without attaching a debugger. `cpu-stuck-threads.md` established the
+    defect by observing a *constant* rip on a trivial instruction for tens of
+    minutes; sampling the PC twice is that same observation, and needs no py-spy.
+
+    Note gdb attaches (SIGSTOP) for a moment. On an engine that has already frozen
+    for minutes that costs nothing, but it is why this is opt-outable.
+    """
+    cmd = ["gdb", "-p", str(tid), "-batch", "-q", "-nx",
+           "-ex", "set auto-load off",
+           "-ex", "printf \"PC=%p\\n\", $pc",
+           "-ex", "x/2i $pc"]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=90)  # gdb -p wants the THREAD id, not the pid
+    except FileNotFoundError:
+        return {"error": "gdb not installed"}
+    except subprocess.SubprocessError as ex:
+        return {"error": f"{type(ex).__name__}"}
+    out = p.stdout + p.stderr
+    m = re.search(r"PC=(0x[0-9a-f]+)", out, re.I)
+    insn = re.findall(r"^\s*0x[0-9a-f]+\s*(?:<[^>]*>)?:\s*(.+)$", p.stdout, re.M)
+    return {"pc": m.group(1) if m else None,
+            "instruction": insn[0].strip() if insn else None,
+            "raw_tail": out[-400:] if not m else ""}
+
+
+def pc_stability(pid: int, tid: int, samples: int = 2,
+                 delay: float = 2.0) -> dict:
+    """Is the PC standing still while the thread burns CPU? That IS the defect."""
+    seen = []
+    for i in range(samples):
+        s = thread_pc(pid, tid)
+        seen.append(s)
+        if i + 1 < samples:
+            time.sleep(delay)
+    pcs = [s.get("pc") for s in seen if s.get("pc")]
+    stable = len(pcs) >= 2 and len(set(pcs)) == 1
+    return {"pcs": pcs, "pc_stable": stable if pcs else None,
+            "instructions": [s.get("instruction") for s in seen],
+            "errors": [s.get("error") for s in seen if s.get("error")],
+            "detail": seen[-1] if not pcs else ""}
+
+
+def run(cmd: list[str], out: Path, timeout: int = 60) -> None:
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        body = (p.stdout or "") + (f"\n--stderr--\n{p.stderr}" if p.stderr else "")
+    except FileNotFoundError:
+        body = f"MISSING BINARY: {cmd[0]}"
+    except subprocess.SubprocessError as ex:
+        body = f"FAILED: {type(ex).__name__}: {ex}"
+    out.write_text(body or "(empty)")
+
+
+def capture(log: Path, out_root: Path, all_pids: dict[str, int],
+            skip_gdb: bool = False) -> Path:
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    d = out_root / stamp
+    d.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(log, d / "server.log.snapshot")
+
+    # 1. CPU delta over an interval: the doc's method for distinguishing a real
+    #    stuck thread from a decaying compile burst (lifetime-average %CPU lies).
+    before = {r: thread_sample(p) for r, p in all_pids.items()}
+    time.sleep(3.0)
+    after = {r: thread_sample(p) for r, p in all_pids.items()}
+    hz = os.sysconf("SC_CLK_TCK")
+    rows = []
+    for role, b in before.items():
+        a = after.get(role, {})
+        for tid, bt in b.items():
+            at = a.get(tid)
+            if not at:
+                continue
+            pct = (at["cpu_ticks"] - bt["cpu_ticks"]) / (3.0 * hz) * 100.0
+            rows.append({"role": role, "tid": tid, "name": at["name"],
+                         "state": at["state"], "cpu_pct": round(pct, 1)})
+    hot = [r for r in rows if r["cpu_pct"] >= 80.0 or r["state"] in ("R", "D")]
+    (d / "threads.json").write_text(json.dumps(
+        {"all": rows, "hot": hot, "hz": hz}, indent=1))
+
+    # 2. The frozen candidates in detail. Cap it: /proc reads are cheap but a
+    #    TP8 boot has hundreds of threads and a hang is not the time to be greedy.
+    for r in hot[:12]:
+        det = thread_detail(int(next(p for role, p in all_pids.items()
+                                     if role == r["role"])), int(r["tid"]))
+        (d / f"thread_{r['role']}_{r['tid']}.json").write_text(
+            json.dumps({**r, **det}, indent=1))
+
+    # 2b. The PC test, on the hottest few threads only: gdb attach on all 8 ranks
+    #     with symbol loading can take minutes, and a hang capture should finish
+    #     inside the ~300 s the engine has left.
+    if not skip_gdb:
+        by_role: dict[str, list[dict]] = {}
+        for r in hot:
+            by_role.setdefault(r["role"], []).append(r)
+        summary = []
+        for role, rows in list(by_role.items())[:3]:
+            pid = all_pids[role]
+            run(["gdb", "-p", str(pid), "-batch", "-q", "-nx",
+                 "-ex", "set auto-load off", "-ex", "info threads",
+                 "-ex", "thread apply all bt 8"],
+                d / f"gdb_bt_{role}.txt", timeout=240)
+            for r in rows[:2]:
+                st = pc_stability(pid, int(r["tid"]))
+                (d / f"pc_{role}_{r['tid']}.json").write_text(
+                    json.dumps({**r, **st}, indent=1))
+                summary.append((role, r["tid"], r["state"], r["cpu_pct"],
+                                st.get("pc_stable"),
+                                (st.get("instructions") or [None])[0]))
+        (d / "pc_summary.txt").write_text(
+            "role tid state cpu% pc_stable instruction\n"
+            + "\n".join(f"{a} {b} {c} {dd} {e} {f}" for a, b, c, dd, e, f in summary)
+            + "\n\nREAD THIS FIRST: pc_stable=True with state=R and high cpu% is the"
+              " frozen-rip signature from cpu-stuck-threads.md. pc_stable=False with"
+              " state=R means it is genuinely executing -- read gdb_bt_*.txt to see"
+              " what it is spinning on (a collective wait loop would show here)."
+              " state=S means it is not spinning at all: check wchan.\n")
+        print("[hang_snapshot] pc_summary.txt: "
+              + "; ".join(f"{a}/{b} state={c} pc_stable={e}" for a, b, c, dd, e, f
+                          in summary), flush=True)
+
+    # 3. Standard tools, for the record and for cross-checking the /proc math.
+    pids_arg = ",".join(str(p) for p in all_pids.values())
+    run(["top", "-H", "-bn2", "-d", "1", "-p", pids_arg], d / "top_H.txt", 90)
+    if shutil.which("py-spy"):
+        for role, pid in all_pids.items():
+            run(["py-spy", "dump", "--native", "--pid", str(pid)],
+                d / f"pyspy_{role}.txt", 60)
+    else:
+        (d / "pyspy.txt").write_text("MISSING: py-spy (pip install py-spy). "
+                                     "Without it the user-space stack of the frozen "
+                                     "thread is not captured, which is the single "
+                                     "most useful artefact here.")
+    run(["rocm-smi", "--showall"], d / "rocm_smi.txt", 60)
+    run(["sudo", "-n", "dmesg"], d / "dmesg.txt", 60)
+    # HSA topology / iommu settings are part of the defect's hypothesis space.
+    run(["sudo", "-n", "cat", "/proc/cmdline"], d / "cmdline.txt", 15)
+    return d
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--log", type=Path,
+                    help="the window's server.log (followed, not just read once)")
+    ap.add_argument("--log-glob", action="store_true",
+                    help="treat --log as a glob and follow the NEWEST match, "
+                         "re-attaching as each arm boots. Needed by the window "
+                         "runner, which cannot know per-arm log paths in advance.")
+    ap.add_argument("--out", type=Path, default=Path("hang_captures"))
+    ap.add_argument("--stall-after", type=float, default=60.0,
+                    help="seconds of 0.0 tokens/s with a request in flight before "
+                         "calling it a hang. Below ~30 s you will capture ordinary "
+                         "prefill pauses and call them a defect.")
+    ap.add_argument("--interval", type=float, default=5.0)
+    ap.add_argument("--no-gdb", action="store_true",
+                    help="skip the debugger. Needed to tell a software spin from a "
+                         "CPU frozen on one instruction (gdb is the only PC source "
+                         "here: /proc/<tid>/syscall says 'running' for a thread in "
+                         "user space), so skip it only if attaching a debugger to a "
+                         "wedged GPU process is itself a risk you are managing.")
+    ap.add_argument("--once", action="store_true",
+                    help="capture on the first hang and exit")
+    ap.add_argument("--kill-after", type=float, default=0.0,
+                    help="seconds after capturing before SIGTERM-ing the boot. "
+                         "0 = never kill (default; the window owner decides). "
+                         "SIGTERM only: see cpu-stuck-threads.md on why -9 leaks "
+                         "HSA state on this host.")
+    args = ap.parse_args()
+
+    if args.log is None:
+        print("needs --log <path> (or --log --log-glob)", file=sys.stderr)
+        return 2
+    if not args.log_glob and not args.log.exists():
+        print(f"no log yet at {args.log}; this script needs the window's log path",
+              file=sys.stderr)
+        return 2
+    args.out.mkdir(parents=True, exist_ok=True)
+    print(f"[hang_snapshot] watching {args.log}"
+          f"{' (newest match)' if args.log_glob else ''}\n"
+          f"                stall threshold {args.stall_after:.0f}s, "
+          f"captures -> {args.out}/", flush=True)
+
+    log = args.log
+    pos = log.stat().st_size if log.exists() else 0
+    stall_since: float | None = None
+    captured = 0
+    while True:
+        if args.log_glob:
+            # The window creates one log per arm and the runner cannot predict the
+            # names, so follow whichever server.log is newest under the glob.
+            try:
+                import glob as _glob
+                found = [Path(p) for p in _glob.glob(str(args.log)) if Path(p).exists()]
+            except OSError:
+                found = []
+            newest = max(found, key=lambda p: p.stat().st_mtime) if found else None
+            if newest is not None and newest != log:
+                log = newest
+                pos = 0            # attach from the top: the boot chatter is context
+                stall_since = None
+                print(f"[hang_snapshot] attached to {log}", flush=True)
+        if not log.exists():
+            time.sleep(args.interval)
+            continue
+        chunk, pos = read_tail(log, pos)
+        if STALL_RE.search(chunk):
+            stall_since = time.monotonic()
+            print(f"[hang_snapshot] {time.strftime('%H:%M:%S')} stall signature "
+                  f"seen (0.0 tokens/s, request in flight)", flush=True)
+        elif stall_since and "Avg generation throughput:" in chunk:
+            stall_since = None      # throughput resumed: it was a pause, not a hang
+
+        if stall_since and time.monotonic() - stall_since >= args.stall_after:
+            pids = worker_pids(log)
+            if not pids:
+                print("[hang_snapshot] log has no pid prefixes; cannot target "
+                      "threads", file=sys.stderr)
+                return 3
+            if not any(threads(p) for p in pids.values()):
+                # Nothing to learn: the processes are gone, /proc is empty, and a
+                # capture now would only write dmesg and a log copy while looking
+                # like evidence. Say so instead.
+                print(f"[hang_snapshot] {time.strftime('%H:%M:%S')} stall seen but "
+                      f"the workers are already gone -- too late to capture. Start "
+                      f"this before the boot, not after the death.", flush=True)
+                stall_since = None
+                continue
+            print(f"[hang_snapshot] hang confirmed after {args.stall_after:.0f}s. "
+                  f"Capturing {len(pids)} processes "
+                  f"({', '.join(pids)}) ...", flush=True)
+            d = capture(log, args.out, pids, skip_gdb=args.no_gdb)
+            captured += 1
+            hot = json.loads((d / "threads.json").read_text())["hot"]
+            print(f"[hang_snapshot] wrote {d}\n"
+                  f"                {len(hot)} hot/blocked thread(s): "
+                  f"{[(h['role'], h['tid'], h['state'], h['cpu_pct']) for h in hot[:6]]}",
+                  flush=True)
+            print(f"[hang_snapshot] read the thread_*.json 'state' + 'kstack' "
+                  f"fields: R+empty kstack = the documented frozen-CPU defect; "
+                  f"R+kstack in an ioctl = a wait; S+wchan = blocked elsewhere.",
+                  flush=True)
+            if args.kill_after > 0:
+                time.sleep(args.kill_after)
+                for role, pid in pids.items():
+                    if role.startswith("Worker"):
+                        # The engine's own supervisor handles the death; signal only
+                        # the engine core process, never with -9.
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        break
+            stall_since = None
+            if args.once:
+                return 0
+        time.sleep(args.interval)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
