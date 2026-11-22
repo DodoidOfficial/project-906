@@ -254,13 +254,24 @@ def capture(log: Path, out_root: Path, all_pids: dict[str, int],
         by_role: dict[str, list[dict]] = {}
         for r in hot:
             by_role.setdefault(r["role"], []).append(r)
+        # gdb is the slow part of a capture, so choose roles by what they can ANSWER,
+        # not by how busy they are. Taking the hottest three systematically excluded
+        # EngineCore, because the process that failed to publish work is by definition
+        # not burning CPU while everyone else spins waiting for it -- which is exactly
+        # the question this capture exists to answer. EngineCore and APIServer are
+        # therefore always captured; the hot workers fill the rest of the budget.
+        wanted = [r for r in ("EngineCore", "APIServer") if r in by_role]
+        wanted += [r for r in by_role if r not in wanted]
         summary = []
-        for role, rows in list(by_role.items())[:3]:
+        for role in wanted[:5]:
+            rows = by_role[role]
             pid = all_pids[role]
+            # No `info threads`: for a TP8 boot that is ~70 lines per role of output we
+            # already have from /proc, and a capture has to finish inside the ~240 s a
+            # frozen engine has left before the 300 s RPC timeout takes the process down.
             run(["gdb", "-p", str(pid), "-batch", "-q", "-nx",
-                 "-ex", "set auto-load off", "-ex", "info threads",
-                 "-ex", "thread apply all bt 8"],
-                d / f"gdb_bt_{role}.txt", timeout=240)
+                 "-ex", "set auto-load off", "-ex", "thread apply all bt 15"],
+                d / f"gdb_bt_{role}.txt", timeout=150)
             for r in rows[:2]:
                 st = pc_stability(pid, int(r["tid"]))
                 (d / f"pc_{role}_{r['tid']}.json").write_text(
