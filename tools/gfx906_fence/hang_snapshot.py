@@ -302,9 +302,20 @@ def capture(log: Path, out_root: Path, all_pids: dict[str, int],
             # No `info threads`: for a TP8 boot that is ~70 lines per role of output we
             # already have from /proc, and a capture has to finish inside the ~240 s a
             # frozen engine has left before the 300 s RPC timeout takes the process down.
-            run(["gdb", "-p", str(pid), "-batch", "-q", "-nx",
-                 "-ex", "set auto-load off", "-ex", "thread apply all bt 15"],
-                d / f"gdb_bt_{role}.txt", timeout=150)
+            gdb = ["gdb", "-p", str(pid), "-batch", "-q", "-nx",
+                   "-ex", "set auto-load off"]
+            # Debug symbols, if they were fetched. Without them every libhsa frame is
+            # `??` and the capture is uninterpretable; with them, gdb resolves names
+            # and lines in place. Debian publishes exact-matching -dbgsym packages for
+            # its own libhsa-runtime64 (this box runs Debian's 7.2.4+dfsg, NOT AMD's
+            # repo build): fetch, `dpkg-deb -x`, and keep the .build-id tree here -- no
+            # rebuild needed, and the Build ID must be checked against the installed
+            # library before trusting a single frame.
+            dbgdir = Path.home() / "local/dbgsym"
+            if dbgdir.exists():
+                gdb += ["-ex", f"set debug-file-directory {dbgdir}"]
+            gdb += ["-ex", "thread apply all bt 15"]
+            run(gdb, d / f"gdb_bt_{role}.txt", timeout=150)
             # For the roles that are BLOCKED (not hot) the /proc syscall line actually
             # resolves -- state R threads just print "running", which is why the 11:56
             # capture could show EngineCore inside ioctl() but not WHICH ioctl. For a
