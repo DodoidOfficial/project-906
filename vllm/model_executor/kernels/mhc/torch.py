@@ -1,6 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import logging
+
 import torch
+
+from vllm import gfx906_mhc
+
+_logger = logging.getLogger(__name__)
 
 
 def mhc_pre_delayed_torch(
@@ -19,7 +25,11 @@ def mhc_pre_delayed_torch(
     """Reference for mHC pre using coefficients from the previous sublayer."""
     hc_mult = residual.shape[1]
     x = (residual.flatten(1) if x is None else x).float()
-    mixes = (x @ fn.t()) * torch.rsqrt(x.square().mean(-1, keepdim=True) + rms_eps)
+    # `x @ fn.t()` is a pathological skinny fp32 GEMM on gfx906 (6.6 GB/s); see
+    # vllm/gfx906_mhc.py. Inert unless VLLM_GFX906_MHC_PRE_OP is set.
+    gfx906_mhc.log_once(_logger)
+    mixes = gfx906_mhc.pre_mixes(x, fn) * torch.rsqrt(
+        x.square().mean(-1, keepdim=True) + rms_eps)
     pre = (
         torch.sigmoid(mixes[:, :hc_mult] * hc_scale[0] + hc_base[:hc_mult]) + hc_pre_eps
     )
@@ -105,7 +115,11 @@ def mhc_pre_torch(
     fn_flat = fn
 
     x = residual_flat.view(num_tokens, hc_mult * hidden_size).to(torch.float32)
-    mixes = torch.matmul(x, fn_flat.t())
+    # Same pathological skinny fp32 GEMM as mhc_pre_delayed_torch: this is the one
+    # the gfx906 fallback actually executes, twice per decoder layer, at 240 us a
+    # call. Inert unless VLLM_GFX906_MHC_PRE_OP is set (vllm/gfx906_mhc.py).
+    gfx906_mhc.log_once(_logger)
+    mixes = gfx906_mhc.pre_mixes(x, fn_flat)
     sqrsum = x.square().sum(dim=-1, keepdim=True)
     mixes = mixes * torch.rsqrt(sqrsum / (hc_mult * hidden_size) + rms_eps)
 
