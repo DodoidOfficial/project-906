@@ -412,6 +412,70 @@ def capture(log: Path, out_root: Path, all_pids: dict[str, int],
             except OSError:
                 pass
 
+    # Is the GPU actually executing anything, or is a doorbell missing? This is the
+    # single most discriminating datum available at a freeze and it costs three file
+    # reads: busy 100% forever = a kernel is still running (real device hang, and the
+    # driver simply never notices); busy 0% with clocks parked at idle = nothing was
+    # ever dispatched, which is what a missed interrupt/doorbell looks like from
+    # user space. rocm-smi is too slow and too coarse for this question, and its
+    # --showclocks prints a clock LEVEL INDEX rather than a clock (see dvfs-mi50.md).
+    try:
+        lines = []
+        for card in sorted(Path("/sys/class/drm").glob("card[0-9]")):
+            dev = card / "device"
+            try:
+                uev = (dev / "uevent").read_text()
+            except OSError:
+                continue
+            # card0 here is the ASPEED BMC (PCI vendor 1a03): it has no GPU attributes
+            # at all, and dumping dashes for it makes the capture look like the GPUs
+            # reported nothing. Only AMD devices (vendor 1002) are interesting.
+            if "PCI_ID=1002:" not in uev:
+                continue
+
+            def rd(name, _dev=dev):
+                try:
+                    return _dev.joinpath(name).read_text().strip()
+                except OSError:
+                    return "-"
+
+            # gpu_busy_percent is the discriminator. This driver version has no
+            # freq_gfxclk sysfs attribute (clocks come from the rocm_smi.txt capture,
+            # remembering that --showclocks prints a level INDEX, not a clock).
+            lines.append(
+                f"{card.name} {dev.readlink().name if hasattr(dev,'readlink') else ''} "
+                f"gpu_busy%={rd('gpu_busy_percent')} mem_busy%={rd('mem_busy_percent')} "
+                f"vram_used={rd('mem_info_vram_used')} vram_total={rd('mem_info_vram_total')} "
+                f"gtt_used={rd('mem_info_gtt_used')}")
+        (d / "gpu_sysfs.txt").write_text("\n".join(lines) + "\n")
+    except OSError as exc:
+        (d / "gpu_sysfs.txt").write_text(f"unavailable: {exc}\n")
+
+    # KFD's own view of each stalled process: queue count, queued events, VRAM. If a
+    # process shows queues but the card shows 0% busy, work was enqueued and never ran.
+    for role, pid in sorted(all_pids.items()):
+        try:
+            kdir = Path(f"/sys/class/kfd/kfd/proc/{pid}")
+            rows = [f"{f.name} = {f.read_text().strip()[:200]}"
+                    for f in sorted(kdir.iterdir()) if f.is_file()]
+            (d / f"kfd_proc_{role}.txt").write_text("\n".join(rows) + "\n")
+        except OSError:
+            pass
+
+    # Prove what the processes were actually configured with. Two windows today were
+    # lost to an environment variable that silently did not reach a child process, so
+    # "we tested HSA_ENABLE_INTERRUPT=0" is only a claim unless the capture shows it in
+    # the process's own environ.
+    for role, pid in sorted(all_pids.items()):
+        try:
+            raw = Path(f"/proc/{pid}/environ").read_bytes().decode("utf-8", "replace")
+            keep = [kv for kv in raw.split("\0")
+                    if kv.split("=", 1)[0].startswith(("HSA_", "HIP_", "ROCr", "VLLM_",
+                                                       "GFX906", "RCCL", "LD_LIBRARY"))]
+            (d / f"environ_{role}.txt").write_text("\n".join(sorted(keep)) + "\n")
+        except OSError:
+            pass
+
     run(["sudo", "-n", "dmesg"], d / "dmesg.txt", 60)
     # HSA topology / iommu settings are part of the defect's hypothesis space.
     run(["sudo", "-n", "cat", "/proc/cmdline"], d / "cmdline.txt", 15)
