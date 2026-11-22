@@ -267,3 +267,55 @@ def test_ar_seam_replaces_the_collective_with_a_clone(monkeypatch):
         assert torch.equal(x, torch.ones(4, 8)), "in-place bias wrote through"
     finally:
         ablate.MASK = saved
+
+
+def test_hc_iters_live_override(tmp_path, monkeypatch):
+    """One-boot iteration sweep: the file seam, and the guarantees it must keep.
+
+    Exists so a refactor cannot turn this into a silent no-op. If hc_iters_live
+    stopped working, a sweep would score the SAME configuration four times and the
+    resulting table would look like "iteration count does not matter" -- a wrong
+    answer that is indistinguishable from a surprising one.
+    """
+    from vllm import gfx906_ablate as A
+
+    ctrl = tmp_path / "iters"
+    monkeypatch.delenv("VLLM_GFX906_HC_ITERS_FILE", raising=False)
+    assert A.hc_iters_live() is None, "unset env must not touch numerics"
+
+    monkeypatch.setenv("VLLM_GFX906_HC_ITERS_FILE", str(ctrl))
+    A._HC_LIVE.update(path=None, checked=0.0, value=None, seen=set())
+
+    ctrl.write_text("8\n")
+    assert A.hc_iters_live(ttl=0.0) == 8
+
+    ctrl.write_text("4\n")
+    assert A.hc_iters_live(ttl=5.0) == 8, "ttl must suppress re-reading the file"
+    assert A.hc_iters_live(ttl=0.0) == 4, "ttl=0 must see the new value"
+
+    # A half-written or bogus control file must NOT change numerics: None means
+    # "caller keeps its own value", never a stale or guessed integer.
+    ctrl.write_text("eight\n")
+    assert A.hc_iters_live(ttl=0.0) is None
+    ctrl.unlink()
+    assert A.hc_iters_live(ttl=0.0) is None, "missing file must not change numerics"
+
+    # The banner has to say the override is armed, and go quiet when it is not:
+    # an arm nobody can see in the log is an arm that has to be believed on faith.
+    monkeypatch.setenv("VLLM_GFX906_HC_ITERS_FILE", str(ctrl))
+    assert "LIVE HC_ITERS" in A.banner()
+    monkeypatch.delenv("VLLM_GFX906_HC_ITERS_FILE")
+    assert "LIVE HC_ITERS" not in A.banner()
+
+
+def test_hc_iters_live_is_consulted_in_hc_pre_forward():
+    """The override must be read in the FORWARD, not in __init__.
+
+    Reading it at init is what VLLM_GFX906_HC_ITERS already does, and it is why
+    every configuration used to cost a separate ~10 minute weight load.
+    """
+    root = Path(__file__).resolve().parents[1]
+    src = (root / "vllm" / "models" / "glm5next" / "common" / "model.py").read_text()
+    body = src.split("def hc_pre(", 1)[1].split("def hc_post(", 1)[0]
+    assert "hc_iters_live()" in body, "hc_pre must consult the live override"
+    assert "sinkhorn_repeat=self.mhc_sinkhorn_iterations" in body

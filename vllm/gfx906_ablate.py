@@ -95,6 +95,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 
 ARMS: tuple[str, ...] = (
     "moe_kernels",
@@ -161,6 +162,59 @@ def unknown() -> list[str]:
     return sorted(MASK - KNOWN)
 
 
+_HC_LIVE: dict = {"path": None, "checked": 0.0, "value": None, "seen": set()}
+
+
+def hc_iters_live(ttl: float = 0.5) -> int | None:
+    """Test-only live Sinkhorn-iteration override, so one boot can sweep them all.
+
+    `VLLM_GFX906_HC_ITERS_FILE` names a small file (put it in /dev/shm) containing
+    an integer. The layer consults it at most every `ttl` seconds, which lets a
+    scoring driver walk ONE boot through 20/16/8/4 iterations instead of paying a
+    ~10 minute weight load per configuration. Boot cost, not scoring cost, is what
+    makes iteration sweeps expensive: scoring three fixed texts takes seconds.
+
+    Why this cannot quietly corrupt a graphed measurement: a captured CUDA graph
+    replays without executing any Python, so the override can only ever reach
+    EAGER execution -- which is what prompt_logprobs scoring is. Timing under
+    --enforce-eager is not comparable to graphed decode and nobody should pretend
+    otherwise; numerics are comparable, and that is all this is for.
+
+    Unset in production, where this costs a dict lookup, an env compare and a
+    float subtract.
+    """
+    path = os.environ.get("VLLM_GFX906_HC_ITERS_FILE", "")
+    if not path:
+        return None
+    st = _HC_LIVE
+    now = time.monotonic()
+    if st["path"] == path and now - st["checked"] < ttl:
+        return st["value"]
+    st["path"], st["checked"] = path, now
+    try:
+        with open(path) as f:
+            raw = f.read().strip()
+        val = int(raw) if raw.isdigit() else None
+    except (OSError, ValueError):
+        # A missing or half-written control file must not change numerics.
+        val = None
+    if val != st["value"]:
+        st["value"] = val
+        # Audit trail per distinct value per process: an arm whose override cannot
+        # be seen in the log is an arm that has to be taken on faith, which has
+        # already cost us one window.
+        if val is not None and val not in st["seen"]:
+            st["seen"].add(val)
+            print(
+                f"[gfx906-hc] live Sinkhorn iterations -> {val} "
+                f"(VLLM_GFX906_HC_ITERS_FILE={path!r}): NUMERICS CHANGED, "
+                f"affects eager/scoring paths only",
+                file=sys.stderr,
+                flush=True,
+            )
+    return val
+
+
 def banner() -> str:
     """One-line summary for the serve log, emitted right before graph capture."""
     live = sorted(MASK & KNOWN)
@@ -178,4 +232,10 @@ def banner() -> str:
     bad = unknown()
     if bad:
         line += f"  |  UNKNOWN ARMS IGNORED: {bad}; known: {', '.join(ARMS)}"
+    live_file = os.environ.get("VLLM_GFX906_HC_ITERS_FILE", "")
+    if live_file:
+        line += (
+            f"  |  LIVE HC_ITERS override armed via {live_file!r}: eager/scoring "
+            f"only, graphed decode ignores it -- do not read ms/step from this boot"
+        )
     return line

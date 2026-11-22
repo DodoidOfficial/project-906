@@ -720,6 +720,14 @@ class Glm5NextDecoderLayer(nn.Module):
             # cast, the mixes and the Sinkhorn loop. See vllm/gfx906_ablate.py.
             _, post_mix, res_mix, layer_input = self._mhc_zero_out(x)
             return post_mix, res_mix, layer_input
+        # Live override for one-boot iteration sweeps (test-only, eager-only -- see
+        # vllm/gfx906_ablate.hc_iters_live for why a graphed decode cannot be
+        # reached by it). Without this, every VLLM_GFX906_HC_ITERS value costs a
+        # separate ~10 minute weight load, and it is the load, not the scoring,
+        # that makes the sweep expensive.
+        _live_iters = _ablate.hc_iters_live()
+        if _live_iters is not None:
+            self.mhc_sinkhorn_iterations = _live_iters
         post_mix, res_mix, layer_input = self.mhc_pre_op(
             residual=x,
             fn=hc_fn,
