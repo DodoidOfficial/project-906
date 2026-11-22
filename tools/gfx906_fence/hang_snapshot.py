@@ -305,6 +305,36 @@ def capture(log: Path, out_root: Path, all_pids: dict[str, int],
             run(["gdb", "-p", str(pid), "-batch", "-q", "-nx",
                  "-ex", "set auto-load off", "-ex", "thread apply all bt 15"],
                 d / f"gdb_bt_{role}.txt", timeout=150)
+            # For the roles that are BLOCKED (not hot) the /proc syscall line actually
+            # resolves -- state R threads just print "running", which is why the 11:56
+            # capture could show EngineCore inside ioctl() but not WHICH ioctl. For a
+            # blocked thread it gives syscall nr + args; ioctl is 16, arg2 is the DRM or
+            # AMDKFD request code, and arg1's fd resolves through /proc/pid/fd to
+            # /dev/kfd or /dev/dri/renderD*, which is exactly the kfd-vs-amdgpu-DRM
+            # question the backtrace cannot answer (libhsa is stripped: 1 symbol).
+            lines = []
+            for tid in threads(pid):
+                try:
+                    sc = Path(f"/proc/{pid}/task/{tid}/syscall").read_text().strip()
+                    stt = Path(f"/proc/{pid}/task/{tid}/stat").read_text().split()
+                    wch = Path(f"/proc/{pid}/task/{tid}/wchan").read_text().strip()
+                except OSError:
+                    continue
+                fd = ""
+                f = sc.split()
+                if len(f) > 2 and f[0] == "16":
+                    try:
+                        fd = " -> " + str(Path(f"/proc/{pid}/fd/{f[1]}").resolve())
+                    except OSError:
+                        fd = " -> <fd gone>"
+                com = ""
+                try:
+                    com = Path(f"/proc/{pid}/task/{tid}/comm").read_text().strip()
+                except OSError:
+                    pass
+                lines.append(f"tid={tid} {com:<18} state={stt[2] if len(stt) > 2 else '?'} "
+                             f"wchan={wch or '-':<20} syscall={sc[:64]}{fd}")
+            (d / f"syscall_{role}.txt").write_text("\n".join(lines) + "\n")
             for r in rows[:2]:
                 st = pc_stability(pid, int(r["tid"]))
                 (d / f"pc_{role}_{r['tid']}.json").write_text(
