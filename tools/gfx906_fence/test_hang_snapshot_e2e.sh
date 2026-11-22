@@ -17,7 +17,10 @@ while time.time() - t < 150:
 ' &
 SPIN=$!
 sleep 1
+python3 -c 'import time; time.sleep(200)' &  # a BLOCKED publisher: state S, 0% CPU
+ENG=$!
 printf '(Worker_TP0 pid=%s) INFO 11-22 02:00:00 [kv_cache_utils.py:1]\n' "$SPIN" >> $D/server.log
+printf '(EngineCore pid=%s) INFO 11-22 02:00:01 [core.py:1]\n' "$ENG" >> $D/server.log
 
 /home/user/vllm-gfx906-mobydick/.venv/bin/python /home/user/vllm-native/hang_snapshot.py \
   --log $D/server.log --stall-after 4 --interval 2 --out $D/cap > $D/wd.log 2>&1 &
@@ -25,7 +28,7 @@ WD=$!
 sleep 4
 printf '(APIServer pid=%s) INFO: Avg generation throughput: 0.0 tokens/s, Running: 1 reqs\n' "$SPIN" >> $D/server.log
 sleep 30
-kill $WD $SPIN 2>/dev/null
+kill $WD $SPIN $ENG 2>/dev/null
 wait 2>/dev/null
 
 echo "--- watchdog log ---"; tail -5 $D/wd.log | cut -c1-150
@@ -36,6 +39,13 @@ echo "--- maps saved: $(ls $C | grep -c maps_)"
 echo "--- pc_summary ---"
 head -c 1500 "$C/pc_summary.txt" 2>/dev/null | cut -c1-170
 echo
+if [ ! -f "$C/gdb_bt_EngineCore.txt" ]; then
+  echo "RESULT: FAIL - blocked EngineCore got no backtrace (CPU-ordered selection bug)"
+  exit 1
+fi
+if grep -q "FROZEN_RIP" "$C/pc_summary.txt" && grep -q "0xfffff000" "$C/pc_summary.txt"; then
+  echo "RESULT: FAIL - syscall-retry instruction misclassified as FROZEN_RIP"; exit 1
+fi
 if grep -q "BUSY_WAIT" "$C/pc_summary.txt" 2>/dev/null; then
   echo "RESULT: PASS - spin loop classified BUSY_WAIT (peer/engine), not FROZEN_RIP (host)"
 else

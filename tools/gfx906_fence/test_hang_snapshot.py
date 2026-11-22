@@ -206,5 +206,35 @@ class Capture(unittest.TestCase):
             self.assertTrue((d / "rocm_smi.txt").exists())
 
 
+class WaitKind(unittest.TestCase):
+    """The classifier that decides host-defect vs peer-wait. Both freeze misreadings
+    happened here, so every branch is pinned by name, not just by 'it runs'."""
+
+    def test_yield_spin_is_a_peer_wait_not_a_host_defect(self):
+        self.assertEqual(hs.wait_kind(True, "jae    0x7f06f0545ce0 <sched_yield+16>"),
+                         "BUSY_WAIT(yield_peer_not_published)")
+
+    def test_syscall_retry_check_is_the_same_spin(self):
+        # This exact instruction produced three invented FROZEN_RIP hits in a real
+        # capture; it must never classify as a host defect.
+        self.assertEqual(hs.wait_kind(True, "cmp    $0xfffff000,%eax"),
+                         "BUSY_WAIT(syscall_retry: same yield loop)")
+
+    def test_blocked_in_a_kernel_wait_is_reported_as_blocked(self):
+        self.assertEqual(hs.wait_kind(True, "call futex_wait_cancelable"),
+                         "BLOCKED(futex_or_poll)")
+
+    def test_only_a_non_wait_stable_rip_impllicates_the_host(self):
+        self.assertEqual(hs.wait_kind(True, "vmovaps %xmm0,(%rax)"),
+                         "FROZEN_RIP(non_wait_stable)")
+
+    def test_a_moving_pc_is_executing(self):
+        self.assertEqual(hs.wait_kind(False, "cmp    $0xfffff000,%eax"), "EXECUTING")
+        self.assertEqual(hs.wait_kind(None, "sched_yield"), "EXECUTING")
+
+    def test_missing_instruction_is_not_evidence_of_anything(self):
+        self.assertEqual(hs.wait_kind(True, None), "FROZEN_RIP(non_wait_stable)")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

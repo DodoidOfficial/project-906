@@ -74,6 +74,33 @@ def read_tail(path: Path, pos: int) -> tuple[str, int]:
         return "", pos
 
 
+def wait_kind(stable: bool | None, ins: str | None) -> str:
+    """What a stable program counter actually means -- the crux of this whole tool.
+
+    A stable RIP proves a tight loop, nothing more. Both misreadings of the
+    2026-11-22 freezes came from treating pc_stable as evidence of a stuck CPU:
+
+    * `jae <sched_yield+16>` is vLLM's intended wait (shm_broadcast spins in
+      sched_yield), so it points at a peer/engine that never published.
+    * `cmp $0xfffff000,%eax` is glibc's post-syscall error check, the instruction the
+      same loop executes right after the syscall -- sampling there is the SAME spinner,
+      not a second class of defect. Three bogus FROZEN_RIP hits came from that alone.
+
+    FROZEN_RIP is therefore reserved for a stable RIP at something that is not a wait
+    or a syscall stub, which is the only case that implicates the host.
+    """
+    ins = ins or ""
+    if not stable:
+        return "EXECUTING"
+    if "sched_yield" in ins:
+        return "BUSY_WAIT(yield_peer_not_published)"
+    if "0xfffff000" in ins:
+        return "BUSY_WAIT(syscall_retry: same yield loop)"
+    if any(w in ins for w in ("futex", "poll", "epoll", "wait")):
+        return "BLOCKED(futex_or_poll)"
+    return "FROZEN_RIP(non_wait_stable)"
+
+
 def worker_pids(path: Path) -> dict[str, int]:
     """Pids straight out of the log's own prefixes.
 
@@ -260,11 +287,17 @@ def capture(log: Path, out_root: Path, all_pids: dict[str, int],
         # not burning CPU while everyone else spins waiting for it -- which is exactly
         # the question this capture exists to answer. EngineCore and APIServer are
         # therefore always captured; the hot workers fill the rest of the budget.
-        wanted = [r for r in ("EngineCore", "APIServer") if r in by_role]
+        # Choose from all_pids, NOT from by_role: by_role is built from the CPU-hot
+        # threads, and the process whose stack matters most -- the EngineCore that
+        # publishes the work everyone waits on -- is blocked, so it is never hot and a
+        # membership test against the hot set silently re-creates the very bias this
+        # line was added to remove. That is why the 03:38 capture had EngineCore's maps
+        # and pyspy entry but no gdb_bt_EngineCore.txt.
+        wanted = [r for r in ("EngineCore", "APIServer") if r in all_pids]
         wanted += [r for r in by_role if r not in wanted]
         summary = []
         for role in wanted[:5]:
-            rows = by_role[role]
+            rows = by_role.get(role, [])   # a blocked role may have no hot threads
             pid = all_pids[role]
             # No `info threads`: for a TP8 boot that is ~70 lines per role of output we
             # already have from /proc, and a capture has to finish inside the ~240 s a
@@ -285,20 +318,10 @@ def capture(log: Path, out_root: Path, all_pids: dict[str, int],
         # one instruction". Classify by the wait site, not by stability. Earlier
         # captures on this box were read as a frozen-CPU host defect on the strength of
         # pc_stable alone, and were wrong: the RIP was vLLM's own shm_broadcast spin.
-        def kind(stable, ins):
-            ins = ins or ""
-            if not stable:
-                return "EXECUTING"
-            if "sched_yield" in ins:
-                return "BUSY_WAIT(yield_peer_not_published)"
-            if any(w in ins for w in ("futex", "poll", "epoll", "wait")):
-                return "BLOCKED(futex_or_poll)"
-            return "FROZEN_RIP(non_wait_stable)"
-
         lines = ["role tid state cpu% pc_stable instruction wait_kind"]
         tally: dict[str, int] = {}
         for role_, tid_, state_, cpu_, stable_, ins_ in summary:
-            k = kind(stable_, ins_)
+            k = wait_kind(stable_, ins_)
             tally[k] = tally.get(k, 0) + 1
             lines.append(f"{role_} {tid_} {state_} {cpu_} {stable_} {ins_} {k}")
         (d / "pc_summary.txt").write_text(
