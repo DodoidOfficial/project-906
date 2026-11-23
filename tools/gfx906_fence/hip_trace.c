@@ -21,6 +21,7 @@
 #include <string.h>
 #include <dlfcn.h>
 #include <time.h>
+#include <time.h>
 #include <stdatomic.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -30,6 +31,14 @@ enum { CAT_LAUNCH, CAT_GRAPH_LAUNCH, CAT_SYNC, CAT_MEMCPY, CAT_MEMSET, CAT_EVENT
 static const char *CATNAMES[CAT_N] =
     {"launch", "graph_launch", "sync", "memcpy", "memset", "event"};
 
+/* Kernel-name census. WHY: the 20261123-0239 window measured 555,724 eager launches per
+ * rank (~1,111 per decode step) inside a step that cudagraph stats insist is FULL-graphed.
+ * Counts without names cannot answer "which 1,111 kernels", so the shim learns the name of
+ * each distinct function pointer exactly once (dladdr) and then only hits a table.
+ * Off by default: dladdr under LD_PRELOAD costs more than the ~1 us launch it measures, so
+ * a census run and a timing run are DIFFERENT runs. Never quote launch timings from a census
+ * pass -- that is the same self-inflicted confound as the 16 KB profiler stub.
+ */
 static _Atomic unsigned long long cnt[CAT_N];
 static _Atomic unsigned long long tot[CAT_N];
 static _Atomic unsigned long long mx[CAT_N];
@@ -50,6 +59,49 @@ static _Atomic unsigned long long since;
 static long long report_every = 0;
 static FILE *out = NULL;
 static int inited = 0;
+
+#define CEN_MAX 512
+typedef struct { const void *p; const char *name; unsigned long long n; } cen_t;
+static cen_t cen[CEN_MAX];
+static _Atomic unsigned cen_count;
+static _Atomic unsigned long long cen_overflow;
+static int census_on = 0;
+static pthread_mutex_t cen_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void census(const void *p) {
+    if (!census_on || !p) return;
+    pthread_mutex_lock(&cen_lock);
+    unsigned n = atomic_load(&cen_count);
+    for (unsigned i = 0; i < n; ++i) {
+        if (cen[i].p == p) { cen[i].n++; pthread_mutex_unlock(&cen_lock); return; }
+    }
+    if (n < CEN_MAX) {
+        Dl_info di; const char *nm = NULL;
+        if (dladdr(p, &di) && di.dli_sname) nm = di.dli_sname;
+        cen[n].p = p;
+        cen[n].name = nm ? nm : "(unresolved)";
+        cen[n].n = 1;
+        atomic_store(&cen_count, n + 1);
+    } else {
+        atomic_fetch_add(&cen_overflow, 1ULL);
+    }
+    pthread_mutex_unlock(&cen_lock);
+}
+
+static void dump_census(void) {
+    unsigned n = atomic_load(&cen_count);
+    if (!n) return;
+    unsigned order[CEN_MAX];
+    for (unsigned i = 0; i < n; ++i) order[i] = i;
+    for (unsigned i = 0; i < n; ++i)          /* n<=512, insertion-ish sort is fine here */
+        for (unsigned j = i + 1; j < n; ++j)
+            if (cen[order[j]].n > cen[order[i]].n) { unsigned t = order[i]; order[i] = order[j]; order[j] = t; }
+    fprintf(out, "  census (%u distinct functions%s):\n", n,
+            atomic_load(&cen_overflow) ? ", overflowed -- tail not counted" : "");
+    for (unsigned i = 0; i < n && i < 12; ++i)
+        fprintf(out, "    %-9llu  %.90s\n", cen[order[i]].n, cen[order[i]].name);
+}
+
 
 static long long now_ns(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -108,7 +160,12 @@ static void *ticker(void *arg) {
 static void dump(const char *why) {
     pthread_mutex_lock(&dump_lock);
     if (!out) { pthread_mutex_unlock(&dump_lock); return; }
-    fprintf(out, "[hip-trace] %s\n", why);
+    {
+        char ts[40]; struct timespec t; clock_gettime(CLOCK_REALTIME, &t);
+        struct tm tmv; localtime_r(&t.tv_sec, &tmv);
+        strftime(ts, sizeof(ts), "%H:%M:%S", &tmv);
+        fprintf(out, "[hip-trace] %s at %s\n", why, ts);
+    }
     for (int i = 0; i < CAT_N; ++i) {
         unsigned long long c = atomic_load(&cnt[i]);
         if (!c) continue;
@@ -122,6 +179,7 @@ static void dump(const char *why) {
                 atomic_load(&mx[i]) / 1e3,
                 s > GFX906_HIP_TRACE_CAP ? " (percentiles from first 100k calls)" : "");
     }
+    if (census_on) dump_census();
     fflush(out);
     pthread_mutex_unlock(&dump_lock);
 }
@@ -156,6 +214,8 @@ static void init(void) {
             fflush(out);
         }
     }
+    const char *cz = getenv("GFX906_HIP_TRACE_CENSUS");
+    census_on = cz && cz[0] == '1';
     const char *es = getenv("GFX906_HIP_TRACE_EVERYSEC");
     report_every_sec = es ? atol(es) : 30;
     if (report_every_sec > 0 && out) {
@@ -231,6 +291,7 @@ hipError_t hipLaunchKernel(const void *f, dim3 g, dim3 b, void **a, size_t s, hi
     }
     init();
     long long t0 = now_ns();
+    census(f);
     hipError_t rc = real_launch(f, g, b, a, s, st);
     note(CAT_LAUNCH, now_ns() - t0);
     after_launch();
@@ -248,6 +309,7 @@ hipError_t hipExtLaunchKernel(const void *f, dim3 g, dim3 b, void **a, size_t s,
     }
     init();
     long long t0 = now_ns();
+    census(f);
     hipError_t rc = real_extlaunch(f, g, b, a, s, st, e1, e2, fl);
     note(CAT_LAUNCH, now_ns() - t0);
     after_launch();
@@ -301,6 +363,7 @@ hipError_t hipLaunchKernelExC(const hipLaunchConfig_t *cfg, const void *f, void 
     }
     init();
     long long t0 = now_ns();
+    census(f);
     hipError_t rc = real_exlaunchc(cfg, f, args);
     note(CAT_LAUNCH, now_ns() - t0);
     after_launch();
