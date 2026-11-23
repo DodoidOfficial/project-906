@@ -190,3 +190,21 @@ hipError_t hipMemcpy(void *d, const void *s, size_t n, hipMemcpyKind k) {
     note(CAT_MEMCPY, now_ns() - t0);
     return rc;
 }
+
+/* The modern launch entry point. torch/rocBLAS launch through this on current HIP,
+ * so a tracer wrapping only hipLaunchKernel reports a fraction of the launches --
+ * which is exactly the "3 of 40" result that this comment exists to prevent. */
+typedef hipError_t (*fn_exlaunchc_t)(const hipLaunchConfig_t *, const void *, void **);
+static fn_exlaunchc_t real_exlaunchc = NULL;
+hipError_t hipLaunchKernelExC(const hipLaunchConfig_t *cfg, const void *f, void **args) {
+    if (!real_exlaunchc) {
+        real_exlaunchc = (fn_exlaunchc_t)dlsym(RTLD_NEXT, "hipLaunchKernelExC");
+        if (!real_exlaunchc) return hipErrorNotInitialized;
+    }
+    init();
+    long long t0 = now_ns();
+    hipError_t rc = real_exlaunchc(cfg, f, args);
+    note(CAT_LAUNCH, now_ns() - t0);
+    after_launch();
+    return rc;
+}

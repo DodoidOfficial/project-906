@@ -1,0 +1,28 @@
+/* HIP exports versioned symbols (hipLaunchKernel@@hip_4.2, hipGraphLaunch@@hip_4.3).
+ * A versioned reference binds to a definition carrying that version, so an unversioned
+ * LD_PRELOAD definition is skipped for some calls and honoured for others -- which is how
+ * the tracer ended up counting 3 of 40 launches. Declaring the same version nodes makes
+ * every wrapper bind, and it is the difference between a tool and a liar. */
+hip_4.2 {
+    global:
+        hipLaunchKernel;
+        hipLaunchKernelExC;
+        hipExtLaunchKernel;
+        hipModuleLaunchKernel;
+        hipStreamSynchronize;
+        hipDeviceSynchronize;
+        hipEventRecord;
+        hipMemcpy;
+        hipMemcpyAsync;
+        hipMemsetAsync;
+    local:
+        *;
+};
+hip_4.3 {
+    global:
+        hipGraphLaunch;
+} hip_4.2;
+hip_6.5 {
+    global:
+        hipLaunchKernelExC;
+} hip_4.3;
