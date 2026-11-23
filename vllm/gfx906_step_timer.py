@@ -19,6 +19,25 @@ Design constraints, both from #50's gate:
   branch (~40 ns). Enabled, it is two perf_counter calls plus a float add per
   region (~1 us), i.e. <1 % of a ~40 ms MTP step with five regions.
 
+What ``wall=`` means -- read this before quoting a number
+  ``wall=`` is ``time.perf_counter()`` around ``execute_model`` with **no device
+  synchronisation**, so it is HOST SUBMISSION time. On a host-bound step the two
+  agree and the number is fine; on a step whose launches got cheap it silently
+  stops meaning anything about the GPU. That is not hypothetical: on 2026-11-22 the
+  fused mHC arm reported ``wall=33.9 ms/step`` while client-side throughput said the
+  GPU was still taking ~107 ms, and a "~70 t/s" claim was published off the 33.9.
+  The measured number was 17.9 t/s. Any step whose host dispatch is faster than its
+  GPU work -- which is precisely the goal of every optimisation in this directory --
+  will produce a ``wall=`` that understates the step.
+
+  ``VLLM_GFX906_STEP_TIMER_SYNC=1`` ends the ambiguity by synchronising the device
+  at the end of each timed step, so ``wall=`` includes GPU completion. Two things
+  follow, and both are printed rather than left to memory: the report line carries
+  ``mode=synced`` or ``mode=host-only``, and a synced run is no longer a serving
+  measurement, because the sync destroys host/GPU overlap. Use synced mode to learn
+  what the GPU costs; use host-only mode (and client-side TPOT) to learn what the
+  user experiences. Never compare a synced number to an unsynced one.
+
 Reporting: every ``VLLM_GFX906_STEP_TIMER_EVERY`` steps (default 100) a one-line
 table is emitted at INFO with the mean ms per region, plus the unattributed
 remainder against the measured step wall. The remainder is the point: if the
@@ -68,6 +87,30 @@ def _flag(name: str, default: str) -> str:
     return os.environ.get(name, default)
 
 
+def _device_sync() -> str:
+    """Block until the device is idle. Returns an outcome tag, never raises.
+
+    Kept separate from the timer so tests can substitute it and so the capture guard
+    exists in exactly one place: synchronising a stream while it is being captured
+    invalidates the capture, which would break every run that merely turned on a
+    stopwatch. Same reasoning for the no-device case -- this module is imported on
+    CPU-only hosts and in unit tests.
+    """
+    try:
+        import torch
+    except Exception:  # pragma: no cover - torch is a hard dependency in serving
+        return "no-torch"
+    try:
+        if not torch.cuda.is_available():
+            return "no-device"
+        if torch.cuda.is_current_stream_capturing():
+            return "capturing"
+        torch.cuda.synchronize()
+    except Exception:  # pragma: no cover - never fail a step for a stopwatch
+        return "error"
+    return "synced"
+
+
 class _StepTimer:
     def __init__(self) -> None:
         self.reset()
@@ -78,10 +121,18 @@ class _StepTimer:
         self.steps = 0
         self.last_report_step = 0
         self.enabled = _flag("VLLM_GFX906_STEP_TIMER", "0") == "1"
+        self.sync = _flag("VLLM_GFX906_STEP_TIMER_SYNC", "0") == "1"
         try:
             self.every = max(1, int(_flag("VLLM_GFX906_STEP_TIMER_EVERY", "100")))
         except ValueError:
             self.every = 100
+        # Per-window diagnostics: how many steps actually got a device sync, and why
+        # the ones that did not ("capturing" during warmup, "no-device" on CPU).
+        # A synced run where every sync was skipped would otherwise be reported as
+        # if it measured GPU time.
+        self.syncs = 0
+        self.sync_skips: dict[str, int] = {}
+        self.in_step = False
 
     @contextmanager
     def region(self, name: str) -> Iterator[None]:
@@ -100,8 +151,20 @@ class _StepTimer:
         if not self.enabled:
             yield
             return
-        with self.region("step_wall"):
-            yield
+        self.in_step = True
+        try:
+            with self.region("step_wall"):
+                yield
+                if self.sync:
+                    # Inside the timed region on purpose: a sync after the clock
+                    # stops would measure exactly what it is meant to fix.
+                    outcome = _device_sync()
+                    if outcome == "synced":
+                        self.syncs += 1
+                    else:
+                        self.sync_skips[outcome] = self.sync_skips.get(outcome, 0) + 1
+        finally:
+            self.in_step = False
         self.steps += 1
         if self.steps >= self.last_report_step + self.every:
             self.report()
@@ -123,15 +186,32 @@ class _StepTimer:
             accounted += per_step
             parts.append(f"{name}={per_step:.2f}")
         parts.append(f"unaccounted={wall - accounted:.2f}")
+        # The line must declare which quantity it measured. Every past A/B in this
+        # directory quotes `wall=`, and the ones that were host-bound happened to be
+        # right, so nothing in the log distinguished a real step cost from a cheap
+        # submission.
+        if self.sync:
+            if self.syncs:
+                mode = "synced"
+            else:
+                mode = "host-only(sync-requested-but-never-ran)"
+        else:
+            mode = "host-only"
+        if self.sync_skips:
+            mode += "(skips:" + ",".join(
+                f"{k}={v}" for k, v in sorted(self.sync_skips.items())) + ")"
         logger.info(
-            "gfx906 steptimer: steps=%d wall=%.2f ms/step  %s",
+            "gfx906 steptimer: steps=%d wall=%.2f ms/step mode=%s  %s",
             self.steps,
             wall,
+            mode,
             " ".join(parts),
         )
         # The window restarts so a long run keeps reporting recent behaviour.
         self.sums.clear()
         self.calls.clear()
+        self.syncs = 0
+        self.sync_skips = {}
 
 
 TIMER = _StepTimer()
