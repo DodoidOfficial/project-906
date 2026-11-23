@@ -22,6 +22,8 @@
 #include <dlfcn.h>
 #include <time.h>
 #include <stdatomic.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <hip/hip_runtime_api.h>
 
 enum { CAT_LAUNCH, CAT_GRAPH_LAUNCH, CAT_SYNC, CAT_MEMCPY, CAT_MEMSET, CAT_EVENT, CAT_N };
@@ -31,6 +33,19 @@ static const char *CATNAMES[CAT_N] =
 static _Atomic unsigned long long cnt[CAT_N];
 static _Atomic unsigned long long tot[CAT_N];
 static _Atomic unsigned long long mx[CAT_N];
+
+/* Per-call samples, so the report can state percentiles rather than only means.
+ * WHY THIS EXISTS AND NOT JUST TOTALS: a total needs a denominator (how many steps?)
+ * and every denominator on this box has been a trap -- ms/step must never be divided by
+ * acceptance length to invent a throughput, and the shim cannot know the step count.
+ * A percentile per call category needs no denominator: "the median hipGraphLaunch
+ * blocked 140 ms" is a complete statement about host behaviour on its own.
+ * Capped: past CAP the counts stay exact and only sampling stops, and the dump says so.
+ */
+#define GFX906_HIP_TRACE_CAP 100000
+static double *samples[CAT_N];
+static _Atomic unsigned long long nsamp[CAT_N];
+static pthread_mutex_t samp_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic unsigned long long since;
 static long long report_every = 0;
 static FILE *out = NULL;
@@ -40,34 +55,117 @@ static long long now_ns(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return (long long)t.tv_sec * 1000000000LL + t.tv_nsec;
 }
+static int cmpd(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+static double pct(int c, double q) {
+    unsigned long long n = atomic_load(&nsamp[c]);
+    if (!n || !samples[c]) return 0.0;
+    if (n > GFX906_HIP_TRACE_CAP) n = GFX906_HIP_TRACE_CAP;
+    double *tmp = malloc(sizeof(double) * (size_t)n);
+    if (!tmp) return 0.0;
+    memcpy(tmp, samples[c], sizeof(double) * (size_t)n);
+    qsort(tmp, (size_t)n, sizeof(double), cmpd);
+    double v = tmp[(size_t)(q * (double)(n - 1))];
+    free(tmp);
+    return v;
+}
+
 static void note(int c, long long dt) {
     atomic_fetch_add(&cnt[c], 1ULL);
     atomic_fetch_add(&tot[c], (unsigned long long)dt);
+    if (!samples[c]) {
+        pthread_mutex_lock(&samp_lock);
+        if (!samples[c]) samples[c] = malloc(sizeof(double) * GFX906_HIP_TRACE_CAP);
+        pthread_mutex_unlock(&samp_lock);
+    }
+    if (samples[c]) {
+        unsigned long long i = atomic_fetch_add(&nsamp[c], 1ULL);
+        if (i < GFX906_HIP_TRACE_CAP) samples[c][i] = (double)dt;
+    }
     unsigned long long p = atomic_load(&mx[c]);
     while ((unsigned long long)dt > p &&
            !atomic_compare_exchange_weak(&mx[c], &p, (unsigned long long)dt)) {}
 }
+static pthread_mutex_t dump_lock = PTHREAD_MUTEX_INITIALIZER;
+static long report_every_sec = 0;
+static void dump(const char *why);
+
+/* vLLM teardown does not guarantee a clean exit, and a tracer whose numbers only appear
+ * in an atexit handler loses the whole run exactly when the run went wrong. So the shim
+ * also dumps on a timer from its own thread. */
+static void *ticker(void *arg) {
+    (void)arg;
+    long sec = report_every_sec > 0 ? report_every_sec : 30;
+    for (;;) {
+        sleep((unsigned)sec);
+        dump("tick");
+    }
+    return NULL;
+}
+
 static void dump(const char *why) {
-    if (!out) out = stderr;
+    pthread_mutex_lock(&dump_lock);
+    if (!out) { pthread_mutex_unlock(&dump_lock); return; }
     fprintf(out, "[hip-trace] %s\n", why);
     for (int i = 0; i < CAT_N; ++i) {
         unsigned long long c = atomic_load(&cnt[i]);
         if (!c) continue;
         unsigned long long t = atomic_load(&tot[i]);
-        fprintf(out, "  %-13s n=%-9llu total=%9.1f ms  mean=%8.2f us  max=%9.2f us\n",
+        unsigned long long s = atomic_load(&nsamp[i]);
+        fprintf(out,
+                "  %-13s n=%-9llu total=%9.1f ms mean=%8.2f us "
+                "p50=%8.2f us p90=%9.2f us p99=%9.2f us max=%9.2f us%s\n",
                 CATNAMES[i], c, t / 1e6, (double)t / (double)c / 1e3,
-                atomic_load(&mx[i]) / 1e3);
+                pct(i, 0.50) / 1e3, pct(i, 0.90) / 1e3, pct(i, 0.99) / 1e3,
+                atomic_load(&mx[i]) / 1e3,
+                s > GFX906_HIP_TRACE_CAP ? " (percentiles from first 100k calls)" : "");
     }
     fflush(out);
+    pthread_mutex_unlock(&dump_lock);
 }
+static void init(void);
 __attribute__((destructor)) static void fini(void) { dump("final"); }
+/* Open the file when the library loads, not on first HIP call: if a rank dies before any
+ * HIP call, its trace file still exists and says so, instead of being silently absent --
+ * and it makes %p substitution testable without a GPU. */
+__attribute__((constructor)) static void boot(void) { init(); }
 static void init(void) {
     if (inited) return;
     inited = 1;
     const char *e = getenv("GFX906_HIP_TRACE_EVERY");
     report_every = e ? atoll(e) : 0;
     const char *p = getenv("GFX906_HIP_TRACE_FILE");
-    if (p && *p) out = fopen(p, "w");
+    if (p && *p) {
+        /* %p -> pid. A TP8 boot has eight worker ranks all inheriting the same env, and a
+         * single path would have them truncating each other's traces (mode is "w"). */
+        char path[4096];
+        const char *at = strstr(p, "%p");
+        if (at) {
+            size_t pre = (size_t)(at - p);
+            if (pre > sizeof(path) - 32) pre = sizeof(path) - 32;
+            memcpy(path, p, pre);
+            snprintf(path + pre, sizeof(path) - pre, "%d%s", (int)getpid(), at + 2);
+        } else {
+            snprintf(path, sizeof(path), "%s", p);
+        }
+        out = fopen(path, "w");
+        if (out) {
+            fprintf(out, "# hip-trace pid=%d path=%s\n", (int)getpid(), path);
+            fflush(out);
+        }
+    }
+    const char *es = getenv("GFX906_HIP_TRACE_EVERYSEC");
+    report_every_sec = es ? atol(es) : 30;
+    if (report_every_sec > 0 && out) {
+        pthread_t th;
+        pthread_attr_t at;
+        pthread_attr_init(&at);
+        pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        pthread_create(&th, &at, ticker, NULL);
+        pthread_attr_destroy(&at);
+    }
 }
 static void after_launch(void) {
     if (report_every &&
