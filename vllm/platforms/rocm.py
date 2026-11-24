@@ -1497,22 +1497,6 @@ class RocmPlatform(Platform):
         compilation_config = vllm_config.compilation_config
         parallel_config = vllm_config.parallel_config
 
-        if "gfx906" in _GCN_ARCH:
-            # gfx906 only, and only when the caller did not name an algo. This runs in
-            # every process that builds a config -- including the TP workers, which is
-            # where it matters, because the C++ side reads VLLM_CUSTOM_ALLREDUCE_ALGO
-            # per collective rather than inheriting a decision made in the API server.
-            from vllm.distributed.device_communicators.custom_all_reduce import (
-                apply_gfx906_pull_default)
-
-            _set_algo = apply_gfx906_pull_default(envs.VLLM_GFX906_CUSTOM_AR)
-            if _set_algo:
-                logger.info_once(
-                    "gfx906: defaulting custom all-reduce to %s (won the served "
-                    "gate: TPOT 47.70 -> 25.69 ms at concurrency 1). Override with "
-                    "VLLM_CUSTOM_ALLREDUCE_ALGO, or disable the path entirely with "
-                    "VLLM_GFX906_CUSTOM_AR=0.", _set_algo)
-
         if (
             compilation_config.cudagraph_mode.has_full_cudagraphs()
             and parallel_config.prefill_context_parallel_size > 1
@@ -1617,7 +1601,23 @@ class RocmPlatform(Platform):
         # box may take the custom path at all. Both switches must be set: see
         # gfx906_pull_ar_selected() for why a half gate is worse than none.
         from vllm.distributed.device_communicators.custom_all_reduce import (
-            gfx906_pull_ar_selected)
+            apply_gfx906_pull_default, gfx906_pull_ar_selected)
+
+        # Resolve the algo HERE, not in check_and_update_config. Ordering is the whole
+        # reason: ParallelConfig's own validator calls THIS method and, if it says False,
+        # sets disable_custom_all_reduce=True for the run -- and that validator fires
+        # before VllmConfig.__post_init__ reaches check_and_update_config. Defaulting there
+        # therefore defaulted nothing: the probe that found this was a bare
+        # use_custom_allreduce() with the algo unset, and it said False. Doing it here
+        # makes "is the custom path allowed" and "which kernel" one decision, in whatever
+        # order the callers come, and it is idempotent.
+        if apply_gfx906_pull_default(envs.VLLM_GFX906_CUSTOM_AR):
+            logger.info_once(
+                "gfx906: defaulting custom all-reduce to %s (won the served gate: "
+                "TPOT 47.70 -> 25.69 ms at concurrency 1). Override with "
+                "VLLM_CUSTOM_ALLREDUCE_ALGO, or put every collective back on RCCL "
+                "with VLLM_GFX906_CUSTOM_AR=0.",
+                os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""))
 
         if gfx906_pull_ar_selected():
             logger.info_once(

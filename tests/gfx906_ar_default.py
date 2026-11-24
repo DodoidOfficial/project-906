@@ -123,6 +123,51 @@ for algo, cases in (
         check(got == want,
               f"{algo}: {nbytes // 1024} kB -> custom={got}, expected {want}")
 
+# ---- 7. the END-TO-END ordering case, which is the one a unit test of the helper
+# cannot see. ParallelConfig's validator calls use_custom_allreduce() and, if it says
+# False, sets disable_custom_all_reduce=True for the whole run -- and it fires BEFORE
+# VllmConfig.__post_init__ reaches check_and_update_config. Defaulting the algo in
+# check_and_update_config therefore defaulted nothing on the default path: a bare
+# use_custom_allreduce() with the algo unset returned False. The served window could not
+# have caught this, because its arms named the algo explicitly.
+os.environ.pop("VLLM_CUSTOM_ALLREDUCE_ALGO", None)
+os.environ.pop("VLLM_GFX906_CUSTOM_AR", None)
+car = reload_car()
+from vllm.platforms import current_platform  # noqa: E402
+
+if "gfx906" not in str(getattr(current_platform, "get_device_capability",
+                               lambda: (0, 0))()):
+    pass
+_gcn = ""
+try:
+    import vllm.platforms.rocm as _r
+    _gcn = _r._GCN_ARCH
+except Exception:  # pragma: no cover
+    pass
+if "gfx906" in _gcn:
+    ok = current_platform.use_custom_allreduce()
+    check(ok is True,
+          "with NO env set, a gfx906 box must get the custom path: the default is inert "
+          "if anything resolves the algo after this call, and the run then silently "
+          "disables custom all-reduce")
+    check(os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO") == "2stage_pull",
+          "and the call that grants the path is the call that names the kernel")
+    # The generic kernels must stay unreachable even with the flag defaulted on.
+    os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = "1stage"
+    car = reload_car()
+    check(current_platform.use_custom_allreduce() is False,
+          "1stage on a non-fully-connected mesh must NOT be granted: it declines inside "
+          "the kernel and the status is discarded, which reads as a huge speedup with "
+          "all-zero sums")
+    os.environ.pop("VLLM_CUSTOM_ALLREDUCE_ALGO", None)
+    os.environ["VLLM_GFX906_CUSTOM_AR"] = "0"
+    car = reload_car()
+    check(current_platform.use_custom_allreduce() is False,
+          "flag off must stay off even though the flag's default is on")
+    os.environ.pop("VLLM_GFX906_CUSTOM_AR", None)
+else:
+    print(f"  note: arch {_gcn!r} is not gfx906, ordering case skipped")
+
 os.environ.pop("VLLM_CUSTOM_ALLREDUCE_ALGO", None)
 print()
 if fails:
