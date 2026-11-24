@@ -1552,6 +1552,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # H=32 index heads -- and dies at 32k context (window 20261124-0042, both
     # sparse arms, both passes). The tiled kernel keeps the [M, N] output it is
     # required to produce and nothing else. Off until it wins in situ.
+    # Route the gfx906 sparse *indexer* score scan (paged MQA logits) to the
+    # Triton paged kernel instead of fp8_paged_mqa_logits_torch, whose .item()
+    # both syncs the host and makes CUDA-graph capture of sparse decode
+    # impossible. Off until it wins a served A/B; see
+    # docs/gfx906/FINDINGS-sparse-mla-long-context-oom.md and
+    # tests/gfx906_mqa_logits_tiled.py.
+    "VLLM_GFX906_PAGED_MQA_TILED": lambda: (
+        os.environ.get("VLLM_GFX906_PAGED_MQA_TILED", "0") == "1"
+    ),
     "VLLM_GFX906_MQA_LOGITS_TILED": lambda: (
         os.environ.get("VLLM_GFX906_MQA_LOGITS_TILED", "0") == "1"
     ),
