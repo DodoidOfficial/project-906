@@ -1558,11 +1558,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # impossible. Off until it wins a served A/B; see
     # docs/gfx906/FINDINGS-sparse-mla-long-context-oom.md and
     # tests/gfx906_mqa_logits_tiled.py.
+    # Default-on: these Triton kernels are what made the trained sparse path runnable
+    # on gfx906 at all (AITER's fp8 logits kernels are CDNA3+, and the torch fallback
+    # they were reaching for both OOMs at [H,M,N] and is numerically wrong for MTP
+    # rows). Served gate 20261124-1637: 32k sparse, 4/4 requests, TPOT 147.91 ms vs
+    # ~3.3 s/token on the dense scaffold. Set to 0 only to reproduce the old failure.
     "VLLM_GFX906_PAGED_MQA_TILED": lambda: (
-        os.environ.get("VLLM_GFX906_PAGED_MQA_TILED", "0") == "1"
+        os.environ.get("VLLM_GFX906_PAGED_MQA_TILED", "1") == "1"
     ),
     "VLLM_GFX906_MQA_LOGITS_TILED": lambda: (
-        os.environ.get("VLLM_GFX906_MQA_LOGITS_TILED", "0") == "1"
+        os.environ.get("VLLM_GFX906_MQA_LOGITS_TILED", "1") == "1"
     ),
     # gfx906 sparse MLA: declare CUDA-graph support on the sparse metadata builder.
     # The builder inherits AttentionCGSupport.NEVER, which is not a neutral default:
