@@ -82,6 +82,14 @@ struct Signal {
   // host-supplied sequence number would replay as a constant and every rank
   // would wait on a value that never advances.
   alignas(128) uint32_t pull_ctr[kMaxBlocks];
+  // Two-shot (reduce-scatter + all-gather) publishes twice per call: A is each
+  // rank's raw slice of ITS chunk, B is that chunk after reduction. Split per
+  // block, like pull_seq, because a block's slice is the same index set on every
+  // rank -- that is what keeps every phase block-independent and spares us a
+  // grid-wide barrier (which would have to survive a changing grid size across
+  // calls, and a changing grid size is exactly what capture-free eager calls do).
+  alignas(128) uint32_t pull2_a_seq[kMaxBlocks];
+  alignas(128) uint32_t pull2_b_seq[kMaxBlocks];
 };
 
 // Payload capacity of one pull-model slot, in bytes. Two slots alternate by
@@ -90,6 +98,14 @@ struct Signal {
 // decode tokens at hidden_size 4096 in fp16, which is far past this model's
 // decode batch; bigger payloads fall back to RCCL rather than spill.
 constexpr size_t kPullSlotBytes = 1 << 20;
+
+// Regions inside the payload allocation, each kPullSlotBytes wide:
+//   A0 A1  raw input slices, parity double-buffered (two-shot phase 1)
+//   B0 B1  reduced chunk,        parity double-buffered (two-shot phase 2)
+// The one-shot kernel uses A0/A1 only, so it is unaffected by the extra room.
+// Python must allocate kPullRegions * kPullSlotBytes and the two must agree --
+// see PULL_REGIONS in custom_all_reduce.py.
+constexpr int kPullRegions = 4;
 
 // System-scope release for a published sequence number, and the matching
 // acquire a consumer needs before reading the data the sequence stands for.

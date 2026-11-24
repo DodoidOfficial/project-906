@@ -61,7 +61,9 @@ import time
 # Both switches, before anything imports vllm. The gates read the env at call
 # time, but platform init is cheap to get right rather than clever.
 os.environ["VLLM_GFX906_CUSTOM_AR"] = "1"
-os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = "1stage_pull"
+# Algo-agnostic gate: run it once per algo you intend to ship. setdefault so the
+# value the parent chose with --algo survives into the spawned workers.
+os.environ.setdefault("VLLM_CUSTOM_ALLREDUCE_ALGO", "1stage_pull")
 
 import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
@@ -255,11 +257,20 @@ def check_capacity(ca, rank, device, log):
             log(f"rank{rank} should_custom_ar declined the real M={tokens} "
                 f"decode payload")
             fails += 1
-    # The performance ceiling, not the memory ceiling: 64 kB is a correct but
-    # 2x slower pull, and the measured crossover is ~30 kB. Accepting it would be
-    # a silent regression on batches above ~4 decode tokens.
+    # The performance ceiling, not the memory ceiling: a payload above it is a
+    # correct but slower pull, and accepting it would be a silent regression. The
+    # ceiling is per-algo because the two kernels move different amounts of data --
+    # 32 kB for the one-shot (its measured crossover), 128 kB for the two-shot (the
+    # largest payload measured to win). PULL_SLOT_BYTES is still the memory ceiling
+    # for both, which is why it stays in the list above: the kernel would walk out of
+    # its staging area, so it must decline there no matter which algo is selected.
     from vllm.distributed.device_communicators.custom_all_reduce import (
-        PULL_MAX_PAYLOAD_BYTES as CAP)
+        PULL_2SHOT_ALGOS, PULL_2SHOT_MAX_PAYLOAD_BYTES, PULL_MAX_PAYLOAD_BYTES)
+    CAP = (
+        PULL_2SHOT_MAX_PAYLOAD_BYTES
+        if os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", "") in PULL_2SHOT_ALGOS
+        else PULL_MAX_PAYLOAD_BYTES
+    )
     for nbytes in (8 * 1024, CAP, CAP + 2, 2 * CAP, PULL_SLOT_BYTES):
         t_ = torch.zeros(nbytes // 2, device=device, dtype=torch.float16)
         want = nbytes <= CAP
@@ -368,6 +379,7 @@ def hang_guard(rank, seconds, progress):
 
     Not politeness -- survival. The consumer SPINS, so a protocol bug does not
     return an error, it wedges the device: the kernel never retires, and
+    # Chosen here rather than at import so the gate can speak for either kernel;
     `timeout` on the parent does NOT reap mp.spawn children, so eight processes go
     on spinning on eight GPUs until someone notices minutes later (this happened
     once while writing this gate). A Python watchdog cannot interrupt a running
@@ -401,7 +413,7 @@ def worker(rank, world, args, port):
         hang_guard(rank, args.hang_guard, progress)
 
     from vllm.distributed.device_communicators.custom_all_reduce import (
-        PULL_SLOT_BYTES, CustomAllreduce, gfx906_pull_ar_selected)
+        PULL_REGIONS, PULL_SLOT_BYTES, CustomAllreduce, gfx906_pull_ar_selected)
 
     if not gfx906_pull_ar_selected():
         log(f"rank{rank} gates did not engage; check env")
@@ -418,12 +430,14 @@ def worker(rank, world, args, port):
         log(f"rank{rank} pull payload buffers are not {world} distinct "
             f"IPC allocations")
         sys.exit(2)
-    if 2 * PULL_SLOT_BYTES > ca.max_size:
+    if PULL_REGIONS * PULL_SLOT_BYTES > ca.max_size:
         log(f"rank{rank} staging area {ca.max_size} B cannot hold two "
             f"{PULL_SLOT_BYTES} B slots")
         sys.exit(2)
     if rank == 0:
-        log(f"custom AR active: max_size={ca.max_size} slot={PULL_SLOT_BYTES} "
+        log(f"custom AR active: algo="
+            f"{os.environ.get('VLLM_CUSTOM_ALLREDUCE_ALGO')} "
+            f"max_size={ca.max_size} slot={PULL_SLOT_BYTES} "
             f"fully_connected={ca.fully_connected} world={world}")
 
     if args.bench:
@@ -474,6 +488,10 @@ def main() -> int:
                     help="analytic check iterations (0 skips the long stress)")
     ap.add_argument("--skew-every", type=int, default=64,
                     help="rank 0 falls behind every N iterations (0 disables)")
+    ap.add_argument("--algo", default="1stage_pull",
+                    choices=("1stage_pull", "pull", "2stage_pull"),
+                    help="which pull kernel to gate/bench; the two-shot is a "
+                         "separate launch pair and needs its own verdict")
     ap.add_argument("--world", type=int, default=W)
     ap.add_argument("--port", type=int, default=29671)
     ap.add_argument("--bench", type=int, default=0,
@@ -487,6 +505,12 @@ def main() -> int:
     if n < a.world:
         print(f"needs {a.world} GPUs, found {n}; skipping")
         return 0
+    # Selected here, in the parent, before the children exist: the C++ side reads
+    # this per call, and the workers inherit the parent environment. Getting this
+    # wrong is silent -- the gate then measures the other kernel and still prints
+    # PASS, which is exactly what it did once while this was being written. The
+    # rank's own init line echoes the algo for that reason.
+    os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = a.algo
     mp.spawn(worker, args=(a.world, a, a.port), nprocs=a.world, join=True)
     print("PULL-AR GATE: PASS")
     return 0

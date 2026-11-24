@@ -117,6 +117,134 @@ __global__ void __launch_bounds__(512, 1)
   if (threadIdx.x == 0) self_sg->pull_ctr[blockIdx.x] = seq;
 }
 
+/*
+ * gfx906 two-shot all-reduce, phase 1: reduce-scatter.
+ *
+ * Why a two-shot at all: one-shot moves (W-1) x payload across a fabric that delivers
+ * about 0.73 GB/s on cross-link reads, which is what makes it lose above ~30 kB. This
+ * moves about 1.75 x payload by splitting the reduction into a scatter (each rank
+ * reduces only ITS chunk) and a gather (each rank collects the W reduced chunks), and
+ * pays one extra kernel launch instead of a grid barrier.
+ *
+ * Block independence is preserved the way the one-shot does it: block b's slice is the
+ * same set of global pack indices on every rank. So a consumer block reads exactly the
+ * packs its producer block wrote, and waits on exactly that producer block's sequence
+ * number. No grid barrier, no cross-block coupling, nothing that has to survive a grid
+ * size that differs between eager calls and captured graphs.
+ *
+ * Layout: A = each rank's raw payload (published in full, because every peer needs a
+ * different 1/W slice of it), B = the reduced chunk, which is the only thing phase 2
+ * reads. Both parity double-buffered. Traffic across the link here is (W-1)/W per
+ * phase, not (W-1).
+ *
+ * Accumulation is fp32 in ascending rank order, identically on every rank, so all ranks
+ * get bitwise identical results -- and the same numbers the one-shot produces.
+ */
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(512, 1)
+    cross_device_reduce_2stage_scatter(RankData* _dp, RankSignals sg,
+                                       Signal* self_sg, T* __restrict__ result,
+                                       int rank, int size, PullData pd) {
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  constexpr int64_t kRegionPacks = kPullSlotBytes / sizeof(P);
+  const RankData dp = *_dp;
+  const int b = blockIdx.x;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  const int64_t first = (int64_t)b * blockDim.x + threadIdx.x;
+  const uint32_t seq = self_sg->pull_ctr[b] + 1;
+  P* const a = reinterpret_cast<P*>(pd.ptrs[rank]) + (seq & 1) * kRegionPacks;
+  const int64_t chunk = ((int64_t)size + ngpus - 1) / ngpus;
+  const int64_t lo = (int64_t)rank * chunk;
+  const int64_t hi = std::min((int64_t)(rank + 1) * chunk, (int64_t)size);
+
+  // Publish my full payload into my own A region. Peers each read only the slice
+  // they need, so the link carries 1/W of this per peer, not all of it.
+  const P* input = reinterpret_cast<const P*>(dp.ptrs[rank]);
+  for (int64_t i = first; i < size; i += stride) a[i] = input[i];
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    pull_publish(&self_sg->pull2_a_seq[b], seq);
+  }
+
+  // Reduce only MY chunk: peers' A slices intersected with my block's slice.
+  if (threadIdx.x < ngpus && threadIdx.x != rank) {
+    const uint32_t* peer_seq = &sg.signals[threadIdx.x]->pull2_a_seq[b];
+    while (pull_poll(peer_seq) < seq) {
+    }
+  }
+  __syncthreads();
+  P* const bb = reinterpret_cast<P*>(pd.ptrs[rank]) +
+                (2 + (seq & 1)) * kRegionPacks;
+  for (int64_t i = first; i < size; i += stride) {
+    if (i < lo || i >= hi) continue;
+    A acc{};
+#pragma unroll
+    for (int p = 0; p < ngpus; p++) {
+      const P* src = p == rank
+                         ? a
+                         : reinterpret_cast<P*>(pd.ptrs[p]) +
+                               (seq & 1) * kRegionPacks;
+      acc = packed_assign_add(acc, upcast<T, P::size>(src[i]));
+    }
+    bb[i - lo] = downcast<P>(acc);
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    pull_publish(&self_sg->pull2_b_seq[b], seq);
+  }
+}
+
+/*
+ * gfx906 two-shot phase 2: all-gather of the reduced chunks.
+ *
+ * Element g belongs to chunk g / chunk, which was reduced by rank (g / chunk) and
+ * lives in that rank's B region at the chunk-local offset. My own chunk comes from my
+ * own B (written by this same block in phase 1, and phase 2 is a separate launch in the
+ * same stream, so it is already visible). Nothing here writes peer memory, and the
+ * sequence number still comes from a device-resident counter: this launch's arguments
+ * are frozen at capture exactly like every other.
+ *
+ * The call's counter advances here and only here: one increment per collective, not per
+ * kernel, or the two phases of the next call would disagree about which slot is live.
+ */
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(512, 1)
+    cross_device_reduce_2stage_gather(RankData* _dp, RankSignals sg,
+                                      Signal* self_sg, T* __restrict__ result,
+                                      int rank, int size, PullData pd) {
+  using P = typename packed_t<T>::P;
+  constexpr int64_t kRegionPacks = kPullSlotBytes / sizeof(P);
+  const int b = blockIdx.x;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  const int64_t first = (int64_t)b * blockDim.x + threadIdx.x;
+  const uint32_t seq = self_sg->pull_ctr[b] + 1;
+  const int64_t chunk = ((int64_t)size + ngpus - 1) / ngpus;
+
+  if (threadIdx.x < ngpus && threadIdx.x != rank) {
+    const uint32_t* peer_seq = &sg.signals[threadIdx.x]->pull2_b_seq[b];
+    while (pull_poll(peer_seq) < seq) {
+    }
+  }
+  __syncthreads();
+
+  for (int64_t i = first; i < size; i += stride) {
+    const int64_t owner = i / chunk;
+    const int64_t local = i - owner * chunk;
+    const P* src =
+        owner == rank
+            ? reinterpret_cast<P*>(pd.ptrs[rank]) + (2 + (seq & 1)) * kRegionPacks
+            : reinterpret_cast<P*>(pd.ptrs[owner]) + (2 + (seq & 1)) * kRegionPacks;
+    ((P*)result)[i] = src[local];
+  }
+
+  // One increment per collective (this is the second of the two launches).
+  __syncthreads();
+  if (threadIdx.x == 0) self_sg->pull_ctr[b] = seq;
+}
+
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_2stage(RankData* _dp, RankSignals sg, Signal* self_sg,
@@ -384,6 +512,7 @@ class CustomAllreduce {
     bool force_1stage = false;
     bool force_2stage = false;
     bool force_pull = false;
+    bool force_twoshot = false;
     if (env_algo != nullptr) {
       if (std::strcmp(env_algo, "1stage") == 0 ||
           std::strcmp(env_algo, "oneshot") == 0) {
@@ -394,11 +523,16 @@ class CustomAllreduce {
       } else if (std::strcmp(env_algo, "1stage_pull") == 0 ||
                  std::strcmp(env_algo, "pull") == 0) {
         force_pull = true;
+      } else if (std::strcmp(env_algo, "2stage_pull") == 0) {
+        /* "twoshot" is deliberately NOT an alias here: it already names the
+         * generic two-stage kernel above, which is the one whose push-shaped
+         * sync mesh this fabric cannot order. One name, one kernel. */
+        force_twoshot = true;
       } else {
         throw std::runtime_error(
             "Invalid VLLM_CUSTOM_ALLREDUCE_ALGO: " + std::string(env_algo) +
             ". Valid values: 1stage, oneshot, 2stage, twoshot, 1stage_pull, "
-            "pull");
+            "pull, 2stage_pull");
       }
     }
     // The pull kernel copies its slice into a fixed-capacity slot, so unlike the
@@ -406,7 +540,7 @@ class CustomAllreduce {
     // past the staging area into a peer's signals. Checked here, after the algo
     // is known, so it never constrains 1stage/2stage at sizes they already
     // handle up to max_size.
-    if (force_pull &&
+    if ((force_pull || force_twoshot) &&
         static_cast<int64_t>(size) * static_cast<int64_t>(sizeof(T)) >
             static_cast<int64_t>(kPullSlotBytes)) {
       throw std::runtime_error(
@@ -416,7 +550,7 @@ class CustomAllreduce {
           " B staging slot. This payload must go to RCCL: unset "
           "VLLM_CUSTOM_ALLREDUCE_ALGO, or shrink the batch.");
     }
-    if (force_pull && !pull_ready_) {
+    if ((force_pull || force_twoshot) && !pull_ready_) {
       // Without these the kernel would dereference null peer pointers, which is a
       // segfault in a kernel and a hang in a captured graph. Refuse here instead.
       throw std::runtime_error(
@@ -434,9 +568,23 @@ class CustomAllreduce {
 #define KLP(ngpus)                                                            \
   cross_device_reduce_1stage_pull<T, ngpus><<<blocks, threads, 0, stream>>>(  \
       ptrs, sg_, self_sg_, output, rank_, size, pull_data_)
+/* Two-shot is two launches on one stream: the stream order replaces the barrier that
+ * would otherwise be needed between scatter and gather, which is why the second kernel
+ * can read what the first one wrote to my own B region. */
+#define KL2(ngpus)                                                            \
+  do {                                                                        \
+    cross_device_reduce_2stage_scatter<T, ngpus><<<blocks, threads, 0,        \
+                                                    stream>>>(                \
+        ptrs, sg_, self_sg_, output, rank_, size, pull_data_);                \
+    cross_device_reduce_2stage_gather<T, ngpus><<<blocks, threads, 0,         \
+                                                  stream>>>(                  \
+        ptrs, sg_, self_sg_, output, rank_, size, pull_data_);                \
+  } while (0)
 #define REDUCE_CASE(ngpus)                              \
   case ngpus: {                                         \
-    if (force_pull) {                                   \
+    if (force_twoshot) {                                \
+      KL2(ngpus);                                       \
+    } else if (force_pull) {                            \
       /* First branch on purpose: on a PCIe-only mesh   \
        * fully_connected_ is false and every branch     \
        * below launches nothing, silently. The pull     \
@@ -479,6 +627,7 @@ class CustomAllreduce {
 #undef REDUCE_CASE
 #undef KL
 #undef KLP
+#undef KL2
   }
 
   void allgather(cudaStream_t stream, void* input, void* output, int size_bytes,

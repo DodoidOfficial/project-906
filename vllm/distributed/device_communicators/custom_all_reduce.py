@@ -35,6 +35,13 @@ except ImportError:
 # disagree, C++ throws mid-step; keep them together when either changes.
 PULL_SLOT_BYTES = 1 << 20
 
+# Mirror of kPullRegions in csrc/custom_collective_common.cuh: A0 A1 B0 B1, i.e.
+# the one-shot's double-buffered payload plus the two-shot's reduced-chunk regions.
+# The one-shot uses A0/A1 only, so the extra room costs it nothing -- but both paths
+# share one allocation, because the algo is chosen by env at init time while the
+# buffers must outlive that choice: kernel arguments freeze at graph capture.
+PULL_REGIONS = 4
+
 # Largest payload the pull kernel is allowed to take, measured on this box
 # (tests/gfx906_custom_ar_pull.py --bench 4000, 8 ranks, steady state, us/call):
 #
@@ -52,9 +59,39 @@ PULL_SLOT_BYTES = 1 << 20
 # ~4 decode tokens, and prefill collectives are 256 kB+.
 PULL_MAX_PAYLOAD_BYTES = 32 * 1024
 
+# The two-shot moves (W-1)/W of the payload per phase instead of (W-1), so it is
+# still winning where the one-shot has long since lost and needs its own ceiling.
+# Measured on this box (8 ranks, llama.cpp co-tenant on all eight GPUs, us/call;
+# 'graph' is a captured collective, 'eager' is not -- above the one-shot's ceiling
+# the one-shot declines so there is nothing to capture):
+#
+#   payload    rccl    1stage_pull   2stage_pull   two-shot vs rccl
+#      8kB      279        82.3          27.1         10.3x
+#     16kB      346       147.0          32.8         10.5x
+#     24kB      347       227.1          39.6          8.8x  <- conc 1 + MTP
+#     64kB      354       declines       75.5 eager     4.7x
+#    128kB      370       declines      128.0 eager     2.9x
+#
+# 128 kB is the largest payload MEASURED to win, so it is the ceiling. Beyond it we
+# have no measurement, and RCCL keeps the payload: prefill collectives (256 kB+) are
+# untouched rather than handed a kernel that is correct and slower. Raising this
+# number requires a number, not an extrapolation.
+PULL_2SHOT_MAX_PAYLOAD_BYTES = 128 * 1024
+
+# Mirror of the C++ branch: which pull kernel the env selects.
+PULL_2SHOT_ALGOS = ("2stage_pull",)
+
+
+# The pull family: nothing is ever pushed into a peer, so no cross-link store
+# ordering is required -- the reason the generic kernels fail here, see
+# docs/gfx906/FINDINGS-pcie-fence-gate.md. 1stage_pull reads every peer's full
+# payload; 2stage_pull reduces each rank's own chunk and then gathers, trading one
+# extra launch for (W-1)/W of the payload per phase instead of (W-1).
+PULL_ALGOS = ("1stage_pull", "pull", "2stage_pull")
+
 
 def gfx906_pull_ar_selected() -> bool:
-    """True only when the gfx906 pull-model one-shot kernel is the chosen kernel.
+    """True when a gfx906 pull-model kernel, one-shot or two-shot, is selected.
 
     Both switches are required, deliberately. VLLM_GFX906_CUSTOM_AR says this box
     may use the custom all-reduce path at all; VLLM_CUSTOM_ALLREDUCE_ALGO must name
@@ -73,7 +110,7 @@ def gfx906_pull_ar_selected() -> bool:
     """
     return envs.VLLM_GFX906_CUSTOM_AR and os.environ.get(
         "VLLM_CUSTOM_ALLREDUCE_ALGO", ""
-    ) in ("1stage_pull", "pull")
+    ) in PULL_ALGOS
 
 logger = init_logger(__name__)
 
@@ -451,7 +488,7 @@ class CustomAllreduce:
             # is what not crossing the link costs, which is nothing. See
             # docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md.
             self.pull_buffer_ptrs = self.create_shared_buffer(
-                2 * PULL_SLOT_BYTES, group=group, uncached=True
+                PULL_REGIONS * PULL_SLOT_BYTES, group=group, uncached=True
             )
             ops.set_pull_buffers(self._ptr, self.pull_buffer_ptrs)
         else:
@@ -634,7 +671,13 @@ class CustomAllreduce:
             # corrupt memory, PULL_MAX_PAYLOAD_BYTES is where it stops being
             # faster. Both must send the payload to RCCL rather than run a correct
             # but slower kernel, so the comparison is <= not <.
-            return inp_size <= min(PULL_SLOT_BYTES, PULL_MAX_PAYLOAD_BYTES)
+            limit = (
+                PULL_2SHOT_MAX_PAYLOAD_BYTES
+                if os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", "")
+                in PULL_2SHOT_ALGOS
+                else PULL_MAX_PAYLOAD_BYTES
+            )
+            return inp_size <= min(PULL_SLOT_BYTES, limit)
         return False
 
     def all_reduce(
