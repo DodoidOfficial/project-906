@@ -227,6 +227,29 @@ def build_model(meta, cfg, args) -> dict:
                     else 2 * len(flags) * args.ar_us / 1000.0)
         return per_step / max(0.5, args.accept_len)
 
+    # Attention and index scoring are COMPUTE-bound at long context, not
+    # byte-bound. MLA shares one latent vector across all query heads, so a key
+    # token costs 1 KB of read but 4 x heads x latent of FLOPs (QK then PV over
+    # 64 heads): ~131 kFLOP. At 131k that is 206 GFLOP per output token, which no
+    # amount of bandwidth makes free. Pricing these terms in bytes -- as an early
+    # draft of this very script did -- understates dense attention by an order of
+    # magnitude and produces exactly the wrong conclusion about sparse MLA.
+    # Achieved fp16 throughput on this box: peak ~26.5 TFLOPS (no matrix cores),
+    # and the measured eager indexer runs at ~1 TFLOPS. So the band is wide and is
+    # shown as a band, not a point.
+    flop_bytes = lambda f, tf: f / (tf * 1e12) * 1e3     # FLOPs -> ms
+    per_key_flops = 4 * int(cfg.get("text_config", cfg).get("num_attention_heads",
+                                                            64)) * latent
+    idx_flops = 2 * int(t.get("index_n_heads", 32)) * idx_dim
+
+    # DCP splits the context across ranks: each rank reads and scores its own
+    # slice, and each rank stores only that slice. Weight traffic does NOT split
+    # (that is TP's job), and DCP adds a combine step per attention layer, priced
+    # here at the measured small-collective cost because it has never been
+    # measured on this box.
+    par = max(1, args.dcp)
+    combine_ms = (0.0 if par <= 1 else
+                  n_mla * args.ar_us / 1000.0 / max(0.5, args.accept_len))
     ms = lambda nbytes_: nbytes_ / args.bw * 1e3      # bytes -> ms at this bandwidth
     ctxs = args.contexts
     rows = []
@@ -236,38 +259,63 @@ def build_model(meta, cfg, args) -> dict:
         row = {
             "ctx": ctx,
             "weights_ms": ms(w_gpu),
-            "dense_read_ms": ms(rd_d),
-            "sparse_read_ms": ms(rd_s),
-            "index_bf16_ms": index_score_ms(ctx, "bf16"),
-            "index_fp16_ms": index_score_ms(ctx, "fp16"),
-            "ar_ms": ar_ms(),
+            "dense_read_ms": ms(rd_d) / par,
+            "sparse_read_ms": ms(rd_s) / par,
+            "index_bf16_ms": index_score_ms(ctx, "bf16") / par,
+            "index_fp16_ms": index_score_ms(ctx, "fp16") / par,
+            "ar_ms": ar_ms() + combine_ms,
             "pool_model_GiB_gpu": ctx * per_tok_model / GIB,
             # the measured pool footprint is the trustworthy one for a capacity
             # verdict; the model exists to explain it and to price fp8 storage
-            "pool_GiB_gpu": ctx * args.measured_kb_per_token * 1024.0 / GIB,
+            "pool_GiB_gpu": ctx * args.measured_kb_per_token * 1024.0 / GIB / par,
             "pool_fp8_GiB_gpu": (ctx * args.measured_kb_per_token * 1024.0
-                                 * pool_bytes(1) / pool_bytes(2)) / GIB,
+                                 * pool_bytes(1) / pool_bytes(2)) / GIB / par,
         }
         # Byte floor of the indexer alone: what a *good* score kernel would cost,
         # reading the kpool once. The measured column above is ~10x this, and that
         # gap is the whole argument about whether sparse MLA can pay on gfx906.
         row["index_bytefloor_ms"] = ms(ctx * n_idx * idx_kpool * idx_dim * kpool_b)
+        # what the indexer costs if the kernel is merely *good* rather than
+        # byte-optimal -- the realistic target for a Triton rewrite, not the floor
+        row["index_flops_ms"] = flop_bytes(ctx * idx_flops * n_idx / par,
+                                          args.tflops_mid)
+        # dense attention, the right way: max of its read cost and its compute
+        row["dense_flops_ms"] = flop_bytes(ctx * per_key_flops * n_mla / par,
+                                         args.tflops_mid)
+        row["dense_ms"] = max(row["dense_read_ms"], row["dense_flops_ms"])
+        row["dense_ms_lo"] = max(row["dense_read_ms"],
+                           flop_bytes(ctx * per_key_flops * n_mla / par,
+                                  args.tflops_hi))
+        row["dense_ms_hi"] = max(row["dense_read_ms"],
+                           flop_bytes(ctx * per_key_flops * n_mla / par,
+                                  args.tflops_lo))
         # Independent estimate of the dense-attention term from the window instead
         # of from bytes: TPOT rose ~2.5 ms going to 32k, so ~7.7e-5 ms per context
         # token. Where this and dense_read_ms disagree is dense attention's own
         # inefficiency (it does FLOPs, not just reads) -- both are shown.
-        row["dense_meas_ms"] = ctx * args.dense_slope_ms_per_ctx_tok
+        row["dense_meas_ms"] = ctx * args.dense_slope_ms_per_ctx_tok / par
         row["dense_floor_ms"] = (row["weights_ms"] + row["dense_read_ms"] +
                                  row["ar_ms"] + row["index_bf16_ms"])
         row["sparse_floor_ms"] = (row["weights_ms"] + row["sparse_read_ms"] +
                                   row["ar_ms"] + row["index_fp16_ms"])
-        row["dense_as_built_ms"] = (row["weights_ms"] + row["dense_meas_ms"] +
+        # Symmetric comparison: each mode priced with its own context-proportional
+        # term taken as-built (measured) where we have a measurement, and its own
+        # floor shown separately. The earlier version of this script compared
+        # sparse-as-measured against dense-as-bytes and drew a strategic verdict
+        # from that; do not re-introduce the asymmetry.
+        row["dense_as_built_ms"] = (row["weights_ms"] + row["dense_ms"] +
                                     row["ar_ms"])
-        row["sparse_as_built_ms"] = row["sparse_floor_ms"]
+        row["sparse_as_built_ms"] = (row["weights_ms"] + row["sparse_read_ms"] +
+                                    row["ar_ms"] + row["index_fp16_ms"])
         # The counterfactual that decides the work order: sparse with an indexer at
         # its byte floor instead of 10x above it.
         row["sparse_tuned_ms"] = (row["weights_ms"] + row["sparse_read_ms"] +
-                                 row["ar_ms"] + row["index_bytefloor_ms"])
+                                 row["ar_ms"] +
+                                 max(row["index_flops_ms"], row["index_bytefloor_ms"],
+                                     # the topk attention itself: 2048 keys, same
+                                     # per-key cost as dense, per MLA layer
+                                     flop_bytes(topk_idx * per_key_flops * n_mla,
+                                                args.tflops_mid)))
         rows.append(row)
 
     free = args.vram_per_gpu - args.weight_gib_gpu - args.overhead_gib
@@ -288,6 +336,8 @@ def build_model(meta, cfg, args) -> dict:
         "index_topk": topk_idx,
         "free_kv_GiB_gpu": free,
         "measured_step_ms": args.measured_step_ms,
+        "combine_ms_per_step": combine_ms * max(0.5, args.accept_len),
+        "dcp": par,
         "fp8_pool_fraction": pool_bytes(1) / pool_bytes(2),
         "rows": rows,
     }
@@ -332,44 +382,41 @@ def report(m, args) -> None:
           f"(calibration {m['pool_calibration']:.2f}x)")
     print(f"  free room for KV at these settings: {m['free_kv_GiB_gpu']:.2f} GiB/GPU")
 
-    hdr = (f"{'ctx':>9} {'wts':>6} {'dKVbyte':>8} {'dKVmeas':>8} {'idxBF16':>8} "
-           f"{'idxFP16':>8} {'idxFloor':>9} {'AR':>6} | {'DENSE':>7} {'SPARSE':>7} "
+    hdr = (f"{'ctx':>8} {'wts':>5} {'AR':>6} | {'dKVbyte':>7} {'dFLOP':>7} "
+           f"{'DENSE':>14} | {'idxmeas':>7} {'idxFLOP':>7} {'SPARSE':>7} "
            f"{'SPARSE*':>8} | {'pool':>7}")
-    print("\n## ms per output token, per component" + "\n" + hdr)
+    print("\n## ms per output token, per rank" + "\n" + hdr)
     for r in m["rows"]:
-        print(f"{r['ctx']:>9} {r['weights_ms']:>6.2f} {r['dense_read_ms']:>8.2f} "
-              f"{r['dense_meas_ms']:>8.2f} {r['index_bf16_ms']:>8.2f} "
-              f"{r['index_fp16_ms']:>8.2f} {r['index_bytefloor_ms']:>9.3f} "
-              f"{r['ar_ms']:>6.2f} | {r['dense_as_built_ms']:>7.2f} "
-              f"{r['sparse_as_built_ms']:>7.2f} {r['sparse_tuned_ms']:>8.2f} "
-              f"| {r['pool_GiB_gpu']:>6.2f}G")
-    print("  DENSE = weights + dense-KV-read as measured + collectives, no indexer. "
-          "SPARSE = weights + topk reads + collectives + the indexer scan it cannot "
-          "avoid, using the measured fp16 indexer anchors. SPARSE* = the same but "
-          "with the indexer at its byte floor. dKVbyte is the read floor, dKVmeas the "
-          "32k-window slope.")
-    asbuilt_dense_wins = all(r["dense_as_built_ms"] < r["sparse_as_built_ms"]
-                             for r in m["rows"])
-    tuned = [r for r in m["rows"]
-             if r["sparse_tuned_ms"] < 0.8 * r["dense_as_built_ms"]]
-    print(f"  as built, dense is cheaper than sparse at every context sampled"
-          f"{' (up to %d)' % m['rows'][-1]['ctx'] if asbuilt_dense_wins else ''}: "
-          f"only {L['MLA']} of {L['total']} modules read context-proportional KV, "
-          f"while all {L['IDX']} indexers score all of it -- the sparsification saves "
-          f"{L['MLA']}x1024 B per context token and buys a {L['IDX']}-layer scan of "
-          "the same tokens.")
-    if tuned:
-        print(f"  with the indexer at its byte floor, sparse is >25% cheaper from "
-              f"~{tuned[0]['ctx']} context "
-              f"({tuned[0]['sparse_tuned_ms']:.0f} vs {tuned[0]['dense_as_built_ms']:.0f} "
-              f"ms/token), and at {m['rows'][-1]['ctx']} it is "
-              f"{m['rows'][-1]['dense_as_built_ms']/m['rows'][-1]['sparse_tuned_ms']:.1f}x "
-              "cheaper. So sparse MLA on gfx906 is a bet on indexer kernel quality, "
-              "not on asymptotics: the tiled-logits OOM fix alone does not make it "
-              "the faster mode.")
-    else:
-        print("  even with the indexer at its byte floor sparse never beats dense in "
-              "the sampled range -- do not build the sparse path for speed.")
+        band = f"{r['dense_ms_lo']:.0f}-{r['dense_ms_hi']:.0f}"
+        print(f"{r['ctx']:>8} {r['weights_ms']:>5.2f} {r['ar_ms']:>6.2f} | "
+              f"{r['dense_read_ms']:>7.2f} {r['dense_flops_ms']:>7.1f} "
+              f"{r['dense_ms']:>7.1f} [{band:>6}] | "
+              f"{r['index_fp16_ms']:>7.2f} {r['index_flops_ms']:>7.2f} "
+              f"{r['sparse_as_built_ms']:>7.1f} {r['sparse_tuned_ms']:>8.1f} | "
+              f"{r['pool_GiB_gpu']:>6.2f}G")
+    if args.dcp > 1:
+        print(f"  rank split: TP{args.tp} shards weights, DCP{args.dcp} splits the "
+              f"context (pool, KV reads and index scan all /{args.dcp}). DCP also adds "
+              f"one combine per MLA layer per step, priced here at the measured small "
+              f"collective: +{m['combine_ms_per_step']:.2f} ms/step, never measured "
+              "on this box -- treat as a bound, not a result.")
+    print("  DENSE is compute-bound, not byte-bound: the MLA latent is shared by all "
+          "64 query heads, so a key token costs 1 KB of read and ~131 kFLOP of QK+PV. "
+          "The bracket is the achieved-fp16 band on this box (8 -> 1 TFLOPS); the "
+          "point estimate uses --tflops-mid. SPARSE is the indexer at its measured "
+          "eager cost, SPARSE* with a competent kernel; both also pay the topk "
+          "attention itself, which dense does not.")
+    long_rows = [r for r in m["rows"] if r["ctx"] >= 131072]
+    for r in long_rows[-2:]:
+        dd = "sparse" if r["sparse_as_built_ms"] < r["dense_ms"] else "dense"
+        print(f"  ctx {r['ctx']:>7}: dense {r['dense_ms']:.0f} ms/token "
+              f"[{r['dense_ms_lo']:.0f}-{r['dense_ms_hi']:.0f}] vs sparse-as-built "
+              f"{r['sparse_as_built_ms']:.0f} vs sparse-tuned "
+              f"{r['sparse_tuned_ms']:.0f} -> {dd} cheaper today, by "
+              f"{max(r['dense_ms'], r['sparse_as_built_ms']) / max(1e-9, min(r['dense_ms'], r['sparse_as_built_ms'])):.2f}x. "
+              "Dense's own bracket spans more than the gap between the modes, so the "
+              "achieved-TFLOPS assumption decides this line: it is the thing to "
+              "measure, not to argue.")
     print(f"  measured step at short context: {args.measured_step_ms:.1f} ms/token "
           f"-> {args.measured_step_ms / m['rows'][0]['dense_floor_ms']:.1f}x above "
           f"this floor at 512; the gap is latency and sync, not bytes.")
@@ -398,20 +445,25 @@ def report(m, args) -> None:
         if r is None:
             continue
         need, room = r["pool_GiB_gpu"], m["free_kv_GiB_gpu"]
-        print(f"  ctx {ctx}: pool {need:.1f} GiB vs room {room:.1f} "
-              f"-> {'OK' if need <= room else 'needs storage or weight-size work'}; "
-              f"decode floor {r['dense_floor_ms']:.0f} ms dense / "
-              f"{r['sparse_floor_ms']:.0f} ms sparse per token, of which "
-              f"{r['index_fp16_ms']:.0f} ms is the indexer alone")
-    print("  sparse attention does NOT touch the indexer term: scoring every context "
-          "token is how the 2048 are chosen, so it stays O(ctx) either way. The "
-          "long-context levers are storage bytes, indexer dtype (bf16 -> fp16 is "
-          "~2x of that column), and indexer score reuse across decode steps.")
+        verdict = "OK" if need <= room else "needs DCP or storage work"
+        print(f"  ctx {ctx}: pool {need:.1f} GiB/GPU vs room {room:.1f} -> {verdict}; "
+              f"as-built decode {r['dense_ms']:.0f} ms/token dense "
+              f"[{r['dense_ms_lo']:.0f}-{r['dense_ms_hi']:.0f}] vs "
+              f"{r['sparse_as_built_ms']:.0f} sparse, of which "
+              f"{r['index_fp16_ms']:.0f} ms is the indexer scan alone")
+    print("  sparse still scans every context token to pick its 2048, so the indexer "
+          "term is O(ctx) in both modes -- but it is ~16x cheaper per token than dense "
+          "QK+PV, which is exactly why sparse wins at length. The levers, in order: "
+          "DCP (divides the scan and the pool together), indexer kernel quality "
+          "(measured 3-10x above floor), indexer dtype (bf16 -> fp16 ~2x), indexer "
+          "score reuse across steps, then fp8 latent storage for bytes only.")
     print("\nassumptions with no measurement behind them: "
           f"bw={args.bw/1e9:.0f} GB/s, overhead={args.overhead_gib} GiB "
           "(back-solved to the measured 5.42 GiB pool), "
           f"latent_bytes={args.latent_bytes}, index_kpool={args.index_kpool}, "
-          f"accept_len={args.accept_len}"
+          f"accept_len={args.accept_len}, dcp={args.dcp}, "
+          f"achieved_fp16={args.tflops_lo}-{args.tflops_hi} TFLOPS "
+          f"(point {args.tflops_mid})"
           + ("" if args.ar_ms_step > 0 else " [AR: count model, not measured]"))
 
 
@@ -419,7 +471,8 @@ def default_args(**over) -> argparse.Namespace:
     """Args as a namespace, so tests and other tools can call build_model() without
     going through argparse and without re-deciding which numbers are measured."""
     ns = argparse.Namespace(
-        tp=8, bw=762e9, ar_us=362.0, ar_ms_step=60.8, accept_len=2.04,
+        tp=8, dcp=1, bw=762e9, ar_us=362.0, ar_ms_step=60.8, accept_len=2.04,
+        tflops_lo=1.0, tflops_mid=3.0, tflops_hi=8.0,
         vram_per_gpu=31.98, weight_gib_gpu=22.2, overhead_gib=4.3,
         latent_bytes=2, index_kpool=4, measured_kb_per_token=15.4,
         dense_slope_ms_per_ctx_tok=7.7e-5,
@@ -443,6 +496,21 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--ckpt", default=CKPT)
     ap.add_argument("--tp", type=int, default=8)
+    ap.add_argument("--dcp", type=int, default=1,
+                    help="decode_context_parallel_size: the number of ranks that "
+                         "share one context's KV. TP alone REPLICATES the paged MLA "
+                         "cache (the latent is one shared vector per token, not "
+                         "head-shardable); the KV spec is dcp_sharded=True, so with "
+                         "dcp=N the pool and every context-proportional read and "
+                         "scan divide by N. Default 1 models the config we run.")
+    ap.add_argument("--tflops-lo", dest="tflops_lo", type=float, default=1.0,
+                    help="pessimistic achieved fp16: the eager indexer on this box "
+                         "measures ~1 TFLOPS")
+    ap.add_argument("--tflops-mid", dest="tflops_mid", type=float, default=3.0,
+                    help="what a competent hand-written kernel should reach here")
+    ap.add_argument("--tflops-hi", dest="tflops_hi", type=float, default=8.0,
+                    help="optimistic; peak fp16 without matrix cores is ~26.5 and "
+                         "skinny decode shapes do not get near it")
     ap.add_argument("--json", action="store_true", help="dump the model as JSON too")
     ap.add_argument("--bw", type=float, default=762e9,
                     help="bytes/s; default = measured lower bound of boosted copy "

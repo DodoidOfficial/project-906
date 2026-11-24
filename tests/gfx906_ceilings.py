@@ -91,23 +91,74 @@ def test_short_context_is_not_a_bandwidth_problem(model):
 
 
 @needs_ckpt
-def test_dense_is_cheaper_than_sparse_as_built_at_every_context(model):
-    """The finding that reorders the work: only 12 of 46 modules read
-    context-proportional KV, while all 12 indexers must score all of it. If a
-    future kernel or config changes this, sparse stops being a deprioritisation
-    and this test must fail."""
-    assert all(r["sparse_as_built_ms"] >= r["dense_as_built_ms"]
-               for r in model["rows"]), "sparse beat dense -- re-read the plan"
+def test_sparse_is_the_cheaper_mode_at_long_context_as_built(model):
+    """The corrected claim. Sparse MLA's premise is that decoding against a long
+    context is a COMPUTE problem, and dense MLA on this box is compute-bound at
+    ~131 kFLOP per key token per MLA layer; the indexer reads 512 B and does 8 kFLOP
+    per key token instead. So sparse wins even with its indexer running as an eager
+    einsum 3-10x above its own floor.
+
+    This assertion is the guard against the mistake I actually made: pricing sparse
+    at its measured cost and dense at its byte floor, and calling the result a
+    finding. Any mode comparison in this tool must be as-built vs as-built AND
+    floor vs floor, which is why both columns exist."""
+    for r in model["rows"]:
+        if r["ctx"] < 131072:
+            continue
+        assert r["sparse_as_built_ms"] < r["dense_ms"], (
+            f"sparse lost to dense at {r['ctx']} -- re-read the model, do not "
+            "re-publish the old verdict")
 
 
 @needs_ckpt
-def test_sparse_only_pays_if_the_indexer_kernel_is_fixed(model):
-    """The other half of the same fact: with the indexer at its byte floor, sparse
-    is ~2.3x cheaper at 1M. So the gate on sparse work is indexer kernel quality,
-    not the OOM fix. Both numbers come from the same measured anchors."""
+def test_dense_attention_is_compute_bound_not_byte_bound(model):
+    """The error this test exists to prevent: reading dense_read_ms as 'the cost of
+    dense attention'. It is the cost of the READS only; the kernel is bound by QK+PV
+    over 64 heads sharing one latent, which is ~20x the read time at 131k."""
+    r = next(x for x in model["rows"] if x["ctx"] == 131072)
+    assert r["dense_flops_ms"] > 10 * r["dense_read_ms"]
+    assert r["dense_ms"] == max(r["dense_read_ms"], r["dense_flops_ms"])
+
+
+@needs_ckpt
+def test_both_modes_have_a_floor_and_an_as_built_column(model):
+    """Symmetry, structurally enforced: if someone deletes a floor column the
+    asymmetric comparison becomes possible again, and that comparison is what
+    produced a wrong strategy here once."""
+    need = {"dense_read_ms", "dense_flops_ms", "dense_ms", "dense_ms_lo",
+            "dense_ms_hi", "index_flops_ms", "index_bytefloor_ms",
+            "sparse_as_built_ms", "sparse_tuned_ms"}
+    for r in model["rows"]:
+        assert need <= set(r), need - set(r)
+    # a floor is never above the thing it floors
+    for r in model["rows"]:
+        assert r["index_bytefloor_ms"] <= r["index_flops_ms"] + 1e-9
+        assert r["index_flops_ms"] <= r["index_fp16_ms"] + 1e-9
+
+
+@needs_ckpt
+def test_the_retired_77ms_number_is_inside_our_band(model):
+    """Honesty about the correction: the old table's dense 77.3 ms/token at 131k was
+    not order-of-magnitude wrong, it was unbracketed. Our own band spans 26-206 ms
+    because the achieved-fp16 assumption spans 8-1 TFLOPS. So this asserts
+    containment, not refutation -- and the real action is measuring TFLOPS, an
+    assumption whose band is wider than the decision it feeds."""
+    r = next(x for x in model["rows"] if x["ctx"] == 131072)
+    assert r["dense_ms_lo"] <= 77.3 <= r["dense_ms_hi"], (
+        f"band {r['dense_ms_lo']}-{r['dense_ms_hi']} no longer brackets the retired "
+        "number -- one of the two is wrong and neither has a measurement behind it")
+
+
+@needs_ckpt
+def test_sparse_indexer_is_far_above_its_own_floor_as_built(model):
+    """The implementation-state claim that survived: the indexer GEMM as measured
+    (eager torch, no AITER on gfx906) costs several times what the same arithmetic
+    costs at a competent kernel's throughput. That gap, not the architecture, is
+    why sparse decode looks slow here."""
+    r = next(x for x in model["rows"] if x["ctx"] == 131072)
+    assert r["index_fp16_ms"] > 2 * r["index_flops_ms"]
     last = model["rows"][-1]
-    assert last["index_fp16_ms"] > 8 * last["index_bytefloor_ms"]
-    assert last["sparse_tuned_ms"] < 0.5 * last["dense_as_built_ms"]
+    assert last["sparse_tuned_ms"] < last["sparse_as_built_ms"]
 
 
 @needs_ckpt
@@ -120,6 +171,27 @@ def test_capacity_verdict_is_storage_bound_at_a_million(model):
     assert last["pool_GiB_gpu"] > 2.5 * room
     assert last["pool_fp8_GiB_gpu"] > room, "fp8 alone must NOT be claimed to fit 1M"
     assert 0.5 < model["fp8_pool_fraction"] < 0.8
+
+
+@needs_ckpt
+def test_dcp_is_what_actually_fits_a_million():
+    """The claim I wrote before checking: "1M needs a different machine or a
+    different weight layout". Wrong -- the KV spec is dcp_sharded=True, so
+    decode_context_parallel_size divides the pool, and it divides the dense reads
+    and the indexer scan too. This test pins that the lever exists in the model, so
+    that nobody re-publishes the hardware verdict, and that DCP is not free: it adds
+    a combine per attention layer, priced at the measured collective cost because
+    it has never been measured here."""
+    d1 = C.model_for(CKPT, dcp=1)
+    d8 = C.model_for(CKPT, dcp=8)
+    last1, last8 = d1["rows"][-1], d8["rows"][-1]
+    assert last8["pool_GiB_gpu"] < d1["free_kv_GiB_gpu"], "dcp=8 must fit 1M"
+    assert abs(last1["pool_GiB_gpu"] / last8["pool_GiB_gpu"] - 8) < 0.01
+    assert abs(last1["index_fp16_ms"] / last8["index_fp16_ms"] - 8) < 0.01
+    # weights do NOT split by dcp -- that is TP's job, and conflating them would
+    # make dcp look like a free 8x on everything
+    assert last8["weights_ms"] == last1["weights_ms"]
+    assert d8["combine_ms_per_step"] > 0 and d1["combine_ms_per_step"] == 0
 
 
 @needs_ckpt
