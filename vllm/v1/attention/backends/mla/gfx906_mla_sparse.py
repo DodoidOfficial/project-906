@@ -16,6 +16,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -36,6 +37,63 @@ class Gfx906MLASparseMetadataBuilder(SparseMLACommonMetadataBuilder):
     """Builder for the gfx906 sparse-MLA metadata (adds the concrete cls)."""
 
     metadata_cls = SparseMLACommonMetadata
+
+    def __init__(self, kv_cache_spec, layer_names, vllm_config, device) -> None:
+        super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+        # Opt-in until it wins a serving A/B (standing rule). Without it the MTP
+        # speculator captures one CUDA graph per draft step
+        # (`_generate_draft`) with host-side metadata rebuilds in between; with
+        # it, `TargetDependentARSpeculator` captures `_generate_fused_drafts`,
+        # i.e. the whole draft loop in one graph. See
+        # docs/gfx906/plan-sparse-mla-mtp-metadata.md.
+        # DCP local seq lens are not advanced between draft steps, so the same
+        # `dcp_world_size == 1` guard used by mla/triton_mla.py and
+        # flash_attn.py applies.
+        self.supports_draft_decode_metadata_update = bool(
+            envs.VLLM_GFX906_SPARSE_FUSED_DRAFT and self.dcp_world_size == 1
+        )
+
+    def update_draft_decode_metadata(
+        self, metadata: SparseMLACommonMetadata
+    ) -> None:
+        """Refresh draft-decode metadata in place: nothing to do, and that is a
+        property of this backend rather than an oversight.
+
+        This runs once at graph capture and never again in Python, so its only
+        job is to leave `metadata` pointing at persistent tensors whose
+        *contents* the graph itself keeps correct. Everything this backend's
+        decode path reads is device-resident and written by another captured op:
+
+        * `metadata.seq_lens` / `metadata.block_table` are views of the
+          speculator's persistent input buffers; the draft sample kernel stores
+          the advanced positions/seq_lens between draft steps, and
+          `compute_slot_mappings` re-derives slots from positions each step.
+        * `topk_indices_buffer` is rewritten on-device by the indexer every step.
+        * The per-row KV length the attention actually uses comes from
+          `valid_counts`, computed on device by
+          `triton_convert_req_index_to_global_index` -- not from a host scalar.
+        * Launch shape depends only on batch size, heads and `topk_tokens`
+          (`num_kv_splits = 1`), so nothing about it goes stale as a draft chain
+          grows. This is what makes sparse MLA tractable where dense MLA is not:
+          dense sizes its split count and grid from a host-visible max seq len.
+
+        Concretely: `Gfx906MLASparseImpl.forward` contains no `.item()`, `.cpu()`
+        or `.tolist()` on the decode path (all of them live in prefill), which is
+        the invariant this no-op rests on. Guarded by
+        `tests/gfx906_sparse_mtp_metadata.py`.
+        """
+        if metadata.num_prefills:
+            # Prefill metadata is built with host syncs (`.item()` on query and
+            # seq lens), so it cannot be refreshed capture-safely. Draft decode
+            # graphs are captured over uniform decode batches, and the decode
+            # forward already refuses mixed batches; fail loudly at capture
+            # instead of serving a stale prefill plan.
+            raise NotImplementedError(
+                "gfx906 sparse MLA cannot update draft decode metadata for a "
+                f"batch with {metadata.num_prefills} prefill rows (capture-safe "
+                "refresh covers decode only)."
+            )
+        return None
 
 
 class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):

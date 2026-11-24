@@ -1540,6 +1540,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_FA_STRICT": lambda: os.environ.get("VLLM_GFX906_FA_STRICT", "0") == "1",
     # fused drafter
     "VLLM_GFX906_FUSED_DRAFT": lambda: os.environ.get("VLLM_GFX906_FUSED_DRAFT", "0") == "1",
+    # gfx906 sparse MLA: let the MTP speculator capture the whole draft loop in
+    # one CUDA graph instead of one graph per draft step. Off by default until it
+    # wins a serving A/B; see docs/gfx906/plan-sparse-mla-mtp-metadata.md.
+    "VLLM_GFX906_SPARSE_FUSED_DRAFT": lambda: (
+        os.environ.get("VLLM_GFX906_SPARSE_FUSED_DRAFT", "0") == "1"
+    ),
     # int8 GEMV rows/thread (C++ reader)
     "VLLM_GFX906_GEMV_I8_RPT": lambda: os.getenv("VLLM_GFX906_GEMV_I8_RPT"),
     # GEMV-M rows/thread (C++ reader)
