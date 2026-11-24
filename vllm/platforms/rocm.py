@@ -1497,6 +1497,22 @@ class RocmPlatform(Platform):
         compilation_config = vllm_config.compilation_config
         parallel_config = vllm_config.parallel_config
 
+        if "gfx906" in _GCN_ARCH:
+            # gfx906 only, and only when the caller did not name an algo. This runs in
+            # every process that builds a config -- including the TP workers, which is
+            # where it matters, because the C++ side reads VLLM_CUSTOM_ALLREDUCE_ALGO
+            # per collective rather than inheriting a decision made in the API server.
+            from vllm.distributed.device_communicators.custom_all_reduce import (
+                apply_gfx906_pull_default)
+
+            _set_algo = apply_gfx906_pull_default(envs.VLLM_GFX906_CUSTOM_AR)
+            if _set_algo:
+                logger.info_once(
+                    "gfx906: defaulting custom all-reduce to %s (won the served "
+                    "gate: TPOT 47.70 -> 25.69 ms at concurrency 1). Override with "
+                    "VLLM_CUSTOM_ALLREDUCE_ALGO, or disable the path entirely with "
+                    "VLLM_GFX906_CUSTOM_AR=0.", _set_algo)
+
         if (
             compilation_config.cudagraph_mode.has_full_cudagraphs()
             and parallel_config.prefill_context_parallel_size > 1
@@ -1605,9 +1621,10 @@ class RocmPlatform(Platform):
 
         if gfx906_pull_ar_selected():
             logger.info_once(
-                "gfx906: custom all-reduce enabled with the pull-model one-shot "
-                "kernel (VLLM_CUSTOM_ALLREDUCE_ALGO=%s). Offline gate: "
-                "tests/gfx906_custom_ar_pull.py.",
+                "gfx906: custom all-reduce enabled with the pull-model kernel "
+                "(VLLM_CUSTOM_ALLREDUCE_ALGO=%s). Offline gate: "
+                "tests/gfx906_custom_ar_pull.py --algo %s.",
+                os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""),
                 os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""),
             )
             return True
@@ -1627,10 +1644,10 @@ class RocmPlatform(Platform):
                     "box. arch=%s is 2-hop PCIe and not fully connected, so "
                     "CustomAllreduce declines and every collective goes to RCCL "
                     "(353 us per 24 kB, ~92 per step). The kernel it needed is "
-                    "now in the tree: also set "
-                    "VLLM_CUSTOM_ALLREDUCE_ALGO=1stage_pull to use it, or unset "
-                    "VLLM_GFX906_CUSTOM_AR to silence this. "
-                    "docs/gfx906/plan-allreduce-one-shot.md", _GCN_ARCH)
+                    "now in the tree and is the default: VLLM_CUSTOM_ALLREDUCE_ALGO "
+                    "names it (2stage_pull = default, 1stage_pull = one-shot, wins "
+                    "only below 32 kB). Unset VLLM_GFX906_CUSTOM_AR to silence this. "
+                    "docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md", _GCN_ARCH)
             return False
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 

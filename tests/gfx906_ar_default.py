@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Offline gate for the gfx906 all-reduce DEFAULT, no GPUs and no boot.
+
+The default decides what every collective on every future run does, so it gets a gate
+even though it is "just" an env default. The failure it guards is specific and has
+already happened here in spirit: a default that lands on a kernel this fabric cannot
+serve would report a spectacular speedup while returning zeros, because the low-level
+all_reduce() discards the kernel's declined status.
+
+Run:  source ~/vllm-native-env.sh && python3 tests/gfx906_ar_default.py
+"""
+import importlib
+import os
+import sys
+
+fails = 0
+
+
+def check(cond, msg):
+    global fails
+    if not cond:
+        fails += 1
+        print(f"  FAIL {msg}")
+
+
+def reload_car():
+    import vllm.distributed.device_communicators.custom_all_reduce as car
+    return importlib.reload(car)
+
+
+# ---- 1. the default names the two-shot, and only when nothing was named ----
+os.environ.pop("VLLM_CUSTOM_ALLREDUCE_ALGO", None)
+os.environ["VLLM_GFX906_CUSTOM_AR"] = "1"
+car = reload_car()
+got = car.apply_gfx906_pull_default(True)
+check(got == "2stage_pull", f"unset algo must default to the shipping kernel, got {got!r}")
+check(os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] == "2stage_pull",
+      "and it must actually land in the environment: the C++ side reads it per call")
+check(car.gfx906_pull_ar_selected(),
+      "after defaulting, the pull path must be selected -- otherwise the default was "
+      "written down and then ignored")
+
+# ---- 2. an explicit choice is never overwritten ----
+for want in ("1stage_pull", "1stage", "2stage", "2stage_pull"):
+    os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = want
+    car = reload_car()
+    check(car.apply_gfx906_pull_default(True) is None,
+          f"a caller who named {want} must keep it")
+    check(os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] == want,
+          f"{want} was overwritten in the environment")
+
+# ---- 3. the generic kernels are NOT the pull family ----
+os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = "1stage"
+car = reload_car()
+check(not car.gfx906_pull_ar_selected(),
+      "1stage (generic) must not count as pull family: it pushes, and this 2-hop PCIe "
+      "mesh cannot order those stores (FINDINGS-pcie-fence-gate.md)")
+os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = "2stage"
+car = reload_car()
+check(not car.gfx906_pull_ar_selected(), "2stage (generic) likewise")
+check("twoshot" not in car.PULL_ALGOS,
+      "'twoshot' must name exactly one kernel -- the generic one -- so nobody asking "
+      "for the safe kernel by that name silently gets the unsafe one")
+
+# ---- 4. the flag off means RCCL, not "flag off but algo set" ----
+os.environ.pop("VLLM_CUSTOM_ALLREDUCE_ALGO", None)
+car = reload_car()
+check(car.apply_gfx906_pull_default(False) is None,
+      "VLLM_GFX906_CUSTOM_AR=0 must not name an algo behind the caller's back")
+check("VLLM_CUSTOM_ALLREDUCE_ALGO" not in os.environ,
+      "and must not leave one set, which would half-enable the path")
+check(not car.gfx906_pull_ar_selected(),
+      "with the flag off, nothing custom is selected (escape hatch works)")
+
+# ---- 5. the default must not be the payload-starved kernel ----
+os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = car.DEFAULT_PULL_ALGO
+car = reload_car()
+check(car.DEFAULT_PULL_ALGO in car.PULL_2SHOT_ALGOS,
+      f"default {car.DEFAULT_PULL_ALGO} must be the two-shot family, whose ceiling is "
+      f"{car.PULL_2SHOT_MAX_PAYLOAD_BYTES} B not {car.PULL_MAX_PAYLOAD_BYTES} B")
+check(car.PULL_2SHOT_MAX_PAYLOAD_BYTES > car.PULL_MAX_PAYLOAD_BYTES,
+      "the two ceilings must differ, or the per-algo split is decorative")
+check(car.PULL_REGIONS == 4,
+      "the two-shot needs A0 A1 B0 B1; if the allocation shrank the kernel would write "
+      "outside its staging area and the gate would not catch it until a replay hung")
+
+
+# ---- 6. the ceiling actually follows the algo ----
+class _Stub:
+    """Enough of CustomAllreduce for should_custom_ar(), which is the whole decision."""
+    disabled = False
+    counter = 0
+    world_size = 8
+    fully_connected = False
+    max_size = 8 << 20
+    ptr = 0
+    free_version = -1
+
+    def should_custom_ar(self, inp):
+        return car.CustomAllreduce.should_custom_ar(self, inp)
+
+
+import torch  # noqa: E402
+
+stub = _Stub()
+
+
+def accepts(nbytes):
+    t = torch.empty(nbytes // 2, dtype=torch.float16)  # CPU tensor: only .nbytes is used
+    return bool(stub.should_custom_ar(t))
+
+
+for algo, cases in (
+    ("2stage_pull", [(8 * 1024, True), (24 * 1024, True), (96 * 1024, True),
+                     (128 * 1024, True), (256 * 1024, False)]),
+    ("1stage_pull", [(8 * 1024, True), (24 * 1024, True), (64 * 1024, False)]),
+    ("1stage", [(24 * 1024, False)]),   # generic, non-connected mesh: declines entirely
+):
+    os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = algo
+    car = reload_car()
+    for nbytes, want in cases:
+        got = accepts(nbytes)
+        check(got == want,
+              f"{algo}: {nbytes // 1024} kB -> custom={got}, expected {want}")
+
+os.environ.pop("VLLM_CUSTOM_ALLREDUCE_ALGO", None)
+print()
+if fails:
+    print(f"AR-DEFAULT GATE: FAIL ({fails})")
+    raise SystemExit(1)
+print("AR-DEFAULT GATE: PASS")

@@ -1620,7 +1620,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # RocmPlatform.use_custom_allreduce() is what hides it. Measured reason to
     # care: RCCL costs 353 us for a 24 kB all-reduce on 8 MI50s (size-flat from
     # 24 kB to 512 kB, i.e. protocol latency) and a decode step does ~92 of them.
-    "VLLM_GFX906_CUSTOM_AR": lambda: os.environ.get("VLLM_GFX906_CUSTOM_AR", "0") == "1",
+    # Default-on for gfx906 only, and only in combination with a pull algo name
+    # (see gfx906_pull_ar_selected). Served gate 20261124-1407: TPOT 47.70 ->
+    # 25.69 ms, decode 18.41 -> 30.76 t/s at concurrency 1, accept_len unchanged.
+    # Setting VLLM_GFX906_CUSTOM_AR=0 turns the whole custom path off and every
+    # collective goes back to RCCL; that is the escape hatch.
+    "VLLM_GFX906_CUSTOM_AR": lambda: os.environ.get("VLLM_GFX906_CUSTOM_AR", "1") == "1",
     # Opt in to running GLM-5.3-Flash's REAL DSA sparse path on gfx906 (no
     # AITER). The indexer's kpool>1 path degrades to torch / in-tree Triton
     # fallbacks (fp8_mqa_logits_torch, deep_select_topk); without this the ROCm

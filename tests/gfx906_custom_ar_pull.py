@@ -63,7 +63,7 @@ import time
 os.environ["VLLM_GFX906_CUSTOM_AR"] = "1"
 # Algo-agnostic gate: run it once per algo you intend to ship. setdefault so the
 # value the parent chose with --algo survives into the spawned workers.
-os.environ.setdefault("VLLM_CUSTOM_ALLREDUCE_ALGO", "1stage_pull")
+os.environ.setdefault("VLLM_CUSTOM_ALLREDUCE_ALGO", "2stage_pull")
 
 import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
@@ -488,7 +488,7 @@ def main() -> int:
                     help="analytic check iterations (0 skips the long stress)")
     ap.add_argument("--skew-every", type=int, default=64,
                     help="rank 0 falls behind every N iterations (0 disables)")
-    ap.add_argument("--algo", default="1stage_pull",
+    ap.add_argument("--algo", default="2stage_pull",
                     choices=("1stage_pull", "pull", "2stage_pull"),
                     help="which pull kernel to gate/bench; the two-shot is a "
                          "separate launch pair and needs its own verdict")

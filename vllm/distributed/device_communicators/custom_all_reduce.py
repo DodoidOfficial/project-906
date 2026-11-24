@@ -90,6 +90,35 @@ PULL_2SHOT_ALGOS = ("2stage_pull",)
 PULL_ALGOS = ("1stage_pull", "pull", "2stage_pull")
 
 
+DEFAULT_PULL_ALGO = "2stage_pull"
+
+
+def apply_gfx906_pull_default(enabled: bool) -> str | None:
+    """Name the pull algo for a gfx906 box that did not name one. Returns what was set.
+
+    Split out as a pure function because the alternative -- doing this inline in the
+    platform hook -- is untestable without a TP8 boot, and the thing it gets wrong if
+    it is wrong is the default behaviour of every collective on every future run. Three
+    cases matter and all three are gated in tests/gfx906_ar_default.py:
+
+      * unset  -> the two-shot, the kernel that won the served gate;
+      * set    -> never overwritten, so `VLLM_CUSTOM_ALLREDUCE_ALGO=1stage_pull` still
+        selects the one-shot and `1stage` still selects the generic kernel;
+      * flag off -> nothing is set, because enabling the custom path is the caller's
+        decision and VLLM_GFX906_CUSTOM_AR=0 must mean RCCL.
+
+    Note what this does NOT do: it does not enable the generic kernels. On a 2-hop PCIe
+    mesh those decline silently and the low-level all_reduce() discards the status, so a
+    default that landed on one would report a huge speedup while returning zeros.
+    """
+    if not enabled:
+        return None
+    if os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""):
+        return None
+    os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = DEFAULT_PULL_ALGO
+    return DEFAULT_PULL_ALGO
+
+
 def gfx906_pull_ar_selected() -> bool:
     """True when a gfx906 pull-model kernel, one-shot or two-shot, is selected.
 
