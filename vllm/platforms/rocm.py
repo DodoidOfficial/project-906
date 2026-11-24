@@ -1596,6 +1596,22 @@ class RocmPlatform(Platform):
 
     @classmethod
     def use_custom_allreduce(cls) -> bool:
+        # The pull-model one-shot kernel was written for exactly this topology --
+        # PCIe-only, not fully connected -- so it is the one case where a gfx906
+        # box may take the custom path at all. Both switches must be set: see
+        # gfx906_pull_ar_selected() for why a half gate is worse than none.
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            gfx906_pull_ar_selected)
+
+        if gfx906_pull_ar_selected():
+            logger.info_once(
+                "gfx906: custom all-reduce enabled with the pull-model one-shot "
+                "kernel (VLLM_CUSTOM_ALLREDUCE_ALGO=%s). Offline gate: "
+                "tests/gfx906_custom_ar_pull.py.",
+                os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""),
+            )
+            return True
+
         # We only enable custom allreduce for MI300 series
         if envs.VLLM_GFX906_CUSTOM_AR and "gfx94" not in _GCN_ARCH:
             # NOTE (measured 2026-11-21): clearing THIS gate is not enough. On a
@@ -1607,11 +1623,13 @@ class RocmPlatform(Platform):
             if not RocmPlatform._gfx906_ar_logged:
                 RocmPlatform._gfx906_ar_logged = True
                 logger.warning(
-                    "gfx906: VLLM_GFX906_CUSTOM_AR=1 is a no-op on this box. "
-                    "arch=%s is 2-hop PCIe and not fully connected, so "
+                    "gfx906: VLLM_GFX906_CUSTOM_AR=1 alone is a no-op on this "
+                    "box. arch=%s is 2-hop PCIe and not fully connected, so "
                     "CustomAllreduce declines and every collective goes to RCCL "
-                    "(353 us per 24 kB, ~92 per step). Turning this on needs a "
-                    "gfx906 one-shot kernel, not a flag: "
+                    "(353 us per 24 kB, ~92 per step). The kernel it needed is "
+                    "now in the tree: also set "
+                    "VLLM_CUSTOM_ALLREDUCE_ALGO=1stage_pull to use it, or unset "
+                    "VLLM_GFX906_CUSTOM_AR to silence this. "
                     "docs/gfx906/plan-allreduce-one-shot.md", _GCN_ARCH)
             return False
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])

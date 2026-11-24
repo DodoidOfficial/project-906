@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
 from contextlib import contextmanager
 from typing import Literal, cast
 
@@ -29,6 +30,50 @@ try:
     import torch.distributed._symmetric_memory as torch_symm_mem
 except ImportError:
     torch_symm_mem = None
+
+# Mirror of kPullSlotBytes in csrc/custom_collective_common.cuh. If the two
+# disagree, C++ throws mid-step; keep them together when either changes.
+PULL_SLOT_BYTES = 1 << 20
+
+# Largest payload the pull kernel is allowed to take, measured on this box
+# (tests/gfx906_custom_ar_pull.py --bench 4000, 8 ranks, steady state, us/call):
+#
+#   payload    rccl    pull
+#      8kB     271.9    77.4   3.5x faster   <- M=1, hidden 4096, fp16
+#     16kB     344.0   143.0   2.4x faster   <- M=2 (MTP)
+#     24kB     344.0   222.5   1.5x faster
+#     64kB     344.9   677.7   2.0x SLOWER
+#    256kB     407.9  2454.7   6.0x SLOWER
+#
+# One-shot costs (W-1) x payload in cross-link reads, so it is latency-bound and
+# winning below ~30 kB, then strictly bandwidth-bound and losing above it. RCCL's
+# ring moves the same total bytes in (W-1)/W x 2 passes. The cap is therefore not
+# a safety detail: without it this path is a large regression for any batch above
+# ~4 decode tokens, and prefill collectives are 256 kB+.
+PULL_MAX_PAYLOAD_BYTES = 32 * 1024
+
+
+def gfx906_pull_ar_selected() -> bool:
+    """True only when the gfx906 pull-model one-shot kernel is the chosen kernel.
+
+    Both switches are required, deliberately. VLLM_GFX906_CUSTOM_AR says this box
+    may use the custom all-reduce path at all; VLLM_CUSTOM_ALLREDUCE_ALGO must name
+    the pull kernel, because that is the only custom kernel that is correct on a
+    2-hop PCIe mesh (csrc/custom_all_reduce.cuh, and
+    docs/gfx906/FINDINGS-pcie-fence-gate.md for the measurements).
+
+    Clearing the connectivity gates below without the kernel selected is the
+    mistake this function exists to prevent: the generic kernel silently declines
+    on a non-fully-connected mesh and the low-level all_reduce() discards its
+    status, so a microbench that did exactly that here reported 4.8 us per
+    collective -- 79x faster than RCCL -- while returning all-zero sums.
+
+    Batch-invariant mode pins VLLM_CUSTOM_ALLREDUCE_ALGO=1stage for a
+    size-independent reduction order, so it never lands on this path.
+    """
+    return envs.VLLM_GFX906_CUSTOM_AR and os.environ.get(
+        "VLLM_CUSTOM_ALLREDUCE_ALGO", ""
+    ) in ("1stage_pull", "pull")
 
 logger = init_logger(__name__)
 
@@ -267,7 +312,12 @@ class CustomAllreduce:
             physical_device_ids = [t.item() for t in gather_list]
             assert current_platform.is_cuda_alike()
             fully_connected = current_platform.is_fully_connected(physical_device_ids)
-        if same_node and world_size > 2 and not fully_connected:
+        if (
+            same_node
+            and world_size > 2
+            and not fully_connected
+            and not gfx906_pull_ar_selected()
+        ):
             # Do NOT bypass this with a flag. Measured on 8xMI50 (2-hop PCIe,
             # can_device_access_peer() == True): clearing this check makes
             # self.disabled False, but should_custom_ar() still returns False
@@ -525,6 +575,12 @@ class CustomAllreduce:
         # little performance improvement over NCCL.
         if self.world_size == 2 or self.fully_connected:
             return self.batch_invariant or inp_size < self.max_size
+        if gfx906_pull_ar_selected():
+            # Two independent ceilings: PULL_SLOT_BYTES is where the kernel would
+            # corrupt memory, PULL_MAX_PAYLOAD_BYTES is where it stops being
+            # faster. Both must send the payload to RCCL rather than run a correct
+            # but slower kernel, so the comparison is <= not <.
+            return inp_size <= min(PULL_SLOT_BYTES, PULL_MAX_PAYLOAD_BYTES)
         return False
 
     def all_reduce(

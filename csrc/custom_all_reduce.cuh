@@ -27,6 +27,93 @@ DINLINE P* get_tmp_buf(Signal* sg) {
   return (P*)(((Signal*)sg) + 1);
 }
 
+/**
+ * gfx906 one-shot all-reduce, pull model. Built for a PCIe-only 8xMI50 mesh,
+ * where the kernel above cannot be used: it reads peer *inputs* and synchronises
+ * with a push-shaped counter mesh in which every rank writes into every peer's
+ * Signal. Writing across this link is exactly what the fabric cannot order -- 61
+ * orderings lost in 24000 checks, docs/gfx906/FINDINGS-pcie-fence-gate.md -- and
+ * nothing in that path publishes payload with a system-scope release, so it also
+ * assumes coherence that PCIe hops do not provide. Here a rank only ever writes
+ * its own memory and peers read it, the direction that measured zero violations.
+ *
+ * Per block b, with blocks fully independent (a block's strided slice is the
+ * same index set on every rank, so there is no grid-wide barrier and no coupling
+ * between blocks or between ranks beyond the slot itself):
+ *
+ *   1. copy my slice into MY OWN slot at parity (seq & 1);
+ *   2. __threadfence_system(), then release-publish seq into MY pull_seq[b];
+ *   3. one thread per peer acquire-spins until that peer's pull_seq[b] >= seq;
+ *   4. read every peer's slot for my slice, accumulate in fp32, write result.
+ *
+ * seq comes from a device-resident counter (Signal::pull_ctr), not from the
+ * host: kernel arguments are frozen at CUDA-graph capture, so a host-supplied
+ * sequence would replay as a constant forever. Two slots are sufficient despite
+ * arbitrary skew between ranks: overwriting parity(seq) happens at seq+2, which
+ * needs this rank to have consumed seq+1, which needs every peer to have
+ * published seq+1, which by program order means each peer already finished the
+ * kernel that read my slot for seq.
+ *
+ * Peers are accumulated in ascending rank order with fp32 adds, identically on
+ * every rank, so all ranks get bitwise identical results -- the property the
+ * 1-stage kernel above documents and depends on.
+ *
+ * The spin is deliberately unbounded. A bounded spin would have to return a
+ * partial sum -- a silent wrong answer, the one failure mode this design exists
+ * to avoid -- or fall back mid-kernel, which a captured graph cannot do. A stuck
+ * collective surfaces as vLLM's execute-model timeout rather than as bad tokens.
+ */
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(512, 1)
+    cross_device_reduce_1stage_pull(RankData* _dp, RankSignals sg,
+                                    Signal* self_sg, T* __restrict__ result,
+                                    int rank, int size) {
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  constexpr int64_t kSlotPacks = kPullSlotBytes / sizeof(P);
+  const int offset = blockIdx.x * blockDim.x + threadIdx.x;
+  const int stride = gridDim.x * blockDim.x;
+  const RankData dp = *_dp;
+  const uint32_t seq = self_sg->pull_ctr[blockIdx.x] + 1;
+  P* const parity = get_tmp_buf<P>(self_sg) + (seq & 1) * kSlotPacks;
+
+  // 1-2. publish. Nothing here is written by a peer.
+  const P* input = reinterpret_cast<const P*>(dp.ptrs[rank]);
+  for (int idx = offset; idx < size; idx += stride) parity[idx] = input[idx];
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    pull_publish(&self_sg->pull_seq[blockIdx.x], seq);
+  }
+
+  // 3. wait for this same seq from every peer. One thread per peer so the waits
+  // overlap; my own publish is already visible by construction.
+  if (threadIdx.x < ngpus && threadIdx.x != rank) {
+    const uint32_t* peer_seq = &sg.signals[threadIdx.x]->pull_seq[blockIdx.x];
+    while (pull_poll(peer_seq) < seq) {
+    }
+  }
+  __syncthreads();
+
+  // 4. reduce.
+  for (int idx = offset; idx < size; idx += stride) {
+    A acc{};
+#pragma unroll
+    for (int p = 0; p < ngpus; p++) {
+      const P* src = p == rank
+                         ? parity
+                         : get_tmp_buf<P>(sg.signals[p]) + (seq & 1) * kSlotPacks;
+      acc = packed_assign_add(acc, upcast<T, P::size>(src[idx]));
+    }
+    ((P*)result)[idx] = downcast<P>(acc);
+  }
+
+  // Advance this block's private counter. Safe here: pull_ctr is single-writer
+  // (this rank, this block) and every peer read finished above.
+  __syncthreads();
+  if (threadIdx.x == 0) self_sg->pull_ctr[blockIdx.x] = seq;
+}
+
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_2stage(RankData* _dp, RankSignals sg, Signal* self_sg,
@@ -271,6 +358,7 @@ class CustomAllreduce {
     const char* env_algo = std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO");
     bool force_1stage = false;
     bool force_2stage = false;
+    bool force_pull = false;
     if (env_algo != nullptr) {
       if (std::strcmp(env_algo, "1stage") == 0 ||
           std::strcmp(env_algo, "oneshot") == 0) {
@@ -278,11 +366,30 @@ class CustomAllreduce {
       } else if (std::strcmp(env_algo, "2stage") == 0 ||
                  std::strcmp(env_algo, "twoshot") == 0) {
         force_2stage = true;
+      } else if (std::strcmp(env_algo, "1stage_pull") == 0 ||
+                 std::strcmp(env_algo, "pull") == 0) {
+        force_pull = true;
       } else {
         throw std::runtime_error(
             "Invalid VLLM_CUSTOM_ALLREDUCE_ALGO: " + std::string(env_algo) +
-            ". Valid values: 1stage, oneshot, 2stage, twoshot");
+            ". Valid values: 1stage, oneshot, 2stage, twoshot, 1stage_pull, "
+            "pull");
       }
+    }
+    // The pull kernel copies its slice into a fixed-capacity slot, so unlike the
+    // generic kernels it has a payload ceiling. Refuse loudly rather than walk
+    // past the staging area into a peer's signals. Checked here, after the algo
+    // is known, so it never constrains 1stage/2stage at sizes they already
+    // handle up to max_size.
+    if (force_pull &&
+        static_cast<int64_t>(size) * static_cast<int64_t>(sizeof(T)) >
+            static_cast<int64_t>(kPullSlotBytes)) {
+      throw std::runtime_error(
+          "gfx906 pull all-reduce payload " +
+          std::to_string(static_cast<int64_t>(size) * sizeof(T)) +
+          " B exceeds the " + std::to_string(kPullSlotBytes) +
+          " B staging slot. This payload must go to RCCL: unset "
+          "VLLM_CUSTOM_ALLREDUCE_ALGO, or shrink the batch.");
     }
 
 #define KL(ngpus, name)                                                       \
@@ -290,7 +397,16 @@ class CustomAllreduce {
                                                  rank_, size);
 #define REDUCE_CASE(ngpus)                              \
   case ngpus: {                                         \
-    if (force_1stage) {                                 \
+    if (force_pull) {                                   \
+      /* First branch on purpose: on a PCIe-only mesh   \
+       * fully_connected_ is false and every branch     \
+       * below launches nothing, silently. The pull     \
+       * kernel needs no switch fabric, only peer       \
+       * readable staging, so it must be reachable      \
+       * without the connectivity gate.                 \
+       */                                               \
+      KL(ngpus, cross_device_reduce_1stage_pull);       \
+    } else if (force_1stage) {                          \
       KL(ngpus, cross_device_reduce_1stage);            \
     } else if (force_2stage) {                          \
       KL(ngpus, cross_device_reduce_2stage);            \
