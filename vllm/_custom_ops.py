@@ -3482,6 +3482,16 @@ def allocate_shared_buffer_and_handle(
         size, uncached)
 
 
+def set_pull_buffers(fa: int, pull_ptrs: list[int]) -> None:
+    """Hand the gfx906 pull all-reduce its payload slots (one per rank).
+
+    These must come from a CACHED allocation: the payload is streamed once and reads
+    ~3x faster from cached memory, unlike the sequence numbers, which are polled
+    across the link and must stay uncached.
+    """
+    return torch.ops._C_custom_ar.set_pull_buffers(fa, pull_ptrs)
+
+
 def open_mem_handle(mem_handle: torch.Tensor):
     return torch.ops._C_custom_ar.open_mem_handle(mem_handle)
 

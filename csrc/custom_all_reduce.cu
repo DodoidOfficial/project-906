@@ -131,6 +131,21 @@ void register_buffer(fptr_t _fa, const std::vector<fptr_t>& fake_ipc_ptrs) {
   fa->register_buffer(ipc_ptrs);
 }
 
+// Payload slots for the gfx906 pull all-reduce. Kept out of register_buffer on
+// purpose: those are graph-capture scratch buffers, these are a fixed pair of
+// staging slots whose addresses are baked into captured kernels.
+void set_pull_buffers(fptr_t _fa, const std::vector<fptr_t>& pull_ptrs) {
+  auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  STD_TORCH_CHECK(pull_ptrs.size() == fa->world_size_,
+                  "set_pull_buffers: expected ", fa->world_size_,
+                  " payload pointers");
+  void* ptrs[vllm::kMaxCustomCollectiveRanks];
+  for (int i = 0; i < pull_ptrs.size(); i++) {
+    ptrs[i] = reinterpret_cast<void*>(pull_ptrs[i]);
+  }
+  fa->set_pull_buffers(ptrs);
+}
+
 // Use vector<int64_t> to represent byte data for python binding compatibility.
 std::tuple<std::vector<int64_t>, std::vector<int64_t>>
 get_graph_buffer_ipc_meta(fptr_t _fa) {

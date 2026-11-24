@@ -427,6 +427,35 @@ class CustomAllreduce:
             self.meta_ptrs, self.rank_data, rank, self.fully_connected
         )
         ops.register_buffer(self._ptr, self.buffer_ptrs)
+        if gfx906_pull_ar_selected():
+            # Payload slots for the pull kernel: a SEPARATE allocation from
+            # meta_ptrs, and deliberately cached.
+            #
+            # meta_ptrs stays uncached because it carries the words peers poll -- a
+            # cross-link spin read on a cached line is served from local L2 and never
+            # observes the peer's write, which measured as a deadlock
+            # (FINDINGS-one-shot-ar-pull-kernel.md). Payload has the opposite profile:
+            # read once, across the link, by seven peers, and cached reads measured 3x
+            # cheaper (24 kB: 75.7 us cached vs 223.1 us uncached). No single
+            # allocation serves both.
+            #
+            # Allocated once, never freed, never reallocated: kernel arguments are
+            # snapshotted at CUDA-graph capture, so these addresses must outlive the
+            # communicator's graphs.
+            # Both blocks are UNCACHED, and that is not an oversight. Measured on
+            # this box: with this allocation cached, the collective returns the
+            # input unchanged -- every peer slot read back as the zeros this buffer
+            # was memset with, i.e. the read never observed the peer's write. Same
+            # fabric rule that made cached *signals* deadlock (see above). The
+            # apparent reward for caching was an artefact: "3x faster cached reads"
+            # is what not crossing the link costs, which is nothing. See
+            # docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md.
+            self.pull_buffer_ptrs = self.create_shared_buffer(
+                2 * PULL_SLOT_BYTES, group=group, uncached=True
+            )
+            ops.set_pull_buffers(self._ptr, self.pull_buffer_ptrs)
+        else:
+            self.pull_buffer_ptrs = None
         self._init_mnnvl_buffer(
             max(
                 max_mnnvl_all_gather_size * world_size,

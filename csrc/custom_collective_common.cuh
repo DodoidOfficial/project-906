@@ -124,6 +124,19 @@ struct __align__(16) RankSignals {
   Signal* signals[kMaxCustomCollectiveRanks];
 };
 
+/*
+ * Per-rank base addresses of the PULL-model payload slots. Separate from
+ * RankSignals on purpose: the sequence numbers are polled across the link and must
+ * live in uncached memory (a peer's spin on a cached peer line is served from local
+ * L2 and never observes the write -- measured as a deadlock, see
+ * docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md), while the payload is only ever
+ * streamed once and reads ~3x faster out of cached memory. One allocation cannot
+ * satisfy both, so the kernel gets two: signals via RankSignals, payload via this.
+ */
+struct __align__(16) PullData {
+  void* ptrs[kMaxCustomCollectiveRanks];
+};
+
 // like std::array, but aligned
 template <typename T, int sz>
 struct __align__(alignof(T) * sz) array_t {

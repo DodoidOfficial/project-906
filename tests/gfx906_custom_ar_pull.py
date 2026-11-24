@@ -258,10 +258,11 @@ def check_capacity(ca, rank, device, log):
     # The performance ceiling, not the memory ceiling: 64 kB is a correct but
     # 2x slower pull, and the measured crossover is ~30 kB. Accepting it would be
     # a silent regression on batches above ~4 decode tokens.
-    for nbytes in (24 * 1024, 32 * 1024, 32 * 1024 + 2, 64 * 1024,
-                   PULL_SLOT_BYTES):
+    from vllm.distributed.device_communicators.custom_all_reduce import (
+        PULL_MAX_PAYLOAD_BYTES as CAP)
+    for nbytes in (8 * 1024, CAP, CAP + 2, 2 * CAP, PULL_SLOT_BYTES):
         t_ = torch.zeros(nbytes // 2, device=device, dtype=torch.float16)
-        want = nbytes <= 32 * 1024
+        want = nbytes <= CAP
         if ca.should_custom_ar(t_) != want:
             log(f"rank{rank} should_custom_ar({nbytes} B) = "
                 f"{ca.should_custom_ar(t_)} (expected {want})")
@@ -409,6 +410,13 @@ def worker(rank, world, args, port):
     ca = CustomAllreduce(group=dist.group.WORLD, device=rank)
     if ca.disabled:
         log(f"rank{rank} CustomAllreduce disabled -- the PCIe gate still fired")
+        sys.exit(2)
+    if ca.pull_buffer_ptrs is None:
+        log(f"rank{rank} pull payload buffers were never registered")
+        sys.exit(2)
+    if len(set(ca.pull_buffer_ptrs)) != world:
+        log(f"rank{rank} pull payload buffers are not {world} distinct "
+            f"IPC allocations")
         sys.exit(2)
     if 2 * PULL_SLOT_BYTES > ca.max_size:
         log(f"rank{rank} staging area {ca.max_size} B cannot hold two "

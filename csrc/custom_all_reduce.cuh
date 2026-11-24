@@ -67,7 +67,7 @@ template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_1stage_pull(RankData* _dp, RankSignals sg,
                                     Signal* self_sg, T* __restrict__ result,
-                                    int rank, int size) {
+                                    int rank, int size, PullData pd) {
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
   constexpr int64_t kSlotPacks = kPullSlotBytes / sizeof(P);
@@ -75,7 +75,9 @@ __global__ void __launch_bounds__(512, 1)
   const int stride = gridDim.x * blockDim.x;
   const RankData dp = *_dp;
   const uint32_t seq = self_sg->pull_ctr[blockIdx.x] + 1;
-  P* const parity = get_tmp_buf<P>(self_sg) + (seq & 1) * kSlotPacks;
+  // Payload comes from pd (cached); the sequence numbers come from sg/self_sg
+  // (uncached). See PullData for why those two cannot share an allocation.
+  P* const parity = reinterpret_cast<P*>(pd.ptrs[rank]) + (seq & 1) * kSlotPacks;
 
   // 1-2. publish. Nothing here is written by a peer.
   const P* input = reinterpret_cast<const P*>(dp.ptrs[rank]);
@@ -102,7 +104,8 @@ __global__ void __launch_bounds__(512, 1)
     for (int p = 0; p < ngpus; p++) {
       const P* src = p == rank
                          ? parity
-                         : get_tmp_buf<P>(sg.signals[p]) + (seq & 1) * kSlotPacks;
+                         : reinterpret_cast<P*>(pd.ptrs[p]) +
+                               (seq & 1) * kSlotPacks;
       acc = packed_assign_add(acc, upcast<T, P::size>(src[idx]));
     }
     ((P*)result)[idx] = downcast<P>(acc);
@@ -195,6 +198,8 @@ class CustomAllreduce {
   // the rank data array at corresponding positions.
   RankData *d_rank_data_base_, *d_rank_data_end_;
   std::vector<void*> graph_unreg_buffers_;
+  PullData pull_data_{};
+  bool pull_ready_ = false;
   // a map from IPC handles to opened IPC pointers
   std::map<IPC_KEY, char*> ipc_handles_;
 
@@ -221,6 +226,26 @@ class CustomAllreduce {
       sg_.signals[i] = signals[i];
     }
   }
+
+  /*
+   * Payload slots for the pull-model kernel, one per rank, from an allocation the
+   * caller chose to be CACHED. Must be called before a pull all-reduce runs; the
+   * kernel takes these by value at launch, and under CUDA-graph capture that
+   * snapshot is exactly what the replay uses, so these pointers must be stable for
+   * the life of the communicator (Python allocates them once in __init__).
+   */
+  void set_pull_buffers(void* const* ptrs) {
+    for (int i = 0; i < world_size_; i++) {
+      if (ptrs[i] == nullptr)
+        throw std::runtime_error(
+            "gfx906 pull all-reduce: null payload buffer for rank " +
+            std::to_string(i));
+      pull_data_.ptrs[i] = ptrs[i];
+    }
+    pull_ready_ = true;
+  }
+
+  bool pull_buffers_ready() const { return pull_ready_; }
 
   char* open_ipc_handle(const void* ipc_handle) {
     auto [it, new_handle] =
@@ -391,10 +416,24 @@ class CustomAllreduce {
           " B staging slot. This payload must go to RCCL: unset "
           "VLLM_CUSTOM_ALLREDUCE_ALGO, or shrink the batch.");
     }
+    if (force_pull && !pull_ready_) {
+      // Without these the kernel would dereference null peer pointers, which is a
+      // segfault in a kernel and a hang in a captured graph. Refuse here instead.
+      throw std::runtime_error(
+          "gfx906 pull all-reduce selected but no payload buffers were "
+          "registered (set_pull_buffers was never called); the staging slots "
+          "must be a separate cached allocation, see "
+          "docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md");
+    }
 
 #define KL(ngpus, name)                                                       \
   name<T, ngpus><<<blocks, threads, 0, stream>>>(ptrs, sg_, self_sg_, output, \
                                                  rank_, size);
+/* The pull kernel carries the payload bases the generic kernels have no use for,
+ * so it needs its own launcher macro rather than an unused argument everywhere. */
+#define KLP(ngpus)                                                            \
+  cross_device_reduce_1stage_pull<T, ngpus><<<blocks, threads, 0, stream>>>(  \
+      ptrs, sg_, self_sg_, output, rank_, size, pull_data_)
 #define REDUCE_CASE(ngpus)                              \
   case ngpus: {                                         \
     if (force_pull) {                                   \
@@ -405,7 +444,7 @@ class CustomAllreduce {
        * readable staging, so it must be reachable      \
        * without the connectivity gate.                 \
        */                                               \
-      KL(ngpus, cross_device_reduce_1stage_pull);       \
+      KLP(ngpus);                                       \
     } else if (force_1stage) {                          \
       KL(ngpus, cross_device_reduce_1stage);            \
     } else if (force_2stage) {                          \
@@ -439,6 +478,7 @@ class CustomAllreduce {
     }
 #undef REDUCE_CASE
 #undef KL
+#undef KLP
   }
 
   void allgather(cudaStream_t stream, void* input, void* output, int size_bytes,
