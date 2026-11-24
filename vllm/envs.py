@@ -1546,6 +1546,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_SPARSE_FUSED_DRAFT": lambda: (
         os.environ.get("VLLM_GFX906_SPARSE_FUSED_DRAFT", "0") == "1"
     ),
+    # gfx906 sparse MLA: tiled Triton for the indexer's score logits. The AITER
+    # fast path is CDNA3+, so gfx906 lands in fp8_mqa_logits_torch, which
+    # materialises [H, M, N] fp32 scores -- 1 GiB per call at M=256, N=32768 with
+    # H=32 index heads -- and dies at 32k context (window 20261124-0042, both
+    # sparse arms, both passes). The tiled kernel keeps the [M, N] output it is
+    # required to produce and nothing else. Off until it wins in situ.
+    "VLLM_GFX906_MQA_LOGITS_TILED": lambda: (
+        os.environ.get("VLLM_GFX906_MQA_LOGITS_TILED", "0") == "1"
+    ),
+    # gfx906 sparse MLA: declare CUDA-graph support on the sparse metadata builder.
+    # The builder inherits AttentionCGSupport.NEVER, which is not a neutral default:
+    # config/compilation.py:1434-1439 downgrades decode to NONE (zero FULL graphs,
+    # eager decode) and spec_decode/target_dependent_ar/speculator.py:99-102 then
+    # refuses FULL_DECODE_ONLY for MTP drafts, so VLLM_GFX906_SPARSE_FUSED_DRAFT
+    # cannot engage until this is declared. Opt-in because the declaration is a
+    # promise -- a host sync inside the decode path would then surface at capture
+    # time instead of at boot.
+    "VLLM_GFX906_SPARSE_CG": lambda: os.environ.get("VLLM_GFX906_SPARSE_CG", "0") == "1",
     # int8 GEMV rows/thread (C++ reader)
     "VLLM_GFX906_GEMV_I8_RPT": lambda: os.getenv("VLLM_GFX906_GEMV_I8_RPT"),
     # GEMV-M rows/thread (C++ reader)

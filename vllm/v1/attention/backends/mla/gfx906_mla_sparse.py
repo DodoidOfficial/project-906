@@ -23,7 +23,11 @@ from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonMetadata,
     SparseMLACommonMetadataBuilder,
 )
-from vllm.v1.attention.backend import AttentionBackend, MultipleOf
+from vllm.v1.attention.backend import (
+    AttentionBackend,
+    AttentionCGSupport,
+    MultipleOf,
+)
 from vllm.v1.attention.backends.mla.sparse_utils import (
     flat_kv_row_view,
     triton_convert_req_index_to_global_index,
@@ -37,6 +41,33 @@ class Gfx906MLASparseMetadataBuilder(SparseMLACommonMetadataBuilder):
     """Builder for the gfx906 sparse-MLA metadata (adds the concrete cls)."""
 
     metadata_cls = SparseMLACommonMetadata
+
+    # This declaration is the whole reason sparse decode has never been captured.
+    # The base builder sets nothing, so the class inherits AttentionCGSupport.NEVER
+    # (vllm/v1/attention/backend.py:586-600), which the worker takes as the minimum
+    # over attention groups (vllm/v1/worker/gpu/attn_utils.py:319-338) and
+    # config/compilation.py:1434-1439 turns into decode_mode NONE: no FULL graphs at
+    # all, and target_dependent_ar/speculator.py:99-102 then hands the MTP drafts
+    # NONE as well, so the fused draft loop cannot engage either. That is why the
+    # 2026-11-24 sparse arms logged NONE=8/28 with zero FULL rows while the dense
+    # arms captured 99 and 153 -- triton_mla.py:54 declares UNIFORM_BATCH.
+    #
+    # UNIFORM_BATCH (not ALWAYS) is the honest claim: decode batches under MTP are
+    # query_len = 1 + num_spec, equal across requests, and prefill is not captured
+    # in FULL_DECODE_ONLY. It mirrors ROCMAiterMLASparseMetadataBuilder
+    # (rocm_aiter_mla_sparse.py:427) for the same backend family.
+    #
+    # Opt-in because a capability declaration is a promise, not a feature: with it
+    # set, a host sync inside the decode path shows up as a capture-time failure
+    # rather than a clean boot. The two known syncs are sparse_indexer.py:314
+    # (prefill-only, and only when metadata lacks max_prefill_seq_len) and :470
+    # (a legacy branch documented as unreached); both now raise legibly under
+    # capture instead of hanging, so the worst case is a message we can read.
+    _cudagraph_support = (
+        AttentionCGSupport.UNIFORM_BATCH
+        if envs.VLLM_GFX906_SPARSE_CG
+        else AttentionCGSupport.NEVER
+    )
 
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)

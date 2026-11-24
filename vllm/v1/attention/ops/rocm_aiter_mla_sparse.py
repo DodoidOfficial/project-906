@@ -874,6 +874,124 @@ def fp8_mqa_logits_torch(
     return logits
 
 
+@triton.jit
+def _mqa_logits_tiled_kernel(
+    q_ptr,      # [M, H, D] fp16 (dequantised e4m3; exact, see wrapper)
+    k_ptr,      # [N, D] fp16
+    scale_ptr,  # [N] fp32, per-KV-token scale
+    w_ptr,      # [M, H] fp32, per-query per-head weight
+    ks_ptr, ke_ptr,   # [M] int32/int64, half-open valid K range per query row
+    out_ptr,    # [M, N] fp32, pre-filled with -inf
+    M, N,
+    stride_qm, stride_qh,
+    stride_kn,
+    stride_om,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """logits[m, n] = sum_h w[m, h] * relu(dot(q[m, h], k[n]) * scale[n]).
+
+    The relu sits *inside* the sum over heads, so the heads cannot be folded into
+    one GEMM: this loops H times over a [BLOCK_M, D] x [D, BLOCK_N] dot. What it
+    must NOT do is what the torch fallback does -- build [H, M, N] and reduce after
+    the fact. Only [M, N] is ever written, which is the tensor the caller (top-k)
+    needs anyway.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    row_ok = rows < M
+    col_ok = cols < N
+
+    # other= keeps masked rows out of both extremes.
+    ks = tl.load(ks_ptr + rows, mask=row_ok, other=2147483647)
+    ke = tl.load(ke_ptr + rows, mask=row_ok, other=0)
+    # A row block shares a causal-ish window, so whole column tiles often lie
+    # outside every row in it. The output is pre-filled with -inf, so returning
+    # here leaves the right values and skips the arithmetic: this is what keeps a
+    # grid over 1M columns from doing 1M columns of work per row block.
+    tile_lo = pid_n * BLOCK_N
+    if tile_lo >= tl.max(ke) or tile_lo + BLOCK_N <= tl.min(ks):
+        return
+
+    offs_d = tl.arange(0, D)
+    # Load K already transposed: [D, BLOCK_N]. tl.trans on a loaded tile works but
+    # costs a shuffle on CDNA1; striding it in directly is free.
+    kt = tl.load(k_ptr + offs_d[:, None] + cols[None, :] * stride_kn,
+                 mask=col_ok[None, :], other=0.0)
+    sc = tl.load(scale_ptr + cols, mask=col_ok, other=0.0)
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for h in range(H):
+        q = tl.load(q_ptr + rows[:, None] * stride_qm + h * stride_qh + offs_d[None, :],
+                    mask=row_ok[:, None], other=0.0)
+        s = tl.dot(q, kt)
+        s = s * sc[None, :]
+        wh = tl.load(w_ptr + rows * H + h, mask=row_ok, other=0.0)
+        acc += tl.maximum(s, 0.0) * wh[:, None]
+
+    valid = (cols[None, :] >= ks[:, None]) & (cols[None, :] < ke[:, None])
+    acc = tl.where(valid & col_ok[None, :], acc, float("-inf"))
+    tl.store(out_ptr + rows[:, None] * stride_om + cols[None, :], acc,
+             mask=row_ok[:, None] & col_ok[None, :])
+
+
+def fp8_mqa_logits_tiled(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    block_m: int = 32,
+    block_n: int = 128,
+) -> torch.Tensor:
+    """Memory-bounded replacement for fp8_mqa_logits_torch on gfx906.
+
+    Same signature, same [M, N] fp32 result, no [H, M, N] intermediate. The caller
+    hands us e4m3 values; we dequantise to fp16 on the host first because (a) every
+    e4m3 value is exactly representable in fp16, so this is a change of container
+    and not of number -- the torch reference does the same thing to bf16 -- and (b)
+    e4m3 -> fp16 conversion has no hardware instruction on CDNA1, so doing it inside
+    the kernel trades a cheap linear copy for software conversion in the hot loop.
+    The scratch is linear in N and M (a few MB), against the fallback's H*M*N.
+
+    Accumulation differs from the reference in one honest way: torch's bf16 einsum
+    rounds each score to the bf16 grid before the relu and the weighting, and this
+    kernel keeps fp32 after the dot. It is the more accurate of the two, and since
+    top-k selection follows, "more accurate" means it can pick a different token
+    set. tests/gfx906_mqa_logits_tiled.py therefore gates on selection-set overlap,
+    not just closeness -- the same gate shape the indexer dtype port needs.
+    """
+    from vllm import envs
+
+    k_fp8, scale = kv
+    M, H, D = q.shape
+    N = k_fp8.shape[0]
+    out = torch.full((M, N), float("-inf"), dtype=torch.float32, device=q.device)
+    if M == 0 or N == 0:
+        return out
+
+    q16 = q.to(torch.float16).contiguous()
+    k16 = k_fp8.to(torch.float16).contiguous()
+    sc = scale.reshape(-1).to(torch.float32).contiguous()
+    w = weights.to(torch.float32).contiguous()
+    ks = cu_seqlen_ks.contiguous()
+    ke = cu_seqlen_ke.contiguous()
+
+    grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+    _mqa_logits_tiled_kernel[grid](
+        q16, k16, sc, w, ks, ke, out, M, N,
+        q16.stride(0), q16.stride(1),
+        k16.stride(0),
+        out.stride(0),
+        H=H, D=D, BLOCK_M=block_m, BLOCK_N=block_n,
+    )
+    return out
+
+
 @functools.lru_cache
 def mqa_logits_module():
     mqa_logits_module_path = None
@@ -935,6 +1053,15 @@ def rocm_fp8_mqa_logits(
         fp8_mqa_logits = aiter_mqa_logits_module.fp8_mqa_logits
         return fp8_mqa_logits(q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke)
     else:
+        # gfx906 and every other AITER-less target land here. The torch reference
+        # builds [H, M, N] fp32 scores, which is ~32x the output size and OOMs at
+        # 32k context on this box; the tiled kernel is opt-in until it wins in situ.
+        from vllm import envs
+
+        if envs.VLLM_GFX906_MQA_LOGITS_TILED:
+            return fp8_mqa_logits_tiled(
+                q, kv, weights, cu_seqlen_ks, cu_seqlen_ke
+            )
         return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
 
 

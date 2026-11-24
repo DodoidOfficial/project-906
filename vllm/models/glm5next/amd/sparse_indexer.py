@@ -138,6 +138,31 @@ def _kpool_decode_topk_backend(
 
 
 @eager_break_during_capture
+def _prefill_max_len(positions, lo: int, hi: int) -> int:
+    """max(positions[lo:hi]) + 1, guarded: this is a device sync and it only runs
+    when the metadata could not supply max_prefill_seq_len."""
+    _reject_host_sync_under_capture("positions.max() on prefill")
+    return int(positions[lo:hi].max().item())
+
+
+def _reject_host_sync_under_capture(what: str) -> None:
+    """Fail loudly instead of hanging when a host sync lands inside a capture.
+
+    Worth the two call sites: on this box the failure mode of a sync during CUDA
+    graph capture is indistinguishable from the TP8 freeze we have never root-caused
+    (docs/gfx906/FINDINGS-tp8-worker-freeze.md) -- a wedged worker at 100% busy and
+    0% memory. A named RuntimeError costs nothing and is readable after the fact.
+    """
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            f"gfx906 kpool indexer hit a host sync ({what}) while a CUDA graph was "
+            "being captured. Decode must reach this branch with uniform lengths; "
+            "if it does not, this backend's _cudagraph_support claim "
+            "(VLLM_GFX906_SPARSE_CG) is too strong for this batch shape -- run with "
+            "VLLM_GFX906_SPARSE_CG=0 to get the eager path back."
+        )
+
+
 def sparse_attn_indexer_kpool(
     hidden_states: torch.Tensor,
     k_cache_prefix: LayerNameType,
@@ -311,7 +336,7 @@ def sparse_attn_indexer_kpool(
             short_prefill = (
                 n_prefill_sf > 0
                 and positions is not None
-                and int(positions[num_decode_tokens:num_tokens].max().item()) + 1
+                and _prefill_max_len(positions, num_decode_tokens, num_tokens) + 1
                 <= topk_tokens
             )
         if short_prefill:
@@ -467,6 +492,7 @@ def sparse_attn_indexer_kpool(
                 # lens is always populated for decode), kept defensive.
                 use_uniform = not decode_metadata.requires_padding
                 group_lens = decode_metadata.decode_lens
+                _reject_host_sync_under_capture("decode_lens.max()")
                 lmax = int(decode_metadata.decode_lens.max().item())
             if not use_uniform:
                 # Non-uniform decode_lens (mixed plain-decode + spec-verify, or
