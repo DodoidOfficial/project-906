@@ -541,8 +541,11 @@ get_graph_buffer_ipc_meta(fptr_t _fa);
 void register_graph_buffers(fptr_t _fa,
                             const std::vector<std::vector<int64_t>>& handles,
                             const std::vector<std::vector<int64_t>>& offsets);
+// `uncached` is part of the signature rather than defaulted: it decides
+// cross-link read bandwidth (~3x on 8xMI50) and a silent default either way
+// would be a correctness-adjacent choice made on the caller's behalf.
 std::tuple<int64_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
-    int64_t size);
+    int64_t size, bool uncached);
 int64_t open_mem_handle(torch::stable::Tensor& mem_handle);
 void free_shared_buffer(int64_t buffer);
 

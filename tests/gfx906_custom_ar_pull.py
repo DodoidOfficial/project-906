@@ -65,6 +65,7 @@ os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = "1stage_pull"
 
 import torch  # noqa: E402
 import torch.distributed as dist  # noqa: E402
+import threading  # noqa: E402
 import torch.multiprocessing as mp  # noqa: E402
 
 W = 8
@@ -76,7 +77,8 @@ def _mk(shape, dtype, generator, device):
                       dtype=torch.float32).to(dtype)
 
 
-def check_analytic(ca, rank, device, iters, skew_every, log, max_seconds=0):
+def check_analytic(ca, rank, device, iters, skew_every, log, max_seconds=0,
+                   progress=None):
     """Each rank contributes k*(rank+1) for a shared k: expected = k * TRIAD.
 
     fp32 so the check is exact. Ascending-rank accumulation in fp32 is the same
@@ -110,6 +112,10 @@ def check_analytic(ca, rank, device, iters, skew_every, log, max_seconds=0):
         k = torch.rand(shape, generator=g, device=device, dtype=torch.float32)
         inp = k * (rank + 1)
         out = ca.all_reduce(inp)
+        if progress is not None:
+            progress["t"] = time.perf_counter()
+            progress["phase"] = "analytic"
+            progress["iter"] = i
         if i == 0 and not ca.should_custom_ar(inp):
             log(f"rank{rank} analytic payload declined by should_custom_ar -- "
                 f"this would only exercise the kernel, not the served route")
@@ -134,7 +140,7 @@ def check_analytic(ca, rank, device, iters, skew_every, log, max_seconds=0):
     return bad, worst
 
 
-def check_dtypes(ca, rank, device, log):
+def check_dtypes(ca, rank, device, log, progress=None):
     """Against RCCL, across the payload shapes decode actually uses, plus the
     cross-rank bitwise requirement. Also catches the silent-zero landmine."""
     fails = 0
@@ -146,6 +152,9 @@ def check_dtypes(ca, rank, device, log):
         ref = inp.clone()
         dist.all_reduce(ref)  # RCCL is the oracle here, not the thing under test
         got = ca.all_reduce(inp)
+        if progress is not None:
+            progress["t"] = time.perf_counter()
+            progress["phase"] = f"dtypes {tokens}x{hidden} {dt}"
         # not the zero / not-the-input landmine, explicitly
         if torch.equal(got, torch.zeros_like(got)):
             log(f"rank{rank} {tokens}x{hidden} {dt}: ALL ZEROS (kernel declined)")
@@ -187,7 +196,7 @@ def check_dtypes(ca, rank, device, log):
     return fails
 
 
-def check_graph(ca, rank, device, log, replays=50):
+def check_graph(ca, rank, device, log, replays=50, progress=None):
     """The sequence number must be device-resident. Capture once, then replay with
     fresh inputs: a frozen seq gives a wedge (hang) or a stale slot (wrong sum)."""
     g = torch.Generator(device=device).manual_seed(11)
@@ -217,6 +226,10 @@ def check_graph(ca, rank, device, log, replays=50):
         inp.copy_(k * (rank + 1))
         cg.replay()
         torch.cuda.synchronize()
+        if progress is not None:
+            progress["t"] = time.perf_counter()
+            progress["phase"] = "graph replay"
+            progress["iter"] = i
         want = torch.zeros_like(k)
         for r in range(W):
             want += k * (r + 1)
@@ -271,7 +284,18 @@ def bench(ca, rank, device, log, iters):
     serving boot.
     """
     if rank == 0:
-        log(f"{'payload':>10} {'rccl':>9} {'pull eager':>11} {'pull graph':>11}")
+        log(f"{'payload':>10} {'rccl':>9} {'pull eager':>11} {'pull graph':>11} "
+            f"{'1stage':>9}")
+    # Timing-only comparison against the generic kernel. cross_device_reduce_1stage
+    # reads peers' REGISTERED (cached) tensors across the link, while the pull
+    # kernel reads its staging area, which comes from hipExtMallocWithFlags(...,
+    # hipDeviceMallocUncached) -- upstream's flag for *signals* on MI200. Same 7
+    # peer reads, different memory class, so the gap between the 1stage and pull
+    # columns is evidence about the allocation flag rather than about the
+    # algorithm. It is NOT a correctness reference: 1stage syncs with the
+    # push-shaped mesh this fabric cannot order, which is why it is last and why
+    # nothing here gates on it.
+    algo_saved = os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", "")
     for elems in (4096, 8192, 12288, 32768, 65536, 131072,
                       262144):  # 8 KiB .. 512 KiB fp16
         inp = torch.randn(elems, generator=torch.Generator(device=device)
@@ -293,12 +317,24 @@ def bench(ca, rank, device, log, iters):
 
         t_rccl = timeit(lambda: dist.all_reduce(inp))
         t_eager = timeit(lambda: ca.all_reduce(inp, out=out))
+        os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = "1stage"
+        try:
+            t_generic = timeit(lambda: ca.all_reduce(inp, out=out))
+        except Exception:
+            t_generic = float("nan")
+        os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = algo_saved
         cg = torch.cuda.CUDAGraph()
         t_graph = float("nan")
         try:
             with ca.capture():
                 with torch.cuda.graph(cg):
-                    ca.custom_all_reduce(inp)
+                    captured = ca.custom_all_reduce(inp)
+                # Above the payload ceiling custom_all_reduce() declines, so the
+                # graph captures NOTHING and replaying it measures the empty graph
+                # at ~0.6 us -- which looks like a spectacular result and means
+                # nothing. Report it as capped instead.
+                if captured is None:
+                    raise AssertionError("declined")
             for _ in range(100):
                 cg.replay()
             torch.cuda.synchronize()
@@ -310,14 +346,43 @@ def bench(ca, rank, device, log, iters):
             b.record()
             torch.cuda.synchronize()
             t_graph = a.elapsed_time(b) / iters * 1e3
+        except AssertionError:
+            t_graph = float("nan")
+            if rank == 0:
+                log(f"   ({elems * 2 / 1024:.0f} kB: above the ceiling, pull "
+                    f"declines -> no graph to time)")
         except Exception as e:
+            t_graph = float("nan")
             if rank == 0:
                 log(f"graph bench skipped: {type(e).__name__}: {e}")
         if rank == 0:
             log(f"{elems * 2 / 1024:>8.0f}kB {t_rccl:>8.1f}us {t_eager:>9.1f}us "
-                f"{t_graph:>9.1f}us")
+                f"{t_graph:>9.1f}us {t_generic:>8.1f}us")
         del inp, out
         torch.cuda.empty_cache()
+
+
+def hang_guard(rank, seconds, progress):
+    """Hard-exit this rank if the kernels stop making progress.
+
+    Not politeness -- survival. The consumer SPINS, so a protocol bug does not
+    return an error, it wedges the device: the kernel never retires, and
+    `timeout` on the parent does NOT reap mp.spawn children, so eight processes go
+    on spinning on eight GPUs until someone notices minutes later (this happened
+    once while writing this gate). A Python watchdog cannot interrupt a running
+    kernel, but it can kill the process, which retires the work.
+    """
+    def watch():
+        while True:
+            time.sleep(5.0)
+            if time.perf_counter() - progress["t"] > seconds:
+                print(f"rank{rank} HANG GUARD: no progress for {seconds}s at "
+                      f"phase={progress['phase']} iter={progress['iter']} -- "
+                      f"exiting to retire the spinning kernel", flush=True)
+                os._exit(97)
+
+    th = threading.Thread(target=watch, daemon=True, name=f"hangguard{rank}")
+    th.start()
 
 
 def worker(rank, world, args, port):
@@ -329,6 +394,10 @@ def worker(rank, world, args, port):
 
     def log(msg):
         print(msg, flush=True)
+
+    progress = {"t": time.perf_counter(), "phase": "init", "iter": 0}
+    if args.hang_guard:
+        hang_guard(rank, args.hang_guard, progress)
 
     from vllm.distributed.device_communicators.custom_all_reduce import (
         PULL_SLOT_BYTES, CustomAllreduce, gfx906_pull_ar_selected)
@@ -355,15 +424,15 @@ def worker(rank, world, args, port):
         return
 
     results = {}
-    results["dtypes"] = check_dtypes(ca, rank, device, log)
+    results["dtypes"] = check_dtypes(ca, rank, device, log, progress)
     dist.barrier()
-    results["graph"] = check_graph(ca, rank, device, log)
+    results["graph"] = check_graph(ca, rank, device, log, 50, progress)
     dist.barrier()
     results["capacity"] = check_capacity(ca, rank, device, log)
     dist.barrier()
     t0 = time.perf_counter()
     bad, worst = check_analytic(ca, rank, device, args.stress, args.skew_every,
-                                log, args.max_seconds)
+                                log, args.max_seconds, progress)
     dt = time.perf_counter() - t0
     results["analytic"] = bad
     if rank == 0 and args.stress:
@@ -387,6 +456,9 @@ def worker(rank, world, args, port):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--hang-guard", type=int, default=120,
+                    help="seconds without progress before a rank hard-exits to "
+                         "retire a spinning kernel (0 disables; see hang_guard)")
     ap.add_argument("--max-seconds", type=int, default=180,
                     help="wall-clock budget for the analytic stress (0 = "
                          "unbounded; see check_analytic's co-tenancy note)")

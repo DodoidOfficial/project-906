@@ -1117,7 +1117,12 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_custom_ar, custom_ar) {
   custom_ar.def("get_graph_buffer_ipc_meta(int fa) -> (int[], int[])");
   custom_ar.def(
       "register_graph_buffers(int fa, int[][] handles, int[][] offsets) -> ()");
-  custom_ar.def("allocate_shared_buffer_and_handle(int size) -> (int, Tensor)");
+  // uncached is required to be passed explicitly: the stable boxed impl cannot
+  // synthesise a default, and silently defaulting it either way would decide
+  // cross-link read bandwidth for a caller that never asked.
+  custom_ar.def(
+      "allocate_shared_buffer_and_handle(int size, bool uncached) -> "
+      "(int, Tensor)");
   custom_ar.def("open_mem_handle(Tensor mem_handle) -> int");
   custom_ar.def("free_shared_buffer(int ptr) -> ()");
 }

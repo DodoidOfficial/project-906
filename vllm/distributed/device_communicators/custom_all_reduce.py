@@ -359,11 +359,34 @@ class CustomAllreduce:
         # Metadata composes of two parts: metadata for synchronization and a
         # temporary buffer for storing intermediate allreduce results.
         if same_node:
+            # MUST stay uncached, including for the pull kernel. Measured
+            # 2026-11-24: with uncached=False the gate deadlocked inside the first
+            # collective -- a peer's spin on pull_seq[b] never observed the update.
+            # Consistent with two independent records: upstream's comment that
+            # buffers must be uncached "for signal on MI200", and the fence probe's
+            # volatile peer spin-reads that never became visible
+            # (FINDINGS-pcie-fence-gate.md). Leading explanation: with a cached
+            # allocation the cross-link read is satisfied from local L2, which
+            # nothing invalidates when the peer writes -- so the poll spins on a
+            # stale line forever. Not bisected further (an L2-bypass load variant
+            # was not tried), so treat it as the rule, not the mechanism.
+            #
+            # The payload side of that trade is real though, and it is the reason
+            # for the split below: reading 24 kB x 7 peers costs 75.7 us from cached
+            # registered memory (the generic 1-stage path) and 223.1 us from this
+            # uncached staging -- see FINDINGS-one-shot-ar-pull-kernel.md. The fix
+            # is therefore NOT to flip this flag: keep the polled flags uncached and
+            # give the pull kernel a SEPARATE cached payload allocation
+            # (peer bases handed to the kernel alongside RankSignals). Until that
+            # split exists, one-shot costs 1.5x rather than the ~4x the fabric
+            # actually supports.
             self.meta_ptrs = self.create_shared_buffer(
                 ops.meta_size() + max_size, group=group, uncached=True
             )
         else:
-            meta_ptr, _ = ops.allocate_shared_buffer_and_handle(ops.meta_size())
+            meta_ptr, _ = ops.allocate_shared_buffer_and_handle(
+                ops.meta_size(), True
+            )
             self.meta_ptrs = [meta_ptr] * world_size
         # This is a pre-registered IPC buffer. In eager mode, input tensors
         # are first copied into this buffer before the operation is performed
@@ -374,7 +397,9 @@ class CustomAllreduce:
                 group=group,
             )
         else:
-            buffer_ptr, _ = ops.allocate_shared_buffer_and_handle(legacy_buffer_size)
+            buffer_ptr, _ = ops.allocate_shared_buffer_and_handle(
+                legacy_buffer_size, True
+            )
             self.buffer_ptrs = [buffer_ptr] * world_size
         # This stores tuples of pointers to IPC buffers from all ranks.
         # Each registered tuple contains at most 16 addresses.
@@ -807,7 +832,9 @@ class CustomAllreduce:
         group: ProcessGroup | None = None,
         uncached: bool | None = False,
     ) -> list[int]:
-        pointer, handle = ops.allocate_shared_buffer_and_handle(size_in_bytes)
+        pointer, handle = ops.allocate_shared_buffer_and_handle(
+            size_in_bytes, bool(uncached)
+        )
 
         world_size = dist.get_world_size(group=group)
         rank = dist.get_rank(group=group)

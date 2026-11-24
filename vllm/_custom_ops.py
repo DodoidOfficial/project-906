@@ -3469,8 +3469,17 @@ def register_graph_buffers(
     torch.ops._C_custom_ar.register_graph_buffers(fa, handles, offsets)
 
 
-def allocate_shared_buffer_and_handle(size: int) -> tuple[int, torch.Tensor]:
-    return torch.ops._C_custom_ar.allocate_shared_buffer_and_handle(size)
+def allocate_shared_buffer_and_handle(
+    size: int, uncached: bool = True
+) -> tuple[int, torch.Tensor]:
+    """IPC-shareable device allocation.
+
+    `uncached` maps to hipDeviceMallocUncached on ROCm, which upstream needs for
+    *signals* on MI200 but which costs ~3x on cross-link READ bandwidth -- see
+    the comment at the allocation in csrc/custom_all_reduce.cu.
+    """
+    return torch.ops._C_custom_ar.allocate_shared_buffer_and_handle(
+        size, uncached)
 
 
 def open_mem_handle(mem_handle: torch.Tensor):

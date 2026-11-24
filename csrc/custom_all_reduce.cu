@@ -155,7 +155,7 @@ void register_graph_buffers(fptr_t _fa,
 }
 
 std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
-    int64_t size) {
+    int64_t size, bool uncached) {
   int device_index;
   STD_CUDA_CHECK(cudaGetDevice(&device_index));
   const torch::stable::accelerator::DeviceGuard device_guard(device_index);
@@ -167,8 +167,23 @@ std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
   // Allocate buffer
 #if defined(USE_ROCM)
   // data buffers need to be "uncached" for signal on MI200
-  STD_CUDA_CHECK(
-      hipExtMallocWithFlags((void**)&buffer, size, hipDeviceMallocUncached));
+  //
+  // ...but uncached is expensive in the other direction: reading *payload*
+  // across the link out of uncached VRAM measured ~3x slower than reading the
+  // same bytes from ordinary cached memory on 8xMI50 (24 kB of 7-peer reads:
+  // 75.7 us cached vs 223.1 us uncached). So the flag is a caller decision now.
+  // The gfx906 pull-model all-reduce asks for cached, because it publishes with
+  // system-scope release/acquire atomics rather than relying on an uncached
+  // signal line, and that protocol was measured on plain hipMalloc (cached)
+  // buffers with zero ordering violations:
+  // docs/gfx906/FINDINGS-pcie-fence-gate.md and
+  // docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md.
+  if (uncached) {
+    STD_CUDA_CHECK(
+        hipExtMallocWithFlags((void**)&buffer, size, hipDeviceMallocUncached));
+  } else {
+    STD_CUDA_CHECK(hipMalloc((void**)&buffer, size));
+  }
 #else
   STD_CUDA_CHECK(cudaMalloc((void**)&buffer, size));
 #endif
