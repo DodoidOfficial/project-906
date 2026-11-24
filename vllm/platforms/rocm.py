@@ -1630,7 +1630,11 @@ class RocmPlatform(Platform):
             return True
 
         # We only enable custom allreduce for MI300 series
-        if envs.VLLM_GFX906_CUSTOM_AR and "gfx94" not in _GCN_ARCH:
+        # Scoped to gfx906 rather than "anything that is not gfx94": the flag now
+        # defaults on, and on gfx908 or gfx1035 it would have logged a warning about
+        # a kernel they were never meant to run on. A default must not generate noise
+        # on machines it does not describe.
+        if envs.VLLM_GFX906_CUSTOM_AR and "gfx906" in _GCN_ARCH:
             # NOTE (measured 2026-11-21): clearing THIS gate is not enough. On a
             # PCIe-only mesh CustomAllreduce.__init__ and should_custom_ar()
             # apply the same fully_connected condition, and the C++ kernel
