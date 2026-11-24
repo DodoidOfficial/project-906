@@ -236,3 +236,31 @@ def test_ragged_query_rows_are_not_silently_dropped():
     err = (got.to(torch.float64)[fin] - ref[fin]).abs()
     assert err.max() < 1.0, err.max().item()   # same order as the values
     assert (err / ref[fin].abs().clamp(min=1.0)).median() < 1e-4
+
+
+@needs_cuda
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_wide_dtypes_are_not_clamped_to_the_fp16_exponent_range(dtype):
+    """The production call site does not necessarily hand us e4m3. Forcing every
+    input through fp16 would clamp the exponent at 65504 and turn a large score into
+    +inf, and on a path whose output is a top-k that is a silent wrong-answer
+    machine, not a loud one. Values here are deliberately outside fp16's range."""
+    M, N, H, D = 4, 64, 32, 128
+    q, (k, scale), w, ks, ke = make_case(M, H, D, N, seed=31)
+    qb = (q.to(dtype) * 1e6)
+    kb = (k.to(dtype) * 1e6)
+    got = R.fp8_mqa_logits_tiled(qb, (kb, scale), w, ks, ke)
+    assert torch.isfinite(got[torch.isfinite(got)]).all()
+    assert not torch.isnan(got).any(), "fp16 clamp produced NaNs"
+    ex = m_exact = None
+    # float64 reference on the same scaled inputs
+    kk = kb.to(torch.float64); qq = qb.to(torch.float64)
+    ref = torch.full((M, N), float("-inf"), dtype=torch.float64, device=qb.device)
+    for i in range(M):
+        lo, hi = int(ks[i]), int(ke[i])
+        if hi > lo:
+            s = (qq[i] @ kk[lo:hi].T) * scale[lo:hi].to(torch.float64).T
+            ref[i, lo:hi] = (s.relu() * w[i].to(torch.float64)[:, None]).sum(0)
+    fin = torch.isfinite(ref)
+    rel = (got.to(torch.float64)[fin] - ref[fin]).abs() / ref[fin].abs().clamp(min=1.0)
+    assert rel.median() < 1e-4, rel.median().item()

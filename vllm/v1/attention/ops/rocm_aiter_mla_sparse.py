@@ -974,8 +974,21 @@ def fp8_mqa_logits_tiled(
     if M == 0 or N == 0:
         return out
 
-    q16 = q.to(torch.float16).contiguous()
-    k16 = k_fp8.to(torch.float16).contiguous()
+    # dtype policy, and it is a correctness choice rather than a speed one: e4m3
+    # must become fp16 (every e4m3 value is exactly representable, max 448, and it is
+    # the container CDNA1 can actually dot), but anything wider is passed through and
+    # Triton specialises on it. Casting bf16 or fp32 down to fp16 clamps the exponent
+    # at 65504 and turns a large score into +inf -- and on a path whose output is a
+    # top-k, an inf is a token chosen and a token dropped, silently. Same trap as the
+    # bf16->fp16 weight cast rejected in FINDINGS-long-context-ceilings.md.
+    _FP8 = (torch.float8_e4m3fn,
+            getattr(torch, "float8_e4m3fnuz", torch.float8_e4m3fn))
+
+    def _narrow_for_cdna1(t):
+        return t.to(torch.float16) if t.dtype in _FP8 else t
+
+    q16 = _narrow_for_cdna1(q).contiguous()
+    k16 = _narrow_for_cdna1(k_fp8).contiguous()
     sc = scale.reshape(-1).to(torch.float32).contiguous()
     w = weights.to(torch.float32).contiguous()
     ks = cu_seqlen_ks.contiguous()
