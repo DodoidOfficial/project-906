@@ -37,7 +37,8 @@ dtype, mirroring the reference.
 
 Invariants
 ----------
-* Opt-in: inert unless ``VLLM_GFX906_MHC_TRITON=1``.
+* Default-on since the 2026-11-24 served A/B returned GO; ``VLLM_GFX906_MHC_TRITON=0``
+  restores the reference pre-op for an A/B against it.
 * Capture-safe: no host sync, no ``.item()``, no shape-dependent Python beyond
   what the reference already does, no allocation inside the kernels.
 * Refuses, rather than silently mis-measures, when an mHC ablation seam is
@@ -57,7 +58,16 @@ _SINKHORN_ITERS = 20  # hc_sinkhorn_iters from the checkpoint; passed in per cal
 
 
 def _flag() -> bool:
-    return os.environ.get("VLLM_GFX906_MHC_TRITON", "0") == "1"
+    # Default ON since 2026-11-24, because a GO is an instruction rather than a note:
+    # promote_verdict.py adjudicated window 20261123-0048 as GO for this kernel
+    # (decode 15.34 -> 19.96 t/s = +30.1%, anchors 3.6% apart, 3/3 whole reps on all
+    # three arms, acceptance comparable to 1.3%, zero freezes; independently, the
+    # device-synced step went 154.8 -> 117.8 ms on 20261123-0048's timer).
+    # Two things the record keeps beside this line: that A/B ran under dense-MLA
+    # scaffolding -- mHC wraps every layer whatever the attention mode, but the first
+    # trained-sparse window must confirm it -- and that =0 still restores the
+    # reference pre-op, so an A/B against the old path remains one env var away.
+    return os.environ.get("VLLM_GFX906_MHC_TRITON", "1") == "1"
 
 
 #: Read once at import. A CUDA graph freezes whatever ran during capture, so a

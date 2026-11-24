@@ -65,6 +65,7 @@ Typical use from a bench or a serving run::
 """
 
 import os
+import atexit
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -126,6 +127,21 @@ class _StepTimer:
             self.every = max(1, int(_flag("VLLM_GFX906_STEP_TIMER_EVERY", "100")))
         except ValueError:
             self.every = 100
+        # Wall-clock cadence, not just step cadence, and this is why it exists: a
+        # 32k/64-token bench produced ~200 steps total, warm-up ate the first 100, so a
+        # step-only cadence emitted exactly ONE report -- at teardown, 18 s after the
+        # driver had already built the summary. Both dense baselines therefore recorded
+        # step_ms_mean=None and run_window.sh repeated the entire pass: six boots spent
+        # to re-derive a stopwatch artifact (20261124-0532 -> 20261124-0632). Elapsed
+        # time makes a short bench measurable; the teardown flush below makes it
+        # impossible to miss.
+        try:
+            self.report_seconds = max(1.0, float(
+                _flag("VLLM_GFX906_STEP_TIMER_SECONDS", "15")))
+        except ValueError:
+            self.report_seconds = 15.0
+        self.last_report_wall = time.monotonic()
+        self.finalized = False
         # Per-window diagnostics: how many steps actually got a device sync, and why
         # the ones that did not ("capturing" during warmup, "no-device" on CPU).
         # A synced run where every sync was skipped would otherwise be reported as
@@ -166,11 +182,14 @@ class _StepTimer:
         finally:
             self.in_step = False
         self.steps += 1
-        if self.steps >= self.last_report_step + self.every:
+        now = time.monotonic()
+        if (self.steps >= self.last_report_step + self.every
+                or now - self.last_report_wall >= self.report_seconds):
             self.report()
             self.last_report_step = self.steps
+            self.last_report_wall = now
 
-    def report(self) -> None:
+    def report(self, final: bool = False) -> None:
         if not self.enabled or self.steps == 0:
             return
         window = self.steps - self.last_report_step
@@ -201,10 +220,12 @@ class _StepTimer:
             mode += "(skips:" + ",".join(
                 f"{k}={v}" for k, v in sorted(self.sync_skips.items())) + ")"
         logger.info(
-            "gfx906 steptimer: steps=%d wall=%.2f ms/step mode=%s  %s",
+            "gfx906 steptimer: steps=%d window=%d wall=%.2f ms/step mode=%s%s  %s",
             self.steps,
+            window,
             wall,
             mode,
+            " final=1" if final else "",
             " ".join(parts),
         )
         # The window restarts so a long run keeps reporting recent behaviour.
@@ -215,6 +236,26 @@ class _StepTimer:
 
 
 TIMER = _StepTimer()
+
+
+def _flush_on_exit() -> None:
+    """Never let the last window die with the process.
+
+    The driver's summary is built from these lines, and a window that reports nothing
+    is indistinguishable from an arm that measured nothing -- which is how a healthy
+    126 ms/step baseline got recorded as None and re-run six times. `final=1` is the
+    token the harness waits for.
+    """
+    try:
+        if (TIMER.enabled and not TIMER.finalized
+                and TIMER.steps > TIMER.last_report_step):
+            TIMER.report(final=True)
+            TIMER.finalized = True
+    except Exception:  # a stopwatch never gets to break shutdown
+        pass
+
+
+atexit.register(_flush_on_exit)
 
 
 def enabled() -> bool:
