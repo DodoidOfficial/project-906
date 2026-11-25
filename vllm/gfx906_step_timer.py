@@ -149,6 +149,112 @@ class _StepTimer:
         self.syncs = 0
         self.sync_skips: dict[str, int] = {}
         self.in_step = False
+        # --- device span, the third quantity -------------------------------------
+        # `wall` answers "how long did the host spend on the step". Synced mode answers
+        # "how long until the device was finished with it", at the cost of destroying the
+        # overlap it is meant to measure. Neither answers the question the 20261124-2304
+        # A/B left open: the engine's own sparse-decode path measures ~17.4 ms/step less
+        # device work with split-K (verified offline through forward_mqa, inside a CUDA
+        # graph, benchmarks/kernels/gfx906/bench_sparse_decode_in_situ.py) and the served
+        # step moved 3.5 ms. Device work is therefore NOT what paces the step, and a host
+        # stopwatch cannot tell us what does.
+        #
+        # So bracket the same region with a pair of CUDA events and report what the DEVICE
+        # saw: span = elapsed between ev0 and ev1 on the step's stream.
+        #
+        # What it CAN say, and this is the only reading that survives being tested
+        # (tests/gfx906_step_span.py):
+        #   span clearly > wall  -> a device BACKLOG. The host enqueued and returned while
+        #       the GPU still had queued work, so the device paced at least part of the
+        #       step. This is the direction `wall` alone cannot see at all: a host-only
+        #       median taken while the host is ahead of the GPU reads as "cheap step".
+        #   span ~= wall         -> the host paced the region. `ev.record()` is itself
+        #       enqueued at the host's pace, so any host work between the two records
+        #       appears in span: measured 150.4 ms span against 150.2 ms wall for a step
+        #       containing nothing but a 150 ms host sleep.
+        #
+        # What it CANNOT say, stated here because the wrong reading is tempting: span ~= wall
+        # does NOT distinguish "the GPU idled while the host worked" from "the GPU spun
+        # waiting for peer ranks", because a spin kernel occupying the stream and an empty
+        # stream both just make the events late. That split needs the OTHER two columns:
+        # the per-rank span medians (a peer-spin makes ranks converge on the slowest; a
+        # host-pace makes each rank reflect its own path) and the offline sum of kernel
+        # costs (~40 ms at 32k with split-K, from bench_sparse_decode_in_situ.py). span is
+        # one of three measurements, not a verdict by itself.
+        self.span = _flag("VLLM_GFX906_STEP_TIMER_SPAN", "1") == "1"
+        self.span_ms: list[float] = []
+        self.span_skips: dict[str, int] = {}
+        self._pending: list = []
+        self.span_error = ""
+
+    def _span_begin(self):
+        """Record ev0, or return None with a named reason. Never raise into the engine."""
+        if not self.span or self.span_error:
+            return None
+        try:
+            import torch
+            if not torch.cuda.is_available():
+                self.span_skips["no-device"] = self.span_skips.get("no-device", 0) + 1
+                return None
+            if torch.cuda.is_current_stream_capturing():
+                # Recording inside a capture bakes the event pair into the graph, and
+                # cudaEventElapsedTime is not supported for graph-recorded events. Warmup
+                # capture steps are therefore skipped by name rather than measured wrong.
+                self.span_skips["capturing"] = self.span_skips.get("capturing", 0) + 1
+                return None
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev0.record()
+            return (ev0, ev1, torch)
+        except Exception as exc:  # a broken instrument must not cost a boot
+            self.span_error = f"{type(exc).__name__}: {exc}"[:120]
+            self.span = False
+            logger.warning("gfx906 steptimer: device span disabled (%s)", self.span_error)
+            return None
+
+    def _span_end(self, pair) -> None:
+        if pair is None:
+            return
+        ev0, ev1, _torch = pair
+        try:
+            ev1.record()
+        except Exception as exc:
+            self.span_error = f"record: {type(exc).__name__}: {exc}"[:120]
+            self.span = False
+            return
+        self._pending.append((ev0, ev1))
+        # Non-blocking harvest. Events complete asynchronously, so a step's own pair is
+        # normally read on a LATER step -- which is why span_n is usually a little below the
+        # window size, and why the line prints span_n rather than pretending.
+        self._span_harvest(blocking=False)
+
+    def _span_harvest(self, blocking: bool) -> None:
+        if not self._pending:
+            return
+        if blocking:
+            # Safe only at teardown: report(final=True) runs when the run is over, and a
+            # sync anywhere else would serialize the pipeline it is measuring.
+            try:
+                import torch
+                torch.cuda.synchronize()
+            except Exception:
+                pass
+        still = []
+        for p in self._pending:
+            try:
+                if blocking or p[1].query():
+                    self.span_ms.append(p[0].elapsed_time(p[1]))
+                else:
+                    still.append(p)
+            except Exception:
+                self.span_skips["elapsed-failed"] = (
+                    self.span_skips.get("elapsed-failed", 0) + 1)
+        self._pending = still
+        # Bound the queue: a long decode must not accumulate events, and a drop is counted
+        # rather than silently lost.
+        if len(self._pending) >= 512:
+            self.span_skips["dropped"] = self.span_skips.get("dropped", 0) + 256
+            self._pending = self._pending[-256:]
 
     @contextmanager
     def region(self, name: str) -> Iterator[None]:
@@ -168,6 +274,7 @@ class _StepTimer:
             yield
             return
         self.in_step = True
+        pair = self._span_begin()
         try:
             with self.region("step_wall"):
                 yield
@@ -179,6 +286,7 @@ class _StepTimer:
                         self.syncs += 1
                     else:
                         self.sync_skips[outcome] = self.sync_skips.get(outcome, 0) + 1
+            self._span_end(pair)
         finally:
             self.in_step = False
         self.steps += 1
@@ -195,6 +303,8 @@ class _StepTimer:
         window = self.steps - self.last_report_step
         if window <= 0:
             return
+        if final:
+            self._span_harvest(blocking=True)
         wall = self.sums.get("step_wall", 0.0) / window * 1e3
         accounted = 0.0
         parts = []
@@ -219,8 +329,25 @@ class _StepTimer:
         if self.sync_skips:
             mode += "(skips:" + ",".join(
                 f"{k}={v}" for k, v in sorted(self.sync_skips.items())) + ")"
+        # `span` is the device-side bracket, median over the window. A run with no span
+        # samples must say why instead of printing nothing: a blind instrument and a cheap
+        # step look identical otherwise.
+        span_txt = ""
+        if self.span_ms:
+            v = sorted(self.span_ms)
+            med = v[len(v) // 2]
+            p95 = v[min(len(v) - 1, int(0.95 * (len(v) - 1)))]
+            span_txt = f" span={med:.2f} span_p95={p95:.2f} span_n={len(v)}"
+        elif self.span and not self.span_error:
+            span_txt = " span=NA"
+        if self.span_skips:
+            span_txt += "(skips:" + ",".join(
+                f"{k}={v}" for k, v in sorted(self.span_skips.items())) + ")"
+        if self.span_error:
+            span_txt += f" span-disabled({self.span_error})"
         logger.info(
-            "gfx906 steptimer: steps=%d window=%d wall=%.2f ms/step mode=%s%s  %s",
+            "gfx906 steptimer: steps=%d window=%d wall=%.2f ms/step"
+            + span_txt + " mode=%s%s  %s",
             self.steps,
             window,
             wall,
@@ -233,6 +360,8 @@ class _StepTimer:
         self.calls.clear()
         self.syncs = 0
         self.sync_skips = {}
+        self.span_ms = []
+        self.span_skips = {}
 
 
 TIMER = _StepTimer()
