@@ -51,6 +51,17 @@ def test_default_is_the_historical_single_split():
     assert sparse_attn_kv_splits(ROWS_HEADS, TOPK, CU) == 1
 
 
+def test_auto_picks_the_real_per_rank_shape_optimum():
+    """The shape that actually serves: 3 decode rows (target + 2 MTP) x 64/TP8 = 8 heads
+    = 24 programs. Measured sweep at topk=2048, D=512: splits 1/2/4/8/16/32/64 ->
+    1890 / 951 / 507 / 368 / 226 / 266 / 304 us, so 16 is optimal (8.38x) and 32 is
+    already past the knee. This is the case that matters, and it is the case the 256-token
+    floor used to fail by capping the answer at 8 (1.7x slower than necessary)."""
+    assert sparse_attn_kv_splits(3 * 8, TOPK, CU, override="auto") == 16
+    # and it must NOT choose 32: measured slower, and the cap enforces it
+    assert sparse_attn_kv_splits(3 * 8, TOPK, CU, override="32") == 16
+
+
 def test_auto_picks_the_measured_knee_on_the_measured_shape():
     # 12 programs per CU = 720 targets; 192 exist -> want 3.75 -> ceil pow2 = 4.
     assert sparse_attn_kv_splits(ROWS_HEADS, TOPK, CU, override="auto") == 4
@@ -62,10 +73,12 @@ def test_auto_backs_off_when_the_grid_already_fills_the_machine():
 
 
 def test_auto_never_splits_below_useful_work():
-    # 128 topk tokens cannot be meaningfully split into 4 partials of 32.
+    # 128 topk tokens is one partial's worth of work: splitting it is pure overhead.
     assert sparse_attn_kv_splits(ROWS_HEADS, 128, CU, override="auto") == 1
-    # 512 tokens allows 2 partials of 256, and the rule must respect that ceiling.
-    assert sparse_attn_kv_splits(ROWS_HEADS, 512, CU, override="auto") == 2
+    # 512 tokens allows at most 4 partials of 128, and the rule must respect that ceiling
+    # even when the program-count target would ask for more.
+    assert sparse_attn_kv_splits(ROWS_HEADS, 512, CU, override="auto") == 4
+    assert sparse_attn_kv_splits(24, 512, CU, override="auto") == 4
 
 
 def test_unknown_device_degrades_to_one_instead_of_raising():

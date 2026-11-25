@@ -54,11 +54,17 @@ def sparse_attn_kv_splits(rows_heads: int, topk: int, cu_count: int,
 
     `forward_mqa` used to hardcode `num_kv_splits = 1`, which means one program per
     (decode row, head) and each program serially walking all `index_topk` gathered
-    tokens. At the GLM-5.3-Flash decode shape (3 rows with MTP, 64 heads) that is 192
-    programs on a 60-CU MI50 and it costs 2016 us per sparse layer; 4 splits costs 776 us
-    for the same work (2.60x) and 8 splits is no better (797 us) because the combine pass
-    starts to eat the gain. That is a parallelism failure, not a bandwidth limit -- the
-    whole gather is 2.4 MB.
+    tokens. At the REAL per-TP-rank decode shape (3 rows with MTP, 64/8 = 8 heads per
+    rank = 24 programs on a 60-CU MI50) it costs 1890 us per sparse layer at 3 GB/s, and
+    the sweep over splits is: 2 -> 1.99x, 4 -> 3.73x, 8 -> 5.14x, 16 -> 225.5 us = 8.38x,
+    32 -> 7.11x, 64 -> 6.21x. So 16 is the optimum and this is a parallelism failure, not
+    a bandwidth limit.
+
+    An earlier version of this comment claimed 2.6x with the knee at 4. That was measured
+    at H=64 -- the full head count, i.e. 192 programs -- on a TP8 serve where each rank
+    holds 8 heads. Wrong shape, and it understated the win by more than 3x while also
+    putting the knee in the wrong place. Shape assumptions are load-bearing in both
+    directions.
 
     The rule encodes the measured knee (~12 programs per CU) rather than a constant, so
     it behaves sensibly when the batch or the head count changes instead of assuming the
@@ -86,7 +92,14 @@ def sparse_attn_kv_splits(rows_heads: int, topk: int, cu_count: int,
         return 1
     want = target / rows_heads
     splits = 1 if want < 1.5 else (1 << math.ceil(math.log2(want)))
-    splits = min(splits, max(1, topk // 256))  # never split below useful work
+    # Never split below 128 tokens per partial. This cap was 256 when this rule was
+    # written, and it silently cost 1.7x: at the real per-rank decode shape (3 rows x 8
+    # heads = 24 programs, topk 2048) it capped the answer at 8, and the measured optimum
+    # is 16 -- 225.5 us at 16 vs 367.9 us at 8, 8.38x vs 5.14x over splits=1. 128 tokens
+    # per partial is what the sweep prefers and still keeps each partial doing real work;
+    # 32 splits (64 tokens) measured SLOWER (265.9 us), so this is a floor with a reason,
+    # not a formality.
+    splits = min(splits, max(1, topk // 128))
     return max(1, min(16, splits))
 
 

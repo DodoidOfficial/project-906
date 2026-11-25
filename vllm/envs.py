@@ -1572,9 +1572,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Split-K for the gfx906 SPARSE MLA decode attention. "1" keeps the historical
     # behaviour (one program per (row, head), serially walking all index_topk tokens);
     # "auto" picks the measured knee on this box; an integer forces that count.
-    # Measured on MI50, H=64 D=512 topk=2048, 3 decode rows, per layer:
-    #   1 -> 2016 us | 2 -> ~1180 us | 4 -> 776 us (2.60x) | 8 -> 797 us
-    # so 4 is the knee and past it the combine pass eats the gain. Split-K reduces
+    # Measured on MI50 at the REAL per-TP-rank decode shape (3 rows with MTP, 8 heads per
+    # rank = 24 programs, topk=2048, D=512), per sparse layer:
+    #   1 -> 1890 us | 2 -> 951 | 4 -> 507 | 8 -> 368 | 16 -> 226 us (8.38x)
+    #   32 -> 266 us (7.11x) | 64 -> 304 us -- so 16 is the optimum and 32 is past it.
+    # Across the 11 sparse layers that is ~20.8 -> ~2.5 ms/step, ~18 ms of a 72 ms step.
+    # "auto" caps at 16 for exactly this reason. An earlier measurement here read 2.60x
+    # with the knee at 4; that was taken at H=64 (192 programs, no parallelism headroom
+    # left to recover) rather than the per-rank H=8, and it understated the win 3x while
+    # putting the knee in the wrong place. Split-K reduces
     # partials in a different order, so output differs from splits=1 by ~1.2e-4 at
     # fp16 -- accumulation order, not error. Opt-in until it wins a served A/B.
     "VLLM_GFX906_SPARSE_ATTN_SPLITS": lambda: (
