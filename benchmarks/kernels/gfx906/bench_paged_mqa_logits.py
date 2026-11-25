@@ -101,9 +101,13 @@ def main() -> int:
                   f"{t_ref / max(t_tiled, 1e-6):>7.1f}x  {diff:>10.2e}")
             del q, cache, w, ctx_t, bt, ref, got
             torch.cuda.empty_cache()
-    print("\nmax|diff| is against the bf16-rounding reference, so a few e-2 is the")
-    print("expected shape of the difference, not an error -- the gated comparison is")
-    print("against float64 in tests/gfx906_paged_mqa_tiled.py.")
+    print("\nmax|diff| reading, and this is the trap: for next_n == 1 a few e-2 against")
+    print("this reference is expected bf16 rounding. For next_n > 1 the REFERENCE is the")
+    print("wrong one, not a rounding difference -- fp8_paged_mqa_logits_torch is")
+    print("numerically wrong for MTP rows, and the diff comes out at 1e3-5e3. That looks")
+    print("like a broken kernel and is not: see")
+    print("docs/gfx906/FINDINGS-indexer-logits-mtp-reference-wrong.md. The gated")
+    print("comparison is against float64 in tests/gfx906_paged_mqa_tiled.py.")
     return 0
 
 

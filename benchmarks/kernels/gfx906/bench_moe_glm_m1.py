@@ -21,8 +21,12 @@ imply very different megakernel designs:
 
 The roofline is not in dispute: one layer-call at em=M*topk slots reads
 em * (K*N1/2 + K2*N2/2) bytes of weights (gemm1 + gemm2), i.e. 36 MB for
-M=3, so 44 calls/step ~ 1.6 GB/step ~ 1.6 ms at 1 TB/s. Measured MoE is
-~76 % of a 122 ms step. The gap is the whole question.
+M=3, so 44 calls/step ~ 1.6 GB/step ~ 1.6 ms at 1 TB/s. RETRACTED, was: "Measured MoE is ~76 % of a 122 ms step" -- that number is
+the serving-implied BUDGET divided out of a step, not a measurement of MoE, and
+reading it as a measurement sends you chasing a ghost. Measured here: the whole
+chain graph-replayed is 110 us/call at M=3 (34.6 MB of weights, ~315 GB/s), so
+~4.8 ms/step over 44 layer-calls -- about 19x BELOW the per-call budget implied by
+a 122 ms step. MoE is not where the step goes. `x vs serv` > 5 says exactly this.
 
 Shapes are the TP=8 per-rank GLM shapes (NOT the bench_moe_gemm_gfx906.py
 Qwen3.5 defaults): E=288, topk=8, K(hidden)=4096, N1(gemm1 out)=512,
