@@ -11,6 +11,7 @@ prefill is a later optimization.
 Opt-in: selected only when ``VLLM_GLM5NEXT_DENSE_MLA`` is off and
 ``VLLM_GLM5NEXT_DSA_FORCE=1`` (see platforms/rocm.py::_get_backend_priorities).
 """
+import functools
 import math
 from typing import Any
 
@@ -35,6 +36,58 @@ from vllm.v1.attention.backends.mla.sparse_utils import (
 from vllm.v1.attention.ops.triton_decode_attention import decode_attention_fwd
 
 logger = init_logger(__name__)
+
+
+@functools.lru_cache(maxsize=8)
+def _cu_count(device: int) -> int:
+    try:
+        return int(torch.cuda.get_device_properties(device).multi_processor_count)
+    except Exception as exc:  # a missing CU count must not break a serve
+        logger.warning("gfx906 sparse attention: cannot read multiProcessorCount (%s); "
+                       "using split=1", exc)
+        return 0
+
+
+def sparse_attn_kv_splits(rows_heads: int, topk: int, cu_count: int,
+                          override: str | None = None) -> int:
+    """How many split-K partials the sparse MLA decode attention should use.
+
+    `forward_mqa` used to hardcode `num_kv_splits = 1`, which means one program per
+    (decode row, head) and each program serially walking all `index_topk` gathered
+    tokens. At the GLM-5.3-Flash decode shape (3 rows with MTP, 64 heads) that is 192
+    programs on a 60-CU MI50 and it costs 2016 us per sparse layer; 4 splits costs 776 us
+    for the same work (2.60x) and 8 splits is no better (797 us) because the combine pass
+    starts to eat the gain. That is a parallelism failure, not a bandwidth limit -- the
+    whole gather is 2.4 MB.
+
+    The rule encodes the measured knee (~12 programs per CU) rather than a constant, so
+    it behaves sensibly when the batch or the head count changes instead of assuming the
+    shape it was tuned on. Splitting below 256 tokens per partial is pointless work, and
+    the result is clamped to a power of two in [1, 16].
+
+    Kept a pure function of its arguments so the selection is unit-testable without a
+    GPU, and `override` exists so the test can drive every branch.
+    """
+    raw = envs.VLLM_GFX906_SPARSE_ATTN_SPLITS if override is None else override
+    raw = (raw or "1").strip()
+    if raw not in ("auto", "0", ""):
+        try:
+            forced = int(raw)
+        except ValueError:
+            logger.warning("gfx906 sparse attention: ignoring "
+                           "VLLM_GFX906_SPARSE_ATTN_SPLITS=%r (expected 'auto' or an "
+                           "integer); using split=1", raw)
+            return 1
+        return max(1, min(16, forced))
+    if rows_heads <= 0 or cu_count <= 0 or topk <= 0:
+        return 1
+    target = 12 * cu_count
+    if rows_heads >= target:
+        return 1
+    want = target / rows_heads
+    splits = 1 if want < 1.5 else (1 << math.ceil(math.log2(want)))
+    splits = min(splits, max(1, topk // 256))  # never split below useful work
+    return max(1, min(16, splits))
 
 
 class Gfx906MLASparseMetadataBuilder(SparseMLACommonMetadataBuilder):
@@ -251,7 +304,14 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
 
         o = torch.zeros(B, H, self.kv_lora_rank, dtype=q.dtype, device=q.device)
         lse = torch.zeros(B, H, dtype=q.dtype, device=q.device)
-        num_kv_splits = 1
+        num_kv_splits = sparse_attn_kv_splits(
+            B * H, topk_tokens, _cu_count(q.device.index or 0))
+        if num_kv_splits > 1 and not getattr(self, "_split_logged", False):
+            self._split_logged = True
+            logger.info(
+                "gfx906 sparse MLA decode: num_kv_splits=%d for %d row-head programs "
+                "on %d CUs (topk=%d)", num_kv_splits, B * H,
+                _cu_count(q.device.index or 0), topk_tokens)
         attn_logits = torch.empty(
             (B, H, num_kv_splits, self.kv_lora_rank + 1),
             dtype=torch.float32,

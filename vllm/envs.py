@@ -1563,6 +1563,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # they were reaching for both OOMs at [H,M,N] and is numerically wrong for MTP
     # rows). Served gate 20261124-1637: 32k sparse, 4/4 requests, TPOT 147.91 ms vs
     # ~3.3 s/token on the dense scaffold. Set to 0 only to reproduce the old failure.
+    # Split-K for the gfx906 SPARSE MLA decode attention. "1" keeps the historical
+    # behaviour (one program per (row, head), serially walking all index_topk tokens);
+    # "auto" picks the measured knee on this box; an integer forces that count.
+    # Measured on MI50, H=64 D=512 topk=2048, 3 decode rows, per layer:
+    #   1 -> 2016 us | 2 -> ~1180 us | 4 -> 776 us (2.60x) | 8 -> 797 us
+    # so 4 is the knee and past it the combine pass eats the gain. Split-K reduces
+    # partials in a different order, so output differs from splits=1 by ~1.2e-4 at
+    # fp16 -- accumulation order, not error. Opt-in until it wins a served A/B.
+    "VLLM_GFX906_SPARSE_ATTN_SPLITS": lambda: (
+        os.environ.get("VLLM_GFX906_SPARSE_ATTN_SPLITS", "1")),
     "VLLM_GFX906_PAGED_MQA_TILED": lambda: (
         os.environ.get("VLLM_GFX906_PAGED_MQA_TILED", "1") == "1"
     ),
