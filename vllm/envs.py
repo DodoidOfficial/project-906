@@ -1541,10 +1541,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # fused drafter
     "VLLM_GFX906_FUSED_DRAFT": lambda: os.environ.get("VLLM_GFX906_FUSED_DRAFT", "0") == "1",
     # gfx906 sparse MLA: let the MTP speculator capture the whole draft loop in
-    # one CUDA graph instead of one graph per draft step. Off by default until it
-    # wins a serving A/B; see docs/gfx906/plan-sparse-mla-mtp-metadata.md.
+    # one CUDA graph instead of one graph per draft step. See
+    # docs/gfx906/plan-sparse-mla-mtp-metadata.md.
+    # DEFAULT-ON after serving gate 20261124-2156: together with VLLM_GFX906_SPARSE_CG this
+    # took TPOT at 32k from 147.91 ms to 41.67 ms (p99 167.01 -> 43.71) at an identical
+    # request shape, and accept_len rose 1.447 -> 1.732 -- the witness that the fused draft
+    # loop engaged rather than a per-step metadata rebuild. Without it the speculator logs
+    # "cannot update draft decode metadata in place; falling back to rebuilding attention
+    # metadata eagerly" even when graphs are otherwise on. Set to 0 for the old behaviour.
     "VLLM_GFX906_SPARSE_FUSED_DRAFT": lambda: (
-        os.environ.get("VLLM_GFX906_SPARSE_FUSED_DRAFT", "0") == "1"
+        os.environ.get("VLLM_GFX906_SPARSE_FUSED_DRAFT", "1") == "1"
     ),
     # gfx906 sparse MLA: tiled Triton for the indexer's score logits. The AITER
     # fast path is CDNA3+, so gfx906 lands in fp8_mqa_logits_torch, which
@@ -1587,7 +1593,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cannot engage until this is declared. Opt-in because the declaration is a
     # promise -- a host sync inside the decode path would then surface at capture
     # time instead of at boot.
-    "VLLM_GFX906_SPARSE_CG": lambda: os.environ.get("VLLM_GFX906_SPARSE_CG", "0") == "1",
+    # gfx906 sparse MLA: declare UNIFORM_BATCH graph support for the sparse backend
+    # instead of inheriting NEVER from the base builder.
+    # DEFAULT-ON after serving gate 20261124-2156 (docs/gfx906/
+    # SERVED-sparse-cuda-graphs-20261124-2156.md). While this was off the whole 45-layer
+    # sparse model ran cudagraph_mode=NONE -- NEVER -> PIECEWISE -> "Overriding to NONE"
+    # -> eager dispatch of every layer every step -- ~160 ms of a 214 ms step, against
+    # ~52 ms of named per-step kernel work and a ~2 ms/token weight-traffic floor. The
+    # declaration used to be honest because capture was impossible: decode_attention_fwd
+    # defaulted its k/v scales with a host->device copy (fixed b627157f5e, gated by
+    # tests/gfx906_sparse_decode_capture.py). With it on, the engine lands on
+    # FULL_DECODE_ONLY and captures 2 decode + 4 prefill graph sets per rank for
+    # 0.33 + 0.22 GiB. Set to 0 to get the eager path back.
+    "VLLM_GFX906_SPARSE_CG": lambda: os.environ.get("VLLM_GFX906_SPARSE_CG", "1") == "1",
     # int8 GEMV rows/thread (C++ reader)
     "VLLM_GFX906_GEMV_I8_RPT": lambda: os.getenv("VLLM_GFX906_GEMV_I8_RPT"),
     # GEMV-M rows/thread (C++ reader)
