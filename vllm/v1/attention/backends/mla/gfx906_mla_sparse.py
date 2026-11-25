@@ -18,6 +18,7 @@ from typing import Any
 import torch
 
 from vllm import envs
+from vllm import gfx906_ablate as _ablate
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
@@ -331,6 +332,23 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
             device=q.device,
         )
         kv_c_cache_c = compact[..., : self.kv_lora_rank]  # [B*topk, 1, kv_lora]
+
+        # Marginal-cost seam for the ONE disputed number in the decode step. A standalone
+        # bench put this kernel at 20.8 ms/step at 32k; the served split-K A/B
+        # (window 20261124-2304) then moved the step by 3.5 ms, not the ~18 ms the bench
+        # predicted, which inverts to ~4 ms/step. That is a 5x disagreement between an
+        # isolated bench and a served delta, and it cannot be settled by re-reading the
+        # bench -- the bench's shapes are right (its indices are even sequential, i.e.
+        # best-case locality) while its context is not the engine's. So delete exactly this
+        # launch and read the step delta off VLLM_GFX906_STEP_TIMER. o and lse are already
+        # zeros, which is what returning here leaves them as.
+        #
+        # Deliberately narrow: the top-k gather that built `compact` above, the indexer, and
+        # the prologue all still run, so this is "the attention math", not "attention".
+        # attn_mla is the wider seam (attention including its memory traffic).
+        if _ablate.on("attn_sparse_decode"):
+            return o, lse
+
 
         # Request b owns blocks [b*topk, b*topk + topk); page_size=1.
         block_table_c = (

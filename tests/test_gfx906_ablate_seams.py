@@ -38,6 +38,9 @@ SEAM_SITES: dict[str, tuple[str, str]] = {
         '_ablate.on("attn_mla")',
     ),
     "attn_kda": ("vllm/models/glm5next/common/kda.py", '_ablate.on("attn_kda")'),
+    "attn_sparse_decode": (
+        "vllm/v1/attention/backends/mla/gfx906_mla_sparse.py",
+        '_ablate.on("attn_sparse_decode")'),
     "draft": ("vllm/models/glm5next/common/mtp.py", '_ablate.on("draft")'),
     "lmhead": (
         "vllm/model_executor/layers/logits_processor.py",

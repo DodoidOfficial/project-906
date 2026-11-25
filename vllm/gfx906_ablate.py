@@ -49,6 +49,18 @@ byte-identical production run)
     attn_mla     Glm5NextMLAAttention.forward -- Q projection, the sparse
                  indexer, the FA decode kernel, o projection, its all-reduce.
     attn_kda     Glm5NextLinearAttention.forward (the GDN/KDA hybrid layers).
+    attn_sparse_decode
+                 ONLY the sparse-MLA decode attention kernel
+                 (Gfx906MLASparseImpl.forward_mqa -> decode_attention_fwd), replaced by
+                 the zeros it would have written. Everything around it -- the top-k gather
+                 that produces the compact KV, the indexer, the prologue epilogue -- still
+                 runs, because the disputed quantity is the kernel alone. Added because a
+                 standalone bench put this kernel at 20.8 ms/step at 32k, the served split-K
+                 A/B then moved the step by 3.5 ms instead of the predicted ~18 ms, and
+                 inverting that says ~4 ms/step. A 5x gap between a bench and a served delta
+                 is not resolvable by arguing about the bench: this seam ends the argument.
+                 Note it is NOT "attention": attn_mla is attention-with-its-memory-traffic,
+                 this is the math term with the gather still running.
     draft        Glm5NextMultiTokenPredictorLayer: the MTP block, keeping the
                  proposer loop, the draft head and the M=3 verify shape intact
                  so the step structure does not change under the measurement.
@@ -124,6 +136,7 @@ ARMS: tuple[str, ...] = (
     "mlp",
     "attn_mla",
     "attn_kda",
+    "attn_sparse_decode",
     "draft",
     "lmhead",
     "ar",
