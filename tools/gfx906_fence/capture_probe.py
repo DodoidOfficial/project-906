@@ -81,6 +81,20 @@ SERVING_ENV = {
 }
 
 
+def http_code(port: int, path: str = "/v1/models", timeout: int = 5) -> int:
+    """Is the PROBE's own server answering? Distinct from health(), which asks about the resident
+    inference server on :8000 -- conflating the two is how a readiness check silently asks a
+    different process (and here, raised TypeError out of the poll loop because `health()` takes no
+    arguments at all)."""
+    try:
+        r = subprocess.run(["curl", "-s", "-m", str(timeout), "-o", "/dev/null",
+                            "-w", "%{http_code}", f"http://127.0.0.1:{port}{path}"],
+                           capture_output=True, text=True, timeout=timeout + 10)
+        return int(r.stdout.strip() or 0)
+    except Exception:
+        return 0
+
+
 def health() -> int:
     try:
         r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", HEALTH],
@@ -596,7 +610,7 @@ def main() -> int:
             # http://..." is printed BEFORE uvicorn binds, and treating it as ready produced twelve
             # "Connection refused" retries against a port nothing listened on -- while the log said
             # the app had started, so the two signals contradicted each other and neither was true.
-            if t_ready is None and health(args.port, "/v1/models") == 200:
+            if t_ready is None and http_code(args.port, "/v1/models") == 200:
                 t_ready = time.time()
                 print(f"[probe] server ready at {t_ready - t0:.0f}s "
                       f"(deadline was {args.deadline:.0f}s)", flush=True)
