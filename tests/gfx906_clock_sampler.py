@@ -92,8 +92,12 @@ def test_this_box_s_real_clock_histogram_is_called_clean(tmp_path):
             + [{"sclk_mhz": 1386, "mclk_mhz": 800, "use_pct": 100}] * 16
             + [{"sclk_mhz": 925, "mclk_mhz": 350, "use_pct": 100}] * 21)
     got = cs.clock_stats(_write(tmp_path, rows))
-    assert got["clk_busy_sclk_at_max_pct"] == pytest.approx(94.0, abs=0.2), got
-    assert got["clk_busy_mclk_at_max_pct"] == pytest.approx(94.0, abs=0.2), got
+    # Expectations derived from the fixture, not remembered from a terminal: 3997 of 4282
+    # busy samples sit at max on both clocks (the 248+16+21 at 800 MHz mclk / 1386 & 925 MHz
+    # sclk are the ones that are not).
+    at_max = (3292 + 705) / (3292 + 705 + 248 + 16 + 21) * 100
+    assert got["clk_busy_sclk_at_max_pct"] == pytest.approx(at_max, abs=0.1), got
+    assert got["clk_busy_mclk_at_max_pct"] == pytest.approx(at_max, abs=0.1), got
     assert got["clk_busy_sag_pct_outlier"] == pytest.approx(46.4, abs=0.2), got
     assert got["clk_busy_sclk_low_pct"] <= 0.5, got
     assert got["clk_verdict"].startswith("clocks pinned"), got
