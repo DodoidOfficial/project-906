@@ -923,6 +923,14 @@ class Worker(WorkerBase):
         # See vllm/gfx906_ablate.py.
         if gfx906_ablate.active():
             print(gfx906_ablate.banner(), flush=True)
+        # Same reason the seam banner is here: this is the last moment Python structure still
+        # determines what runs. Module hooks added after capture would bracket nothing at replay
+        # time. Gated on VLLM_GFX906_REGION_TIMER; no-ops otherwise.
+        try:
+            from vllm.gfx906_region_timer import install_module_hooks_if_enabled
+            install_module_hooks_if_enabled(self.model_runner.get_model())
+        except Exception:                       # an instrument never breaks a boot
+            pass
 
         warmup_sizes: list[int] = []
 

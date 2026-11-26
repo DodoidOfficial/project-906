@@ -277,9 +277,43 @@ def serve_argv(model_dir: Path, args) -> list[str]:
         "--speculative-config", json.dumps(spec),
         "--host", "127.0.0.1", "--port", str(args.port),
     ] + (["--enforce-eager"] if args.enforce_eager else [])
+    if args.enforce_eager:
+        # --enforce-eager turns off CUDA graphs; it does NOT turn off torch.compile. vLLM's
+        # piecewise-compile path traces the module graph, and nn.Module forward hooks are invisible
+        # to a traced call: the first region run installed 13 hooks per rank, ticked its collector
+        # 279 times, and reported begun=0 -- hooks installed, never fired. Compilation mode NONE is
+        # what makes the Python modules actually be called.
+        argv += ["--compilation-config", json.dumps({"mode": 0})]
     # No "--no-enforce-eager": vLLM declares --enforce-eager as a store-true flag, so the
     # negative form is an argparse error and the whole boot dies on the command line. Omitting
     # the flag is what "graphs on" means here.
+
+
+def drive_work(port: int, n_req: int, url_path: str = "/v1/completions") -> int:
+    """Send small completion requests so there IS something to measure.
+
+    This was not obvious and cost four runs. The region hooks are installed in
+    compile_or_warm_up_model -- after the profiling/warmup forwards -- and in eager mode there is
+    no capture pass afterwards. A probe that never sends a request therefore installs hooks on a
+    model that is never run again: 13 hooks installed, collector ticking 278 times, begun=0. The
+    instrument was fine; nothing was asked of it.
+    """
+    import json as _json
+    import urllib.error
+    import urllib.request
+    body = _json.dumps({"model": "GLM-5.3-Flash", "prompt": "Hi.", "max_tokens": 24,
+                        "temperature": 0.0}).encode()
+    ok = 0
+    for i in range(n_req):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{url_path}", data=body,
+                                    headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                if r.status == 200:
+                    ok += 1
+        except (urllib.error.URLError, OSError, TimeoutError):
+            break
+    return ok
 
 
 def graph_records(trace_glob: str):
@@ -351,6 +385,14 @@ def main() -> int:
     ap.add_argument("--gpu-blocks", type=int, default=512,
                     help="explicit KV size; 512 blocks is ample for a dummy run and keeps the "
                          "allocation inside whatever the resident server left behind")
+    ap.add_argument("--region-every", type=int, default=64,
+                    help="emit a region ledger every N completed region samples")
+    ap.add_argument("--requests", type=int, default=6,
+                    help="completion requests to send in eager mode; hooks are installed after "
+                         "warmup, so without requests there is nothing to time")
+    ap.add_argument("--ready-grace", type=float, default=180.0,
+                    help="how long to keep polling after the server is ready; the deadline is a "
+                         "cap on a hung boot, not the expected runtime")
     ap.add_argument("--top", type=int, default=25)
     ap.add_argument("--min-free-gib", type=float, default=2.0)
     ap.add_argument("--min-nodes", type=int, default=8,
@@ -358,7 +400,9 @@ def main() -> int:
     ap.add_argument("--out", default=str(NATIVE / "capture_probe"))
     ap.add_argument("--regen-model", action="store_true")
     ap.add_argument("--enforce-eager", action="store_true",
-                    help="deliberately negative control: expect FAIL, to prove the gate can fail")
+                    help="no CUDA graphs: the graph inventory cannot pass, but the region timer "
+                         "can. Regions exist only in eager execution, so this is the mode that "
+                         "produces a per-module device-time ledger.")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -388,6 +432,12 @@ def main() -> int:
     env["GFX906_HIP_TRACE_GRAPHS"] = "1"
     env["GFX906_HIP_TRACE_EVERYSEC"] = "0"      # topology run: no host-time census wanted
     env["VLLM_GFX906_TRITON_MAP"] = "1"
+    if args.enforce_eager:
+        # Regions are bracketed in Python, so a captured graph replays without them; eager mode is
+        # the only mode where the region timer has anything to say. Boot warmup runs real forwards,
+        # so samples arrive without serving a single request.
+        env["VLLM_GFX906_REGION_TIMER"] = "1"
+        env["VLLM_GFX906_REGION_EVERY"] = str(args.region_every)
     # APPEND. ~/vllm-native-env.sh preloads the NCCL shim that libtorch_hip resolves
     # ncclCommResume from; replacing LD_PRELOAD makes torch fail to import and the run looks
     # like a broken probe instead of a broken command line.
@@ -418,12 +468,57 @@ def main() -> int:
           f"{args.deadline:.0f}s", flush=True)
 
     captured: list[dict] = []
-    reason = "deadline expired with no capture"
+    reason = "deadline expired with nothing recorded"
+    t_ready = None
+    drove = 0
+    FAILURE = ("EngineCore initialization failed", "EngineCore failed",
+               "WorkerProc initialization failed", "Traceback (most recent call last)")
     try:
         while time.time() - t0 < args.deadline:
             if proc.poll() is not None:
                 reason = f"server exited early rc={proc.returncode} (see probe_server.log)"
                 break
+            try:
+                ltxt = (out / "probe_server.log").read_text(errors="replace")
+            except OSError:
+                ltxt = ""
+            if t_ready is None and ("Application startup complete" in ltxt
+                                    or "Starting vLLM server" in ltxt):
+                t_ready = time.time()
+                print(f"[probe] server ready at {t_ready - t0:.0f}s "
+                      f"(deadline was {args.deadline:.0f}s)", flush=True)
+            if args.enforce_eager:
+                # A real ledger means a region line with a NON-ZERO sample count. Matching on
+                # "region-timer" alone passed a run that measured nothing, because the
+                # hooks-installed banner and the `regions=0` exit report both contain it.
+                if re.search(r"region=\S+ n=[1-9][0-9]* ", ltxt):
+                    reason = "region timer produced a ledger"
+                    captured = [{"kernel_nodes": "0", "nodes": "n/a",
+                                 "distinct_kernels": "n/a", "via": "eager"}]
+                    break
+                if t_ready is not None and drove == 0:
+                    # The server answers /v1/completions a moment after "startup complete", so the
+                    # first attempts can fail; retry quietly and report only real progress. The
+                    # first version logged "drove 0" once per poll for minutes, which buried every
+                    # line worth reading in the output.
+                    drove = drive_work(args.port, args.requests)
+                    if drove:
+                        print(f"[probe] drove {drove} completion request(s) so regions have work "
+                              f"to time", flush=True)
+                    continue
+                if any(sig in ltxt for sig in FAILURE):
+                    reason = "server reported a boot failure"
+                    break
+                # Bounded post-ready wait. The deadline is a CAP on a hung boot, not the expected
+                # runtime: every one of the first four eager runs consumed the entire deadline
+                # because the loop had no other exit, which made a timeout indistinguishable from
+                # a result and hid the fact that nothing was ever measured.
+                if t_ready is not None and time.time() - t_ready > args.ready_grace:
+                    reason = (f"ready {time.time() - t_ready:.0f}s ago with no ledger "
+                              f"(drove {drove} requests)")
+                    break
+                time.sleep(3)
+                continue
             graphs = graph_records(trace_glob)
             # A log line saying capture finished is evidence, not decoration: if the shim ever
             # stops binding, the probe must report "no inventory" rather than "no capture",
@@ -434,6 +529,12 @@ def main() -> int:
                 reason = (f"captured {len(big)} graph(s), max kernel_nodes="
                           f"{max(int(g['kernel_nodes']) for g in big)}")
                 break
+            if any(sig in ltxt for sig in FAILURE):
+                reason = "server reported a boot failure"
+                break
+            if t_ready is not None and time.time() - t_ready > args.ready_grace:
+                reason = ("ready {:.0f}s ago with no inventory".format(time.time() - t_ready))
+                break
             time.sleep(5)
     except KeyboardInterrupt:
         reason = "interrupted"
@@ -443,6 +544,30 @@ def main() -> int:
 
     graphs = graph_records(trace_glob)
     print(f"\n[probe] {reason}", flush=True)
+    if args.enforce_eager:
+        try:
+            ltxt = (out / "probe_server.log").read_text(errors="replace")
+        except OSError:
+            ltxt = ""
+        blocks = [ln for ln in ltxt.splitlines()
+                  if re.search(r"region=\S+ n=[0-9]+ med_ms=", ln)
+                  or "region-timer] reason=" in ln or "region_med_sum_ms" in ln
+                  or "hooks installed" in ln]
+        print(f"[probe] region-timer lines: {len(blocks)}", flush=True)
+        for ln in blocks[-24:]:
+            print("   " + ln.strip()[:118], flush=True)
+        measured = [ln for ln in blocks if re.search(r"region=\S+ n=[1-9][0-9]* med_ms=", ln)]
+        if not measured:
+            print("\nCAPTURE-PROBE: FAIL (eager) -- no region ledger. Read the report line: "
+                  "begun=0 means the hooks never fired (model runs through a traced/compiled path, "
+                  "or the hooked names are not on it); begun>0 with regions=0 means samples were "
+                  "taken and not collected. This probe passes --compilation-config mode=0 for "
+                  "exactly that reason.", flush=True)
+            return 1
+        print("\nCAPTURE-PROBE: PASS (eager region ledger)", flush=True)
+        h = health()
+        print(f"[probe] llama-server health after run: {h} (must be 200)", flush=True)
+        return 0 if h == 200 else 1
     print(f"[probe] graph records in traces: {len(graphs)}; elapsed {time.time()-t0:.0f}s",
           flush=True)
     for g in graphs[:8]:

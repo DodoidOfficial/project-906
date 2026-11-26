@@ -108,7 +108,16 @@ static void dump_census(void) {
 
 
 static int graphs_on = -1;
-static char out_path[4096];   /* set in init(); declared here because init() is above */
+static char out_path[4096];
+
+/* Segment timer lives further down; declared here because init() reads its env and the
+ * instantiate wrappers call into it. */
+static int seg_on;
+static int seg_every;
+static int seg_min_nodes;
+static double seg_tol;
+static hipGraphExec_t seg_instrument(hipGraph_t g, size_t n_kern);
+static void seg_maybe_start_sampler(void);   /* set in init(); declared here because init() is above */
 
 static long long now_ns(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -240,6 +249,14 @@ static void init(void) {
     census_on = cz && cz[0] == '1';
     const char *gi = getenv("GFX906_HIP_TRACE_GRAPHS");
     graphs_on = (gi && gi[0] == '1') ? 1 : 0;
+    const char *sg = getenv("GFX906_HIP_TRACE_SEG");
+    seg_on = (sg && sg[0] == '1') ? 1 : 0;
+    const char *se = getenv("GFX906_HIP_TRACE_SEG_EVERY");
+    if (se) { int v = atoi(se); if (v > 0) seg_every = v; }
+    const char *sm = getenv("GFX906_HIP_TRACE_SEG_MIN");
+    if (sm) { int v = atoi(sm); if (v > 0) seg_min_nodes = v; }
+    const char *st = getenv("GFX906_HIP_TRACE_SEG_TOL");
+    if (st) { double v = atof(st); if (v > 0 && v < 1) seg_tol = v; }
     const char *es = getenv("GFX906_HIP_TRACE_EVERYSEC");
     report_every_sec = es ? atol(es) : 30;
     if (report_every_sec > 0 && out) {
@@ -269,6 +286,18 @@ static void after_launch(void) {
         init();
 
 WRAP(hipError_t, hipGraphLaunch, (hipGraphExec_t g, hipStream_t st), HIP_ERROR_NOT_INITIALIZED)
+    /* Which exec handle is actually being replayed? This is what proved the segmenter's clone was
+     * NOT the graph torch replays: the sampler reported hipErrorInvalidHandle on every event
+     * ("never recorded"), which is only explainable by our instrumented copy sitting unused. A
+     * timing instrument that instruments a graph nobody runs produces silence, and silence reads
+     * as "no data available" rather than "wrong handle". */
+    static void *seen[8]; static int n_seen = 0;
+    if (getenv("GFX906_HIP_TRACE_GRAPHS_DEBUG")) {
+        int fresh = 1;
+        for (int i = 0; i < n_seen; i++) if (seen[i] == (void *)g) { fresh = 0; break; }
+        if (fresh && n_seen < 8) { seen[n_seen++] = (void *)g;
+            fprintf(stderr, "[hip-trace] graph launch handle=%p\n", (void *)g); }
+    }
     long long t0 = now_ns();
     hipError_t rc = real_hipGraphLaunch(g, st);
     note(CAT_GRAPH_LAUNCH, now_ns() - t0); return rc;
@@ -397,6 +426,321 @@ WRAP(hipError_t, hipModuleGetFunction,
     return rc;
 }
 
+/* ---------------------------------------------------------------------------
+ * Segmented in-graph timing: per-segment DEVICE durations for a captured graph.
+ *
+ * Why this exists. Every timing this box has produced sits at one of two extremes:
+ * whole-step elapsed (the step timer's span=, which knows nothing about kernels) or isolated
+ * offline kernel microbenchmarks (which know nothing about the real step). There has never been
+ * a measurement in between, which is the actual reason ~42 ms of a 62.2 ms span is unattributed:
+ * not hidden work, but a two-point ruler. rocprofv3 writes zero files here
+ * (FINDINGS-rocprofv3-silence.md), so the profiler route that would supply this is closed.
+ *
+ * The trick needs no edge surgery. hipGraphAddEventRecordNode(E, g, &node, 1, ev) ADDS a leaf
+ * that depends on `node`; the event is recorded once `node` completes. (hipGraphRemoveEdges and
+ * hipGraphAddEdges are NOT exported by this ROCm -- nm counts 3 of 5 -- so inserting *into* the
+ * spine is impossible anyway; as a leaf we also leave the spine's scheduling untouched, which is
+ * better for measurement than being clever.) A root event node with 0 dependencies records at
+ * graph start, and one depending on the last spine node records at graph end, so
+ *
+ *     segment k  = elapsed(ev[k], ev[k+1])      total = elapsed(ev[0], ev_end)
+ *
+ * We clone the graph, instrument the clone, instantiate the clone, and hand THAT exec handle
+ * back to torch. Python never learns; the engine replays an instrumented copy of its own step.
+ *
+ * Trust is enforced, not assumed: sum(segments) must reproduce total within --seg-tol or the
+ * sampler writes a REFUSED line instead of numbers. An event chain that silently lost a branch
+ * would otherwise produce a confident attribution summing to the wrong total, and that is the
+ * exact failure this file has been rewritten three times to avoid.
+ * ------------------------------------------------------------------------- */
+#define SEG_MAX 96              /* event pairs per instrumented graph */
+#define SEG_GRAPH_MAX 12        /* instrumented graphs per process */
+#define SEG_NODES_MAX 8192
+
+typedef struct {
+    hipGraphExec_t exec;
+    hipEvent_t ev[SEG_MAX];
+    int ev_nodes[SEG_MAX];      /* spine index where each event hangs */
+    int n_ev;
+    int spine_nodes;
+    int kernel_nodes;
+    long samples;
+    int gid;
+} seg_graph_t;
+
+static seg_graph_t seg_graphs[SEG_GRAPH_MAX];
+static int seg_n_graphs = 0;
+static int seg_on = -1;
+static int seg_every = 16;
+static int seg_min_nodes = 32;
+static double seg_tol = 0.10;
+static long seg_skipped_nonlinear = 0;
+static long seg_skipped_small = 0;
+static long seg_failed = 0;
+
+typedef hipError_t (*fn_graph_clone_t)(hipGraph_t * out, hipGraph_t in);
+typedef hipError_t (*fn_graph_get_edges_t)(hipGraph_t g, hipGraphNode_t * from,
+                                           hipGraphNode_t * to, size_t * num);
+typedef hipError_t (*fn_add_event_rec_t)(hipGraphNode_t * node, hipGraph_t g,
+                                         const hipGraphNode_t * deps, size_t ndeps,
+                                         hipEvent_t ev);
+typedef hipError_t (*fn_graph_instantiate_t)(hipGraphExec_t * pe, hipGraph_t g,
+                                             unsigned long long flags);
+typedef hipError_t (*fn_event_create_t)(hipEvent_t * ev, unsigned int flags);
+typedef hipError_t (*fn_event_elapsed_t)(float * ms, hipEvent_t start, hipEvent_t stop);
+typedef hipError_t (*fn_graph_destroy_t)(hipGraph_t g);
+
+static fn_graph_clone_t r_clone;
+static fn_graph_get_edges_t r_get_edges;
+static fn_add_event_rec_t r_add_ev;
+static fn_graph_instantiate_t r_inst;
+static fn_event_create_t r_ev_create;
+static fn_event_elapsed_t r_ev_elapsed;
+static fn_graph_destroy_t r_graph_destroy;
+
+static void seg_resolve(void) {
+    if (!r_clone) r_clone = (fn_graph_clone_t)dlsym(RTLD_DEFAULT, "hipGraphClone");
+    if (!r_get_edges)
+        r_get_edges = (fn_graph_get_edges_t)dlsym(RTLD_DEFAULT, "hipGraphGetEdges");
+    if (!r_add_ev)
+        r_add_ev = (fn_add_event_rec_t)dlsym(RTLD_DEFAULT, "hipGraphAddEventRecordNode");
+    if (!r_inst)
+        r_inst = (fn_graph_instantiate_t)dlsym(RTLD_DEFAULT, "hipGraphInstantiateWithFlags");
+    if (!r_ev_create)
+        r_ev_create = (fn_event_create_t)dlsym(RTLD_DEFAULT, "hipEventCreateWithFlags");
+    if (!r_ev_elapsed) r_ev_elapsed = (fn_event_elapsed_t)dlsym(RTLD_DEFAULT, "hipEventElapsedTime");
+    if (!r_graph_destroy)
+        r_graph_destroy = (fn_graph_destroy_t)dlsym(RTLD_DEFAULT, "hipGraphDestroy");
+}
+
+/* Order the spine, and PROVE it is a spine. Returns the node count, or 0 to refuse.
+ *
+ * The property that matters is a UNIQUE topological order: if at every step of a Kahn traversal
+ * exactly one node is ready, then every node is comparable with every other, and an event pair
+ * straddling a cut has an unambiguous meaning. If two nodes are ever ready, the graph has real
+ * concurrency and a "segment" between two incomparable nodes would be timed against whatever the
+ * runtime happened to schedule -- so we refuse and say so rather than produce a number.
+ *
+ * Uniqueness is deliberately NOT tested as `edges == nodes - 1`. A chain captured by PyTorch
+ * carries transitive edges on top of the immediate ones (a 40-kernel chain reports more than 39
+ * edges), and demanding n-1 rejected exactly the linear graphs this instrument exists to measure.
+ * A chain plus shortcuts still has one legal order; Kahn finds it.
+ */
+#define SEG_EDGES_MAX 65536
+static hipGraphNode_t seg_from[SEG_EDGES_MAX], seg_to[SEG_EDGES_MAX];
+static int seg_head[SEG_NODES_MAX], seg_next[SEG_EDGES_MAX], seg_eidx[SEG_EDGES_MAX];
+static int seg_indeg[SEG_NODES_MAX];
+static hipGraphNode_t seg_sortbuf[SEG_NODES_MAX];
+
+static int seg_find(hipGraphNode_t * sorted, size_t n, hipGraphNode_t x) {
+    size_t lo = 0, hi = n;
+    while (lo < hi) {
+        size_t mid = (lo + hi) / 2;
+        if (sorted[mid] < x) lo = mid + 1; else if (sorted[mid] > x) hi = mid; else return (int)mid;
+    }
+    return -1;
+}
+
+static size_t seg_order(hipGraph_t g, hipGraphNode_t * nodes, size_t n,
+                        hipGraphNode_t * order) {
+    if (!r_get_edges || n > SEG_NODES_MAX) return 0;
+    size_t m = 0;
+    if (r_get_edges(g, NULL, NULL, &m) != hipSuccess || m == 0) return 0;
+    if (m > SEG_EDGES_MAX) return 0;
+    size_t m2 = m;
+    if (r_get_edges(g, seg_from, seg_to, &m2) != hipSuccess || m2 != m) return 0;
+
+    /* pointer-sorted index so edge endpoints map to nodes in O(log n) instead of O(n) */
+    memcpy(seg_sortbuf, nodes, n * sizeof(hipGraphNode_t));
+    for (size_t i = 1; i < n; i++) {                    /* insertion sort is fine at these n, */
+        hipGraphNode_t k = seg_sortbuf[i];               /* but a qsort comparator on pointers */
+        size_t j = i;                                    /* would be the cleaner choice if n */
+        while (j > 0 && seg_sortbuf[j - 1] > k) {        /* ever got large enough to matter */
+            seg_sortbuf[j] = seg_sortbuf[j - 1];
+            j--;
+        }
+        seg_sortbuf[j] = k;
+    }
+    for (size_t i = 0; i < n; i++) seg_head[i] = -1;
+    for (size_t i = 0; i < n; i++) seg_indeg[i] = 0;
+    for (size_t e = 0; e < m2; e++) {
+        int a = seg_find(seg_sortbuf, n, seg_from[e]);
+        int b = seg_find(seg_sortbuf, n, seg_to[e]);
+        if (a < 0 || b < 0) return 0;                    /* edge to a node we never enumerated */
+        seg_eidx[e] = b;
+        seg_next[e] = seg_head[a];
+        seg_head[a] = (int)e;
+        seg_indeg[b]++;
+    }
+    /* Kahn, with uniqueness enforced at every step */
+    size_t k = 0;
+    int ready = -1, nready = 0;
+    for (size_t i = 0; i < n; i++) if (seg_indeg[i] == 0) { ready = (int)i; nready++; }
+    if (nready != 1) return 0;
+    static char done[SEG_NODES_MAX];
+    for (size_t i = 0; i < n; i++) done[i] = 0;
+    while (k < n) {
+        if (nready != 1) return 0;                       /* concurrency: refuse */
+        int cur = ready;
+        order[k++] = nodes[cur];
+        done[cur] = 1;
+        ready = -1; nready = 0;
+        for (int e = seg_head[cur]; e >= 0; e = seg_next[e]) {
+            int b = seg_eidx[e];
+            if (--seg_indeg[b] == 0) { ready = b; nready++; }
+        }
+    }
+    return (k == n) ? k : 0;
+}
+
+/* Returns an instrumented exec handle, or NULL to leave the original in place. */
+static hipGraphExec_t seg_instrument(hipGraph_t g, size_t n_kern) {
+    int dbg = getenv("GFX906_HIP_TRACE_GRAPHS_DEBUG") != NULL;
+    seg_resolve();
+    if (dbg)
+        fprintf(stderr, "[hip-trace] seg: entry on=%d clone=%p addev=%p inst=%p evcreate=%p "
+                "n_kern=%zu min=%d\n", seg_on, (void *)r_clone, (void *)r_add_ev,
+                (void *)r_inst, (void *)r_ev_create, n_kern, seg_min_nodes);
+    if (seg_on != 1 || !r_clone || !r_add_ev || !r_inst || !r_ev_create) return NULL;
+    if (seg_n_graphs >= SEG_GRAPH_MAX) return NULL;
+    if (n_kern < (size_t)seg_min_nodes) { seg_skipped_small++; return NULL; }
+    hipGraph_t cl = NULL;
+    if (r_clone(&cl, g) != hipSuccess || !cl) { seg_failed++; return NULL; }
+    size_t n = 0;
+    if (!r_get_nodes || r_get_nodes(cl, NULL, &n) != hipSuccess || n == 0 ||
+        n > SEG_NODES_MAX) { if (r_graph_destroy) r_graph_destroy(cl); return NULL; }
+    static hipGraphNode_t nodes[SEG_NODES_MAX], order[SEG_NODES_MAX];
+    size_t got = n;
+    if (r_get_nodes(cl, nodes, &got) != hipSuccess || got != n) {
+        if (r_graph_destroy) r_graph_destroy(cl); return NULL;
+    }
+    size_t spine = seg_order(cl, nodes, n, order);
+    if (dbg) fprintf(stderr, "[hip-trace] seg: nodes=%zu spine=%zu\n", n, spine);
+    if (spine == 0) { seg_skipped_nonlinear++;
+        if (dbg) fprintf(stderr, "[hip-trace] seg: REFUSED non-linear spine (edges != n-1,"
+                       " or multiple roots/leaves)\n");
+        if (r_graph_destroy) r_graph_destroy(cl); return NULL; }
+
+    seg_graph_t * sg = &seg_graphs[seg_n_graphs];
+    memset(sg, 0, sizeof(*sg));
+    sg->gid = seg_n_graphs;
+    sg->spine_nodes = (int)spine;
+    sg->kernel_nodes = (int)n_kern;
+    /* ev[0] hangs on nothing: it records as the graph starts. */
+    int e = 0;
+    hipGraphNode_t root_after = NULL;      /* node the previous event hung on */
+    for (size_t i = 0; i < spine && e < SEG_MAX - 1; i++) {
+        int is_cut = (i == 0) || ((i % (size_t)seg_every) == 0);
+        if (!is_cut) continue;
+        if (r_ev_create(&sg->ev[e], 0) != hipSuccess) { seg_failed++; goto fail; }
+        hipGraphNode_t en = NULL;
+        const hipGraphNode_t * deps = (i == 0) ? NULL : &order[i - 1];
+        size_t nd = (i == 0) ? 0 : 1;
+        if (r_add_ev(&en, cl, deps, nd, sg->ev[e]) != hipSuccess || !en) {
+            seg_failed++; goto fail;
+        }
+        sg->ev_nodes[e] = (int)i;
+        root_after = order[i - 1 > 0 ? i - 1 : 0];
+        e++;
+    }
+    /* final event hangs on the last spine node so elapsed(ev[0], ev_last] is the whole graph */
+    if (e < SEG_MAX) {
+        if (r_ev_create(&sg->ev[e], 0) != hipSuccess) { seg_failed++; goto fail; }
+        hipGraphNode_t en = NULL;
+        if (r_add_ev(&en, cl, &order[spine - 1], 1, sg->ev[e]) != hipSuccess) {
+            seg_failed++; goto fail;
+        }
+        sg->ev_nodes[e] = (int)spine;
+        e++;
+    }
+    sg->n_ev = e;
+    (void)root_after;
+    hipError_t irc = r_inst(&sg->exec, cl, 0);
+    if (dbg) fprintf(stderr, "[hip-trace] seg: n_ev=%d instantiate rc=%d\n", e, (int)irc);
+    if (irc != hipSuccess || !sg->exec) { seg_failed++; goto fail; }
+    if (r_graph_destroy) r_graph_destroy(cl);
+    seg_n_graphs++;
+    if (dbg) fprintf(stderr, "[hip-trace] seg: instrumented exec=%p (replaces %p)\n",
+                     (void *)sg->exec, (void *)g);
+    return sg->exec;
+fail:
+    if (r_graph_destroy) r_graph_destroy(cl);
+    return NULL;
+}
+
+/* Sampler: read the last completed replay's segment times. Events hold the time of their most
+ * recent record, so a slow poll gives a sample distribution over real replays rather than one
+ * lucky measurement. Runs every few seconds, never on the launch path. */
+static void *seg_sampler(void *arg) {
+    (void)arg;
+    int dbg = getenv("GFX906_HIP_TRACE_GRAPHS_DEBUG") != NULL;
+    if (dbg)
+        fprintf(stderr, "[hip-trace] seg: sampler start out_path=%s elapsed=%p\n",
+                out_path[0] ? out_path : "<unset>", (void *)r_ev_elapsed);
+    if (!out_path[0] || !r_ev_elapsed) return NULL;
+    for (;;) {
+        usleep(2000000);
+        if (dbg) fprintf(stderr, "[hip-trace] seg: tick graphs=%d\n", seg_n_graphs);
+        if (seg_n_graphs == 0) continue;
+        static char buf[1 << 16];
+        size_t used = 0;
+        for (int gi = 0; gi < seg_n_graphs; gi++) {
+            seg_graph_t * sg = &seg_graphs[gi];
+            if (sg->n_ev < 2) continue;
+            float tot = -1.f;
+            hipError_t trc = r_ev_elapsed(&tot, sg->ev[0], sg->ev[sg->n_ev - 1]);
+            if (dbg)
+                fprintf(stderr, "[hip-trace] seg: gid=%d total rc=%d tot=%.4f ms n_ev=%d\n",
+                        gi, (int)trc, tot, sg->n_ev);
+            if (trc != hipSuccess || tot <= 0) continue;   /* never replayed yet */
+            double sum = 0.0;
+            float seg_ms[SEG_MAX];
+            int ns = sg->n_ev - 1;
+            int ok = 1;
+            for (int i = 0; i < ns; i++) {
+                float ms = -1.f;
+                if (r_ev_elapsed(&ms, sg->ev[i], sg->ev[i + 1]) != hipSuccess || ms < 0) {
+                    ok = 0; break;
+                }
+                seg_ms[i] = ms;
+                sum += ms;
+            }
+            if (!ok) continue;
+            double ratio = (sum / (double)tot);
+            sg->samples++;
+            used += (size_t)snprintf(buf + used, sizeof(buf) - used,
+                                     "# seggraph gid=%d samples=%ld spine=%d kernel_nodes=%d "
+                                     "segments=%d total_us=%.1f sum_us=%.1f ratio=%.3f%s\n",
+                                     sg->gid, sg->samples, sg->spine_nodes, sg->kernel_nodes,
+                                     ns, tot * 1000.0, sum * 1000.0, ratio,
+                                     (ratio < 1.0 - seg_tol || ratio > 1.0 + seg_tol)
+                                         ? " REFUSED(out-of-tolerance)" : "");
+            if (ratio >= 1.0 - seg_tol && ratio <= 1.0 + seg_tol) {
+                for (int i = 0; i < ns && used < sizeof(buf) - 200; i++)
+                    used += (size_t)snprintf(buf + used, sizeof(buf) - used,
+                                             "# seg gid=%d idx=%d after_node=%d us=%.1f\n",
+                                             sg->gid, i, sg->ev_nodes[i + 1],
+                                             seg_ms[i] * 1000.0);
+            }
+        }
+        if (used) {
+            int fd = open(out_path, O_WRONLY | O_APPEND);
+            if (fd >= 0) { ssize_t w = write(fd, buf, used); (void)w; close(fd); }
+        }
+    }
+    return NULL;
+}
+
+static void seg_maybe_start_sampler(void) {
+    static int started = 0;
+    if (started || seg_on != 1) return;
+    started = 1;
+    pthread_t th;
+    if (pthread_create(&th, NULL, seg_sampler, NULL) == 0) pthread_detach(th);
+}
+
+static int g_last_kernel_nodes = 0;   /* set by graph_inventory; consumed by seg_instrument */
+
 static void graph_inventory(hipGraph_t graph, const char *via) {
     if (getenv("GFX906_HIP_TRACE_GRAPHS_DEBUG"))
         fprintf(stderr, "[hip-trace] inventory: entry graphs_on=%d graph=%p via=%s\n",
@@ -513,6 +857,7 @@ static void graph_inventory(hipGraph_t graph, const char *via) {
     for (int j = 0; j < nd && used + 224 < need; j++)
         used += (size_t)snprintf(buf + used, need - used, "# kernel %ld %s\n",
                                  counts[j], names[j]);
+    g_last_kernel_nodes = kern;   /* the segmenter needs the size to decide if it is worth it */
     if (out_path[0]) {
         /* O_APPEND write to the fd, not fprintf to the FILE*: the append flag makes the
          * kernel pick the end-of-file offset atomically, which is the only guarantee that
@@ -538,21 +883,42 @@ WRAP(hipError_t, hipGraphInstantiate,
      (hipGraphExec_t * pe, hipGraph_t g, hipGraphNode_t * errnode, char * logbuf,
       size_t buflen), HIP_ERROR_NOT_INITIALIZED)
     hipError_t rc = real_hipGraphInstantiate(pe, g, errnode, logbuf, buflen);
-    if (rc == hipSuccess) { graph_inventory(g, "instantiate"); mod_sym_dump(); }
+    if (rc == hipSuccess) { graph_inventory(g, "instantiate"); mod_sym_dump();
+      /* Instrument AFTER the inventory so g_last_kernel_nodes describes this graph.
+       * On success we hand the caller the instrumented clone instead of what the real
+       * instantiate built: torch then replays our copy and never knows. If any step of
+       * the surgery fails we leave the original handle in place -- a run without segment
+       * timings is a run that still works. */
+      hipGraphExec_t seg_exec = seg_instrument(g, (size_t)g_last_kernel_nodes);
+      if (seg_exec && pe) { *pe = seg_exec; seg_maybe_start_sampler(); } }
     return rc;
 }
 WRAP(hipError_t, hipGraphInstantiateWithParams,
      (hipGraphExec_t * pe, hipGraph_t g, hipGraphInstantiateParams * params),
      HIP_ERROR_NOT_INITIALIZED)
     hipError_t rc = real_hipGraphInstantiateWithParams(pe, g, params);
-    if (rc == hipSuccess) { graph_inventory(g, "instantiate_with_params"); mod_sym_dump(); }
+    if (rc == hipSuccess) { graph_inventory(g, "instantiate_with_params"); mod_sym_dump();
+      /* Instrument AFTER the inventory so g_last_kernel_nodes describes this graph.
+       * On success we hand the caller the instrumented clone instead of what the real
+       * instantiate built: torch then replays our copy and never knows. If any step of
+       * the surgery fails we leave the original handle in place -- a run without segment
+       * timings is a run that still works. */
+      hipGraphExec_t seg_exec = seg_instrument(g, (size_t)g_last_kernel_nodes);
+      if (seg_exec && pe) { *pe = seg_exec; seg_maybe_start_sampler(); } }
     return rc;
 }
 WRAP(hipError_t, hipGraphInstantiateWithFlags,
      (hipGraphExec_t * pe, hipGraph_t g, unsigned long long flags),
      HIP_ERROR_NOT_INITIALIZED)
     hipError_t rc = real_hipGraphInstantiateWithFlags(pe, g, flags);
-    if (rc == hipSuccess) { graph_inventory(g, "instantiate_with_flags"); mod_sym_dump(); }
+    if (rc == hipSuccess) { graph_inventory(g, "instantiate_with_flags"); mod_sym_dump();
+      /* Instrument AFTER the inventory so g_last_kernel_nodes describes this graph.
+       * On success we hand the caller the instrumented clone instead of what the real
+       * instantiate built: torch then replays our copy and never knows. If any step of
+       * the surgery fails we leave the original handle in place -- a run without segment
+       * timings is a run that still works. */
+      hipGraphExec_t seg_exec = seg_instrument(g, (size_t)g_last_kernel_nodes);
+      if (seg_exec && pe) { *pe = seg_exec; seg_maybe_start_sampler(); } }
     return rc;
 }
 WRAP(hipError_t, hipStreamSynchronize, (hipStream_t st), HIP_ERROR_NOT_INITIALIZED)
