@@ -379,7 +379,70 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 self.cpu_group, self.rank, self.ranks, lib
             )
 
+
+# ---------------------------------------------------------------------------
+# gfx906 ablation seam `no_rccl`: drop the RCCL-routed all-reduces only.
+#
+# Why this exists when `sparse_noar` already does: the captured-graph inventory showed the all-reduce
+# story is not "custom OR RCCL" per graph. Every captured decode graph contains at least one RCCL
+# collective, and two capture classes contain four with no custom kernel at all. `sparse_noar` only
+# bypassed the CUSTOM pull path, so those RCCL collectives have never been ablated -- and RCCL kernels
+# spin-wait on peers, which is precisely the "100% utilization at 55 W" signature the clock sampler
+# recorded. This arm removes the RCCL-routed calls and leaves the pull path untouched, so a step-time
+# delta is attributable to one named thing instead of to "all reduce".
+#
+# Numerics: skipping a reduction leaves each rank holding a partial sum, so OUTPUT IS WRONG BY
+# DESIGN. This is a timing seam, not a configuration -- it must never be promoted, and any number
+# taken with it active has to say so.
+# ---------------------------------------------------------------------------
+_GFX906_NO_RCCL = {"skip": 0, "pull": 0, "normal": 0}
+
+
+def gfx906_no_rccl_decision(arm_on: bool, accepts_custom: bool) -> str:
+    """Pure decision, so the seam is gateable offline with no process group.
+
+    'skip'   the arm is on and nothing cheaper than RCCL would have taken this collective: drop it
+             (removing both the transfer and the peer spin-wait, which is the point).
+    'pull'   the arm is on but the custom/pull path accepts this payload: leave it alone, measured.
+    'normal' arm off: nothing happens.
+    """
+    if not arm_on:
+        return "normal"
+    return "pull" if accepts_custom else "skip"
+
+
+def gfx906_no_rccl_counts() -> dict:
+    return dict(_GFX906_NO_RCCL)
+
+
     def all_reduce(self, input_):
+        # gfx906 `no_rccl` seam. Placed FIRST because every path below the custom ones ends in a
+        # collective we are trying to remove, and because should_custom_ar() is the same predicate the
+        # real dispatch uses -- deciding with a different predicate would mean measuring something
+        # other than what the shipping path routes.
+        try:
+            from vllm.gfx906_ablate import on as _gfx906_arm_on
+
+            if _gfx906_arm_on("no_rccl"):
+                _ca = self.ca_comm
+                _hostar = getattr(self, "gfx906_hostar", None)
+                _accepts = (_ca is not None and not _ca.disabled
+                            and _ca.should_custom_ar(input_)) or (
+                    _hostar is not None and _hostar.should_use(input_))
+                _d = gfx906_no_rccl_decision(True, _accepts)
+                _GFX906_NO_RCCL[_d] += 1
+                if _d == "skip" and _GFX906_NO_RCCL["skip"] % 2048 == 1:
+                    print(f"[gfx906-ablate] no_rccl: skipped "
+                          f"{_GFX906_NO_RCCL['skip']} RCCL-routed collectives, pull path took "
+                          f"{_GFX906_NO_RCCL['pull']} -- NUMERICS WRONG BY DESIGN, timing only",
+                          flush=True)
+                if _d == "skip":
+                    return input_.clone()
+        except Exception as _e:                                  # never break the real path
+            _GFX906_NO_RCCL["normal"] += 1
+            if _GFX906_NO_RCCL["normal"] == 1:
+                print(f"[gfx906-ablate] no_rccl seam disabled by its own error: {_e!r}",
+                      flush=True)
         hostar = getattr(self, "gfx906_hostar", None)
         if hostar is not None and hostar.should_use(input_):
             return hostar.all_reduce(input_)

@@ -131,6 +131,7 @@ import sys
 import time
 
 ARMS: tuple[str, ...] = (
+    "no_rccl",          # drop the RCCL-routed collectives (NOT the pull path): see cuda_communicator
     "moe_kernels",
     "moe",
     "mlp",
