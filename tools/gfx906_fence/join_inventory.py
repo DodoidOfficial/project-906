@@ -92,6 +92,38 @@ def _add(dst: Counter, key, n: int) -> None:
     dst[key] += n
 
 
+def phase_table(graphs) -> None:
+    """Per capture phase: how many graphs, and which all-reduce they replay.
+
+    A graph is not free to choose at replay time -- this table IS the all-reduce policy for each
+    phase, frozen at capture. `unmarked` means the run predates the marks or the mark never fired;
+    it is printed rather than hidden so an old trace is never read as a phase.
+    """
+    import collections as _c
+    agg = _c.defaultdict(lambda: dict(n=0, nodes=0, pull=0, rccl=0, none=0, sizes=set()))
+    for g in graphs:
+        ph = g.get("phase", "unmarked")
+        k = g["kernels"]
+        a = agg[ph]
+        a["n"] += 1
+        a["nodes"] += sum(k.values())
+        a["sizes"].add(sum(k.values()))
+        has_pull = any("cross_device_reduce" in n for n in k)
+        has_rccl = any("nccl" in n.lower() for n in k)
+        if has_pull:
+            a["pull"] += 1
+        if has_rccl:
+            a["rccl"] += 1
+        if not has_pull and not has_rccl:
+            a["none"] += 1
+    print("\n# per capture phase (the all-reduce shown is what the graph REPLAYS, chosen at capture)")
+    print(f"{'phase':18} {'graphs':>6} {'nodes':>7} {'w/ pull':>8} {'w/ RCCL':>8} {'no AR':>6}  kernel_nodes/graph")
+    for ph in sorted(agg, key=lambda x: -agg[x]["n"]):
+        a = agg[ph]
+        sizes = ",".join(str(x) for x in sorted(a["sizes"])[:6])
+        print(f"{ph:18} {a['n']:6d} {a['nodes']:7d} {a['pull']:8d} {a['rccl']:8d} {a['none']:6d}  {sizes}")
+
+
 def parse(paths):
     """Return (graphs, kernels_by_graph, syms, symmap_headers)."""
     graphs = []                      # list of dicts, one per '# graph' record seen
@@ -100,6 +132,11 @@ def parse(paths):
     sym_headers = []
     cur = None
     pending = None                   # (count, name) awaiting the graph it belongs to
+    # Which capture phase we are inside, per trace file. The all-reduce algorithm is chosen by
+    # Python on the CAPTURE path and frozen into the graph, so "which graphs use the pull two-shot"
+    # is only answerable if a graph knows whether it is target decode, drafter decode or prefill.
+    # The shim cannot say this; vllm's Python side marks it (gfx906_triton_map.mark).
+    phase = "unmarked"
     for path in paths:
         try:
             fh = open(path, errors="replace")
@@ -111,9 +148,14 @@ def parse(paths):
                 if not ln.startswith("# "):
                     continue
                 p = ln.split()
-                if len(p) >= 2 and p[1] == "graph":
+                if len(p) >= 2 and p[1] == "mark":
+                    for tok in p[2:]:
+                        if tok.startswith("phase="):
+                            phase = tok.split("=", 1)[1]
+                elif len(p) >= 2 and p[1] == "graph":
                     d = dict(x.split("=", 1) for x in p[2:] if "=" in x)
                     d["file"] = os.path.basename(path)
+                    d["phase"] = phase
                     d["kernels"] = Counter()
                     graphs.append(d)
                     cur = d
@@ -173,6 +215,7 @@ def main() -> int:
         print("no trace files given", file=sys.stderr)
         return 2
     graphs, syms, headers, libmap = parse(paths)
+    phase_table(graphs)   # always: this is the question the inventory exists to answer
     print(f"traces={len(paths)} graphs={len(graphs)} symbols={len(syms)} "
           f"symmap_writes={len(headers)}")
     if not graphs:

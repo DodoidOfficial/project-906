@@ -108,6 +108,13 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
 
     def capture(self) -> None:
         logger.info("Capturing model for speculator...")
+        # Inventory marker: without it, a captured graph cannot be attributed to a phase, and the
+        # all-reduce path is decided at capture time (see vllm/gfx906_triton_map.mark).
+        try:
+            from vllm.gfx906_triton_map import mark as _mark
+            _mark("phase=speculator")
+        except Exception:
+            pass
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
         self.last_token_indices.zero_()
@@ -126,6 +133,11 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
 
         self.on_prefill_begin(self.max_num_reqs)
+        try:
+            from vllm.gfx906_triton_map import mark as _mark
+            _mark("phase=spec_prefill")
+        except Exception:
+            pass
         self.prefill_cudagraph_manager.capture(
             self._prefill,
             self.model_state,
@@ -148,6 +160,11 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             if self.supports_decode_metadata_update
             else self._generate_draft
         )
+        try:
+            from vllm.gfx906_triton_map import mark as _mark
+            _mark("phase=spec_decode")
+        except Exception:
+            pass
         self.decode_cudagraph_manager.capture(
             decode_fn,
             self.model_state,

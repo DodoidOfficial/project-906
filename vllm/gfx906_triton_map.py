@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import sys
 import threading
 
 _lock = threading.Lock()
@@ -186,6 +187,60 @@ def bootstrap_if_enabled() -> bool:
         return bootstrap()
     except Exception:                               # pragma: no cover - defensive
         return False
+
+
+def mark(text: str) -> None:
+    """Write one ``# mark ...`` line into the HIP trace, from Python.
+
+    Why this exists: the shim can enumerate and name every captured graph, but it cannot say WHICH
+    capture phase a graph belongs to. That matters because the all-reduce algorithm is chosen by
+    Python on the capture path and then frozen into the graph -- so "which graphs use the pull
+    two-shot" is only answerable if the inventory knows whether a graph is a target-model decode, a
+    drafter decode, or a prefill. vLLM logs those phases to its own log with no correlation to the
+    trace, and trace records carry no timestamps.
+
+    Gated on the trace path, NOT on the symbol map being enabled: marks are for whoever reads the
+    inventory, and tracing can be on with the map off. Never raises -- a marker that can break the
+    engine is a marker that will not be installed.
+    """
+    try:
+        target = _trace_path()
+        if not target:
+            return
+        line = f"# mark pid={os.getpid()} {text}\n".encode()
+        _append_line(target, line)
+    except Exception as exc:
+        # Never raise into the engine, and never fail quietly: the first version of this function
+        # swallowed FileNotFoundError because the trace DIRECTORY did not exist, so every mark was
+        # dropped and the inventory read as if marks had never been asked for.
+        global _mark_warned
+        if not _mark_warned:
+            _mark_warned = True
+            print(f"[gfx906-triton-map] mark() failed (once): {exc!r} target={target!r}",
+                  file=sys.stderr, flush=True)
+
+
+_mark_warned = False
+
+
+def _append_line(target: str, line: bytes) -> None:
+    """One O_APPEND write, creating the parent directory if needed.
+
+    O_APPEND matters: the shim writes graph records to the same file with the same flag, and a
+    non-appending writer truncates everything the shim already recorded -- a bug that once made the
+    inventory look like the shim had produced nothing at all.
+    """
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    except FileNotFoundError:
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, line)
+    finally:
+        os.close(fd)
 
 
 def symbol_map() -> dict[int, str]:

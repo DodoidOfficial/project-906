@@ -929,6 +929,15 @@ class Worker(WorkerBase):
         try:
             from vllm.gfx906_region_timer import install_module_hooks_if_enabled
             install_module_hooks_if_enabled(self.model_runner.get_model())
+            # Inventory marker. Anything instantiated after this line and before the speculator's own
+            # mark is a TARGET-model graph; the speculator's prefill/decode marks then separate its
+            # phases. Needed because the all-reduce path is chosen by Python at capture time and
+            # frozen, so the inventory must know which runner a graph belongs to.
+            try:
+                from vllm.gfx906_triton_map import mark as _gfx906_mark
+                _gfx906_mark("phase=target_capture")
+            except Exception:
+                pass
         except Exception:                       # an instrument never breaks a boot
             pass
 
