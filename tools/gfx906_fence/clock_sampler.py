@@ -83,6 +83,11 @@ def parse_smi(blob: str) -> dict[int, dict]:
                     g["pcie"] = str(v)
                 elif kl.startswith("gpu use"):
                     g["use"] = _mhz(str(v))          # same parser: first integer
+                elif "graphics power" in kl:
+                    # Both `average graphics power` and `current graphics power` can appear.
+                    # setdefault keeps the first one per sample so a per-card median stays
+                    # comparable sample to sample instead of alternating between two metrics.
+                    g.setdefault("power", _mhz(str(v)))
                 elif "performance level" in kl:
                     g["perf"] = str(v)
     return out
@@ -91,7 +96,13 @@ def parse_smi(blob: str) -> dict[int, dict]:
 def read_smi(timeout: float = 10.0) -> dict[int, dict]:
     """One rocm-smi read. Never raises: a failed sample is a gap in the CSV, not a dead run."""
     blobs = []
-    for args in (["--showclocks", "--showuse", "--showperflevel", "--json"],):
+    # Power is a separate query. It is the column that answers a question clocks cannot: `GPU
+    # use` counts kernel RESIDENCY, so a resident kernel that polls a peer word reads as 100%
+    # busy while drawing a quarter of the power of its six siblings -- which is exactly what the
+    # caller's nvtop showed on 2026-11-25 (55 W and 112 W against ~200 W, all at 100%). Watts
+    # are the only per-card proxy for work that this interface gives without a profiler.
+    for args in (["--showclocks", "--showuse", "--showperflevel", "--json"],
+                 ["--showpower", "--json"]):
         try:
             p = subprocess.run(["rocm-smi", *args], capture_output=True, text=True,
                                timeout=timeout)
@@ -108,15 +119,15 @@ def sample(out: Path, seconds: float, interval: float) -> int:
     with open(out, "w", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["ts", "card", "sclk_mhz", "mclk_mhz", "fclk_mhz", "use_pct",
-                    "perf", "pcie"])
+                    "power_w", "perf", "pcie"])
         while time.monotonic() < t_end:
             t0 = time.time()
             cards = read_smi()
             for idx in sorted(cards):
                 c = cards[idx]
                 w.writerow([f"{t0:.3f}", idx, c.get("sclk", ""), c.get("mclk", ""),
-                            c.get("fclk", ""), c.get("use", ""), c.get("perf", ""),
-                            c.get("pcie", "")])
+                            c.get("fclk", ""), c.get("use", ""), c.get("power", ""),
+                            c.get("perf", ""), c.get("pcie", "")])
             fh.flush()
             n += 1
             time.sleep(max(0.0, interval - (time.time() - t0)))
@@ -128,6 +139,13 @@ def clock_stats(path: Path) -> dict:
     if not path or not path.exists():
         return {"clk_samples": 0, "clk_note": "no clocks.csv (sampler did not run)"}
     sclk_busy, sclk_all, mclk_busy, use, pcie = [], [], [], [], set()
+    # Per-card busy power and mclk, keyed by card. The aggregate numbers cannot answer "is this
+    # dip one card or the whole box?", and on 20261125-2045 the two answers had opposite meanings:
+    # one quiet card would be a rank doing less work, while every card dipping to 800 MHz together
+    # is a global DPM state. The reference arm turned out to be global and uniform (87.1-90.1% of
+    # busy samples at max mclk on all eight), which bounds the whole effect to ~1.5 ms/step.
+    pwr_by_card: dict[int, list[int]] = {}
+    mclk_at_max_by_card: dict[int, list[int]] = {}
     # Link states seen WHILE BUSY, kept separate from the idle set. At idle this box reports a
     # mix of "8.0GT/s x8" (cards 0, 1, 5) and x16 (2, 3, 4, 6, 7), which is equally consistent
     # with an asymmetric mesh and with ordinary per-link power management -- and the two have
@@ -155,6 +173,17 @@ def clock_stats(path: Path) -> dict:
                 sclk_busy.append(s)
                 mclk_busy.append(m)
                 pcie_busy.add(row.get("pcie") or "")
+                try:
+                    card = int(row.get("card") or -1)
+                except ValueError:
+                    card = -1
+                pw = row.get("power_w")
+                if pw not in (None, ""):
+                    try:
+                        pwr_by_card.setdefault(card, []).append(int(float(pw)))
+                    except ValueError:
+                        pass
+                mclk_at_max_by_card.setdefault(card, []).append(m)
     if not sclk_all:
         return {"clk_samples": 0,
                 "clk_note": f"clocks.csv had no readable clock rows (bad={bad_rows})"}
@@ -167,6 +196,41 @@ def clock_stats(path: Path) -> dict:
         "clk_pcie_idle": sorted(p for p in pcie if p)[:3],
         "clk_pcie_busy": sorted(p for p in pcie_busy if p)[:3],
     }
+    # Per-card work proxy. Equal utilisation with unequal watts is the outside view of a step
+    # whose kernels are waiting rather than computing, and it is per-card by nature: an
+    # eight-card average hides exactly the asymmetry worth naming.
+    if pwr_by_card:
+        med = {c: int(statistics.median(v)) for c, v in sorted(pwr_by_card.items())
+               if len(v) >= 5}
+        if len(med) >= 2:
+            hi = max(med.values())
+            out["clk_power_by_card"] = " ".join(f"c{c}:{med[c]}W" for c in sorted(med))[:180]
+            out["clk_power_busy_med"] = int(statistics.median(list(med.values())))
+            out["clk_power_spread_pct"] = round(100.0 * (hi - min(med.values())) / hi, 1)
+            quiet = [c for c in sorted(med) if med[c] < 0.75 * hi]
+            if out["clk_power_spread_pct"] >= 25.0 and quiet:
+                out["clk_power_note"] = (
+                    f"cards {quiet} draw <75% of the loudest card while all report ~100% "
+                    f"utilisation -- resident-but-not-computing (spin) or less work on those "
+                    f"ranks; watts, not util, is what separates them")
+    if mclk_at_max_by_card:
+        per = {}
+        mclk_ceiling = max(max(v) for v in mclk_at_max_by_card.values())
+        for c, vals in mclk_at_max_by_card.items():
+            # Do NOT reuse `mx` here. An earlier draft shadowed the sclk ceiling with this
+            # mclk ceiling, and the sag column and the verdict sentence both printed mclk 1000
+            # as "sclk max" -- turning a healthy run into `sag_pct=-18.0`. A helper that
+            # recomputes a ceiling must get its own name or the outer one silently lies.
+            per[c] = round(100.0 * sum(1 for v in vals if v >= mclk_ceiling * 0.90) / len(vals),
+                           1)
+        if len(per) >= 2:
+            spread = max(per.values()) - min(per.values())
+            out["clk_mclk_at_max_by_card"] = (
+                " ".join(f"c{c}:{per[c]}%" for c in sorted(per))[:180])
+            # Uniform dips are a global DPM state and bounded by the fraction of samples; one
+            # card dipping alone is a rank doing less work. Same aggregate number, opposite
+            # conclusions, which is why this is reported per card.
+            out["clk_dip_uniform"] = int(spread <= 5.0)
     if sclk_busy:
         # Distribution, not minimum. Window 20261125-1955 is the object lesson: 94% of its
         # busy samples were at mclk 1000 (max) and 75% at sclk 1725 (max), and the minimum

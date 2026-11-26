@@ -39,13 +39,20 @@ def _write(tmp_path: Path, rows: list[dict]) -> Path:
     p = tmp_path / "clocks.csv"
     with open(p, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=["ts", "card", "sclk_mhz", "mclk_mhz",
-                                           "fclk_mhz", "use_pct", "perf", "pcie"])
+                                           "fclk_mhz", "use_pct", "power_w", "perf",
+                                           "pcie"])
         w.writeheader()
         for i, r in enumerate(rows):
             r.setdefault("ts", f"179565000{i}.000")
             r.setdefault("card", 0)
             r.setdefault("fclk_mhz", 550)
+            # A row without a clock is not a clock sample: clock_stats drops it as bad, so the
+            # per-card fixtures below (which care only about watts, or only about mclk) would
+            # otherwise produce an empty result and a confusing assertion.
+            r.setdefault("sclk_mhz", 1725)
+            r.setdefault("mclk_mhz", 1000)
             r.setdefault("perf", "auto")
+            r.setdefault("power_w", 200)
             w.writerow(r)
     return p
 
@@ -169,3 +176,57 @@ def test_parser_survives_a_key_change_rather_than_looking_idle():
     assert "sclk" not in got[0], got
     assert cs.parse_smi(["not json"]) == {}
     assert cs.parse_smi([None]) == {}
+
+
+# ------------------------------------------------------- per-card power -----
+
+def test_power_is_parsed_and_the_first_key_wins():
+    """rocm-smi can report average and instantaneous power; mixing them mid-series is worse
+    than picking one, because the per-card median is compared ACROSS cards, not over time."""
+    blob = json.dumps({"card0": {"average graphics power (s):": "(207.0W)",
+                                 "current graphics power (s):": "(12.0W)",
+                                 "GPU use (%)": "100"}})
+    got = cs.parse_smi([blob])
+    assert got[0]["power"] == 207, got
+
+
+def test_a_quiet_card_at_full_utilisation_is_named_not_averaged(tmp_path):
+    """The caller's nvtop, as a statistic: six cards ~200 W, two at 55/112 W, all at 100%.
+
+    Utilisation cannot see this at all -- every card reads 100% -- and an eight-card power
+    average would bury it. This is the outside view of "resident kernel, no memory traffic",
+    which is what two ablations that removed 19.4 ms of device work for 3.5 ms of effect
+    implied from the inside.
+    """
+    rows = [{"use_pct": 100, "power_w": 207, "card": c} for c in range(6) for _ in range(40)]
+    rows += [{"use_pct": 100, "power_w": 55, "card": 6} for _ in range(40)]
+    rows += [{"use_pct": 100, "power_w": 112, "card": 7} for _ in range(40)]
+    got = cs.clock_stats(_write(tmp_path, rows))
+    assert got["clk_power_spread_pct"] == pytest.approx(73.4, abs=1.0), got
+    assert "c6:55W" in got["clk_power_by_card"], got
+    assert "resident-but-not-computing" in got["clk_power_note"], got
+
+
+def test_uniform_power_reports_a_spread_and_no_accusation(tmp_path):
+    rows = [{"use_pct": 100, "power_w": 200 + (c % 3), "card": c} for c in range(8)
+            for _ in range(30)]
+    got = cs.clock_stats(_write(tmp_path, rows))
+    assert got["clk_power_spread_pct"] <= 2.0, got
+    assert "clk_power_note" not in got, got
+
+
+def test_a_global_dpm_dip_and_a_single_quiet_rank_are_told_apart(tmp_path):
+    """Same aggregate mclk number, opposite meanings: 12% of samples at 800 MHz is a global DPM
+    state if all eight cards dip together (20261125-2045's reference arm: 87.1-90.1% at max on
+    every card, which bounds the whole effect near 1.5 ms/step) and a rank doing less work if
+    one card dips alone."""
+    # The dip must be independent of the card index: `i % 8` for BOTH would put every dipped
+    # sample on card 0, which is the non-uniform case, and the test would pass for the wrong
+    # reason while asserting the opposite.
+    uniform = [{"use_pct": 100, "mclk_mhz": (800 if (i // 8) % 8 == 0 else 1000),
+                "card": i % 8} for i in range(8 * 40)]
+    assert cs.clock_stats(_write(tmp_path, uniform))["clk_dip_uniform"] == 1
+    one = [{"use_pct": 100, "mclk_mhz": (350 if c == 3 else 1000), "card": c}
+           for c in range(8) for _ in range(40)]
+    assert cs.clock_stats(_write(tmp_path, one)).get("clk_dip_uniform") == 0, \
+        "one card alone must not read as a global dip"
