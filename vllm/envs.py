@@ -1584,7 +1584,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # partials in a different order, so output differs from splits=1 by ~1.2e-4 at
     # fp16 -- accumulation order, not error. Opt-in until it wins a served A/B.
     "VLLM_GFX906_SPARSE_ATTN_SPLITS": lambda: (
-        os.environ.get("VLLM_GFX906_SPARSE_ATTN_SPLITS", "1")),
+        # Default moved 1 -> auto on window 20261126-1719: paired served A/B, TPOT 174.16 ->
+        # 166.36 ms (-4.5%) with accept_len 1.724 -> 1.749 (+1.45%, inside the +/-2% rule), text
+        # witnesses non-empty on both arms, and an offline fp64-reference witness showing identical
+        # worst-case error to splits=1. Limits recorded in docs/gfx906/FINDINGS-sparse-decode-step-
+        # attribution.md: that window ran at --max-concurrency 3, so it is evidence for multi-stream,
+        # not the c=1 case; the c=1 evidence remains the earlier cross-window -3.5 ms. `auto` is a
+        # selection rule rather than a constant -- it resolves 16 at the served shape and degrades to
+        # 1 when the CU count is unknown or the grid already fills the machine, so an unconfigured box
+        # on an unexpected device still behaves as it did before.
+        os.environ.get("VLLM_GFX906_SPARSE_ATTN_SPLITS", "auto")),
     "VLLM_GFX906_PAGED_MQA_TILED": lambda: (
         os.environ.get("VLLM_GFX906_PAGED_MQA_TILED", "1") == "1"
     ),

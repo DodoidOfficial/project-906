@@ -40,15 +40,21 @@ TOPK = 2048
 
 
 def test_default_is_the_historical_single_split():
-    # Policy: a new path stays off until it wins a served A/B. The env var must default to
-    # "1" and the function must therefore return 1 for the shape that would otherwise pick
-    # 4 -- i.e. an unconfigured box behaves exactly as it did before this existed.
+    """Renamed in place: the default moved 1 -> auto after window 20261126-1719 won a PAIRED served
+    A/B (-4.5% TPOT, accept_len inside +/-2%, witnesses non-empty), so "stays off until it wins a
+    served A/B" is now satisfied and the old assertion would be asserting the superseded policy.
+    What is preserved is the property that mattered: an unconfigured box must not do anything
+    surprising. `auto` is a rule, not a constant -- it picks the measured split for a known device
+    and degrades to 1 when the CU count is unknown."""
     import os
     import vllm.envs as envs
     os.environ.pop("VLLM_GFX906_SPARSE_ATTN_SPLITS", None)
     envs.__dict__.pop("VLLM_GFX906_SPARSE_ATTN_SPLITS", None)
-    assert envs.VLLM_GFX906_SPARSE_ATTN_SPLITS == "1"
-    assert sparse_attn_kv_splits(ROWS_HEADS, TOPK, CU) == 1
+    assert envs.VLLM_GFX906_SPARSE_ATTN_SPLITS == "auto"
+    # Known device: the rule splits rather than serialising.
+    assert sparse_attn_kv_splits(ROWS_HEADS, TOPK, CU) > 1
+    # Unknown device: degrade to the historical behaviour, do not guess.
+    assert sparse_attn_kv_splits(ROWS_HEADS, TOPK, 0) == 1
 
 
 def test_auto_picks_the_real_per_rank_shape_optimum():
