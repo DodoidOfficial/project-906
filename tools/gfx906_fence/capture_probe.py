@@ -177,6 +177,14 @@ def tiny_model(args, out: Path) -> Path:
         # this check does not silently compare against nothing.
         src = have if "num_hidden_layers" in have else have.get("text_config", {})
         mismatch = {k: (src.get(k), v) for k, v in want.items() if src.get(k) != v}
+        # Quantization is part of the SHAPE of the measurement: an unquantized config inventories
+        # fp16 GEMMs and every kernel name in the report is wrong for the served model. A config can
+        # match on layer/expert counts and still be the wrong model, which is precisely how the
+        # published 37k-node inventory was produced.
+        if args.quant and "quantization_config" not in src:
+            mismatch["quantization_config"] = ("ABSENT", "compressed-tensors")
+        elif not args.quant and "quantization_config" in src:
+            mismatch["quantization_config"] = ("PRESENT", "absent")
         if args.real_hidden and src.get("hidden_size") == 256:
             mismatch["hidden_size"] = (src.get("hidden_size"), "real")
         elif not args.real_hidden and src.get("hidden_size") not in (None, 256):
@@ -491,6 +499,10 @@ def main() -> int:
     ap.add_argument("--out", default=str(NATIVE / "capture_probe"))
     ap.add_argument("--index-topk", type=int, default=None,
                     help="DSA sparse-attention fan-out (real checkpoint: 2048)")
+    ap.add_argument("--quant", action="store_true", default=True,
+                    help="keep the checkpoint's quantization_config (default ON: an unquantized "
+                         "capture inventories the wrong GEMM kernels and looks entirely healthy)")
+    ap.add_argument("--no-quant", dest="quant", action="store_false")
     ap.add_argument("--regen-model", action="store_true",
                     help="regenerate tiny/config.json instead of reusing the file on disk. "
                          "Without this, a config change is SILENTLY IGNORED and the run measures "
