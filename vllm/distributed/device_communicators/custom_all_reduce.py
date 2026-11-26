@@ -80,6 +80,55 @@ PULL_2SHOT_MAX_PAYLOAD_BYTES = 128 * 1024
 
 # Mirror of the C++ branch: which pull kernel the env selects.
 PULL_2SHOT_ALGOS = ("2stage_pull",)
+# ---------------------------------------------------------------------------
+# The two-shot ceiling as an arm, not a constant.
+#
+# `PULL_2SHOT_MAX_PAYLOAD_BYTES = 128 KiB` was set because 128 KiB was the largest payload ever
+# MEASURED to win -- a measurement boundary worn as a policy limit. The routing census then found that
+# the two most frequent payloads declined by that limit are 144 KiB and 192 KiB, i.e. the commonest
+# large collectives sit just past the edge of the old data; and bench_ar_ceiling.py measured the crossing
+# point that the constant was standing in for: on TP8 with the serving model resident, the two-shot is
+# 2.75x at 144 KiB, 2.44x at 192 KiB, 2.12x at 256 KiB, 1.71x at 384 KiB and still 1.39x at 512 KiB,
+# numerically exact (maxdiff 0.000) at every size. No loss found below the staging slot.
+#
+# So the cap is env-tunable to let a served A/B test it. The staging slot remains the hard bound --
+# that is where the kernel would corrupt memory rather than merely run slow -- and the resolved value is
+# PRINTED, because a ceiling that silently stays at its default makes the arm inert and the window
+# worthless. An earlier default-ordering bug on this path cost a whole window for exactly that reason.
+# ---------------------------------------------------------------------------
+PULL_2SHOT_MAX_BYTES_ENV = "VLLM_CUSTOM_ALLREDUCE_2SHOT_MAX_BYTES"
+_GFX906_CEILING_RESOLVED: int | None = None
+
+
+def gfx906_2shot_ceiling_bytes() -> int:
+    """Resolve the two-shot payload ceiling: default 128 KiB, env may raise it, slot always caps it."""
+    global _GFX906_CEILING_RESOLVED
+    if _GFX906_CEILING_RESOLVED is not None:
+        return _GFX906_CEILING_RESOLVED
+    raw = os.environ.get(PULL_2SHOT_MAX_BYTES_ENV, "")
+    cap = PULL_2SHOT_MAX_PAYLOAD_BYTES
+    note = "default"
+    if raw:
+        try:
+            cap = int(raw)
+            note = f"env {PULL_2SHOT_MAX_BYTES_ENV}={raw}"
+        except ValueError:
+            print(f"[gfx906-ar] {PULL_2SHOT_MAX_BYTES_ENV}={raw!r} is not an integer; keeping the "
+                  f"default ceiling {PULL_2SHOT_MAX_PAYLOAD_BYTES // 1024} KiB -- the arm is INERT",
+                  flush=True)
+            note = "env unparseable -> DEFAULT, ARM INERT"
+    clamped = min(cap, PULL_SLOT_BYTES)
+    if clamped != cap:
+        print(f"[gfx906-ar] requested ceiling {cap // 1024} KiB exceeds the staging slot "
+              f"{PULL_SLOT_BYTES // 1024} KiB: clamped. Above the slot the kernel writes out of its "
+              f"buffer -- this is a memory bound, not a performance opinion.", flush=True)
+        note += f" -> clamped to slot {PULL_SLOT_BYTES // 1024} KiB"
+    _GFX906_CEILING_RESOLVED = clamped
+    print(f"[gfx906-ar] two-shot ceiling = {clamped // 1024} KiB ({note}; slot "
+          f"{PULL_SLOT_BYTES // 1024} KiB; default {PULL_2SHOT_MAX_PAYLOAD_BYTES // 1024} KiB)",
+          flush=True)
+    return clamped
+
 
 
 # The pull family: nothing is ever pushed into a peer, so no cross-link store
@@ -701,7 +750,7 @@ class CustomAllreduce:
             # faster. Both must send the payload to RCCL rather than run a correct
             # but slower kernel, so the comparison is <= not <.
             limit = (
-                PULL_2SHOT_MAX_PAYLOAD_BYTES
+                gfx906_2shot_ceiling_bytes()
                 if os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", "")
                 in PULL_2SHOT_ALGOS
                 else PULL_MAX_PAYLOAD_BYTES

@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -79,7 +81,7 @@ def gfx906_no_rccl_report(reason: str = "exit") -> None:
                "uses, so the window measured nothing" if tot == 0 else
                "guard live" if c["skip"] == 0 and c["pull"] > 0 else
                "guard live, RCCL-routed collectives dropped")
-    print(f"[gfx906-ablate] no_rccl {reason}: skip={c['skip']} pull={c['pull']} "
+    print(f"[gfx906-ablate] no_rccl pid={os.getpid()} {reason}: skip={c['skip']} pull={c['pull']} "
           f"normal={c['normal']} guard_calls={tot} -> {verdict}", flush=True)
 
 
@@ -160,8 +162,8 @@ def gfx906_ar_census(input_, ca_comm, pynccl_comm, symm_pred) -> None:
 def gfx906_ar_report(reason: str = "exit") -> None:
     """Print the routing table: payload bytes -> route, with the decline reason. Prints even on 0."""
     try:
-        print(f"[gfx906-ar] census {reason}: calls={_GFX906_AR_N} distinct={len(_GFX906_AR_BY)}",
-              flush=True)
+        print(f"[gfx906-ar] census pid={os.getpid()} {reason}: calls={_GFX906_AR_N} "
+              f"distinct={len(_GFX906_AR_BY)}", flush=True)
         for (nbytes, route, symm, why), n in sorted(_GFX906_AR_BY.items(),
                                                     key=lambda kv: -kv[1])[:14]:
             tok = nbytes / 1024
@@ -557,10 +559,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 # the routing) and "this guard is never reached" (a broken seam) produced byte-identical
                 # logs -- and a window came back unable to tell them apart. An instrument that reports
                 # one of its three outcomes is an instrument that reports nothing.
-                _tot = sum(_GFX906_NO_RCCL.values())
-                if _tot - _GFX906_NO_RCCL.get("_reported", 0) >= 64:
+                # Count calls in their own key. The first version used sum() over the dict, which
+                # also contained the `_reported` bookkeeping key -- so `guard_calls` counted the
+                # bookkeeping as traffic and the cadence arithmetic was wrong on every report.
+                _GFX906_NO_RCCL["calls"] = _GFX906_NO_RCCL.get("calls", 0) + 1
+                _tot = _GFX906_NO_RCCL["calls"]
+                # The FIRST call prints immediately: teardown stops workers with a signal, so an
+                # atexit-only report is silence whether or not the guard was reached.
+                if _tot == 1 or _tot - _GFX906_NO_RCCL.get("_reported", 0) >= 64:
                     _GFX906_NO_RCCL["_reported"] = _tot
-                    print(f"[gfx906-ablate] no_rccl counts skip={_GFX906_NO_RCCL['skip']} "
+                    print(f"[gfx906-ablate] no_rccl pid={os.getpid()} counts "
+                          f"skip={_GFX906_NO_RCCL['skip']} "
                           f"pull={_GFX906_NO_RCCL['pull']} normal={_GFX906_NO_RCCL['normal']} "
                           f"guard_calls={_tot} -- NUMERICS WRONG BY DESIGN, timing only",
                           flush=True)
