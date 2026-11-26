@@ -32,6 +32,68 @@ logger = init_logger(__name__)
 NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
 
 
+# ---------------------------------------------------------------------------
+# gfx906 ablation seam `no_rccl`: drop the RCCL-routed all-reduces only.
+#
+# Why this exists when `sparse_noar` already does: the captured-graph inventory showed the all-reduce
+# story is not "custom OR RCCL" per graph. Every captured decode graph contains at least one RCCL
+# collective, and two capture classes contain four with no custom kernel at all. `sparse_noar` only
+# bypassed the CUSTOM pull path, so those RCCL collectives have never been ablated -- and RCCL kernels
+# spin-wait on peers, which is precisely the "100% utilization at 55 W" signature the clock sampler
+# recorded. This arm removes the RCCL-routed calls and leaves the pull path untouched, so a step-time
+# delta is attributable to one named thing instead of to "all reduce".
+#
+# Numerics: skipping a reduction leaves each rank holding a partial sum, so OUTPUT IS WRONG BY
+# DESIGN. This is a timing seam, not a configuration -- it must never be promoted, and any number
+# taken with it active has to say so.
+# ---------------------------------------------------------------------------
+_GFX906_NO_RCCL = {"skip": 0, "pull": 0, "normal": 0, "_reported": 0}
+
+
+def gfx906_no_rccl_decision(arm_on: bool, accepts_custom: bool) -> str:
+    """Pure decision, so the seam is gateable offline with no process group.
+
+    'skip'   the arm is on and nothing cheaper than RCCL would have taken this collective: drop it
+             (removing both the transfer and the peer spin-wait, which is the point).
+    'pull'   the arm is on but the custom/pull path accepts this payload: leave it alone, measured.
+    'normal' arm off: nothing happens.
+    """
+    if not arm_on:
+        return "normal"
+    return "pull" if accepts_custom else "skip"
+
+
+def gfx906_no_rccl_counts() -> dict:
+    return {k: v for k, v in _GFX906_NO_RCCL.items() if not k.startswith("_")}
+
+
+def gfx906_no_rccl_report(reason: str = "exit") -> None:
+    """Unconditional end-of-run report, including the case that matters most: never reached.
+
+    A seam whose guard never fires leaves the run looking exactly like a run where the seam found
+    nothing to do. This is the line that distinguishes them, so it prints even on 0.
+    """
+    c = gfx906_no_rccl_counts()
+    tot = sum(c.values())
+    verdict = ("GUARD NEVER REACHED -- the arm is live but this code path is not the one the engine "
+               "uses, so the window measured nothing" if tot == 0 else
+               "guard live" if c["skip"] == 0 and c["pull"] > 0 else
+               "guard live, RCCL-routed collectives dropped")
+    print(f"[gfx906-ablate] no_rccl {reason}: skip={c['skip']} pull={c['pull']} "
+          f"normal={c['normal']} guard_calls={tot} -> {verdict}", flush=True)
+
+
+def _gfx906_install_exit_report() -> None:
+    try:
+        import atexit
+        atexit.register(lambda: gfx906_no_rccl_report("atexit"))
+    except Exception:
+        pass
+
+
+_gfx906_install_exit_report()
+
+
 class CudaCommunicator(DeviceCommunicatorBase):
     def __init__(
         self,
@@ -380,41 +442,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
 
-# ---------------------------------------------------------------------------
-# gfx906 ablation seam `no_rccl`: drop the RCCL-routed all-reduces only.
-#
-# Why this exists when `sparse_noar` already does: the captured-graph inventory showed the all-reduce
-# story is not "custom OR RCCL" per graph. Every captured decode graph contains at least one RCCL
-# collective, and two capture classes contain four with no custom kernel at all. `sparse_noar` only
-# bypassed the CUSTOM pull path, so those RCCL collectives have never been ablated -- and RCCL kernels
-# spin-wait on peers, which is precisely the "100% utilization at 55 W" signature the clock sampler
-# recorded. This arm removes the RCCL-routed calls and leaves the pull path untouched, so a step-time
-# delta is attributable to one named thing instead of to "all reduce".
-#
-# Numerics: skipping a reduction leaves each rank holding a partial sum, so OUTPUT IS WRONG BY
-# DESIGN. This is a timing seam, not a configuration -- it must never be promoted, and any number
-# taken with it active has to say so.
-# ---------------------------------------------------------------------------
-_GFX906_NO_RCCL = {"skip": 0, "pull": 0, "normal": 0}
-
-
-def gfx906_no_rccl_decision(arm_on: bool, accepts_custom: bool) -> str:
-    """Pure decision, so the seam is gateable offline with no process group.
-
-    'skip'   the arm is on and nothing cheaper than RCCL would have taken this collective: drop it
-             (removing both the transfer and the peer spin-wait, which is the point).
-    'pull'   the arm is on but the custom/pull path accepts this payload: leave it alone, measured.
-    'normal' arm off: nothing happens.
-    """
-    if not arm_on:
-        return "normal"
-    return "pull" if accepts_custom else "skip"
-
-
-def gfx906_no_rccl_counts() -> dict:
-    return dict(_GFX906_NO_RCCL)
-
-
     def all_reduce(self, input_):
         # gfx906 `no_rccl` seam. Placed FIRST because every path below the custom ones ends in a
         # collective we are trying to remove, and because should_custom_ar() is the same predicate the
@@ -431,10 +458,17 @@ def gfx906_no_rccl_counts() -> dict:
                     _hostar is not None and _hostar.should_use(input_))
                 _d = gfx906_no_rccl_decision(True, _accepts)
                 _GFX906_NO_RCCL[_d] += 1
-                if _d == "skip" and _GFX906_NO_RCCL["skip"] % 2048 == 1:
-                    print(f"[gfx906-ablate] no_rccl: skipped "
-                          f"{_GFX906_NO_RCCL['skip']} RCCL-routed collectives, pull path took "
-                          f"{_GFX906_NO_RCCL['pull']} -- NUMERICS WRONG BY DESIGN, timing only",
+                # Report EVERY outcome, not just the ones we acted on. The first version printed only
+                # on `skip`, so "every collective was already on the pull path" (a real finding about
+                # the routing) and "this guard is never reached" (a broken seam) produced byte-identical
+                # logs -- and a window came back unable to tell them apart. An instrument that reports
+                # one of its three outcomes is an instrument that reports nothing.
+                _tot = sum(_GFX906_NO_RCCL.values())
+                if _tot - _GFX906_NO_RCCL.get("_reported", 0) >= 512:
+                    _GFX906_NO_RCCL["_reported"] = _tot
+                    print(f"[gfx906-ablate] no_rccl counts skip={_GFX906_NO_RCCL['skip']} "
+                          f"pull={_GFX906_NO_RCCL['pull']} normal={_GFX906_NO_RCCL['normal']} "
+                          f"guard_calls={_tot} -- NUMERICS WRONG BY DESIGN, timing only",
                           flush=True)
                 if _d == "skip":
                     return input_.clone()
