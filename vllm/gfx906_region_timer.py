@@ -186,36 +186,45 @@ def report(reason: str = "periodic") -> None:
               "process (fork inherits the 'started' flag but not the thread).", flush=True)
     print("  device ms per region -- med is the number to read; sum is NOT expected to equal a "
           "graph-captured span (regions only exist in eager)", flush=True)
-    # Depth-partitioned view: top-level regions partition the step; nested ones are INSIDE them.
-    top = {k[0]: v for k, v in _msd_snapshot().items() if k[1] == 0}
-    tot = 0.0
     # Drop cleared-but-still-keyed regions. report() empties the value lists, so the next report
-    # would otherwise print `n=0 med_ms=nan` lines and poison region_med_sum_ms with NaN -- a
-    # self-describing report that prints NaN is one grep away from being misread as "zero".
+    # would otherwise print `n=0 med_ms=nan` lines and poison the sums with NaN -- a report that
+    # prints NaN is one grep away from being misread as "zero".
     snap = {k: v for k, v in snap.items() if v}
     if not snap:
         return
-    nested_tot = 0.0
+    # One snapshot of (label, depth) -> samples drives everything below. `depth` is printed on
+    # every line because the ledger cannot otherwise be read: a reader has to know whether `mlp`
+    # sits INSIDE `decoder_layer` (contained, must not be added to a partition) or is called
+    # outside it (a genuine sibling).
+    msd = _msd_snapshot()
+    depths: dict[str, set] = defaultdict(set)
+    for (_nm, _dp) in msd:
+        depths[_nm].add(_dp)
+    # Depth 0 partitions the measured step; every deeper sample is contained in one of those.
+    top: dict[str, list[float]] = defaultdict(list)
+    for (nm, dp), v in msd.items():
+        if dp == 0:
+            top[nm] = v
+    tot = sum(_pct(v, 0.5) for v in top.values())
+    # OVERLAPPING on purpose: parents contain children, so this exceeds the step. It exists so a
+    # reader can SEE the overlap (all > top) instead of assuming their sum is a partition.
+    nested_tot = sum(_pct(v, 0.5) for v in snap.values())
     for name in sorted(snap, key=lambda n: -_pct(snap[n], 0.5) * len(snap[n])):
         v = snap[name]
-        med = _pct(v, 0.5)
-        nested_tot += med          # OVERLAPPING: parents contain children. Never a partition.
-    for name in sorted(top, key=lambda n: -_pct(top[n], 0.5)):
-        tot += _pct(top[name], 0.5)
-        print(f"  region={name} n={len(v)} med_ms={med:.3f} p90_ms={_pct(v, 0.9):.3f} "
-              f"sum_ms={sum(v):.1f}", flush=True)
-    # The label has to match the arithmetic. This printed "sums top-level regions ONLY" while
-    # tot accumulated every depth -- a number that agreed with its own caption only by accident.
-    print(f"  top_region_med_sum_ms={tot:.3f}  (top-level regions only: these partition the "
+        print(f"  region={name} n={len(v)} depth={sorted(depths.get(name, []))} "
+              f"med_ms={_pct(v, 0.5):.3f} p90_ms={_pct(v, 0.9):.3f} sum_ms={sum(v):.1f}",
+              flush=True)
+    # The label has to match the arithmetic. An earlier version captioned a single sum "top-level
+    # only" while accumulating every depth: the number agreed with its own caption by accident.
+    print(f"  top_region_med_sum_ms={tot:.3f}  (depth-0 regions only: these partition the "
           f"measured step)", flush=True)
     print(f"  all_region_med_sum_ms={nested_tot:.3f}  (OVERLAPPING: decoder_layer contains its "
-          "own self_attn and mlp; this number is for spotting nesting, not for adding up)",
-          flush=True)
+          "own self_attn and mlp; for spotting nesting, never for adding up)", flush=True)
     if top:
-        print("  top-level regions (these DO partition the measured step):", flush=True)
+        print("  depth-0 regions (these DO partition the measured step):", flush=True)
         for name in sorted(top, key=lambda n: -_pct(top[n], 0.5)):
             v = top[name]
-            print(f"    top={name} n={len(v)} med_ms={_pct(v, 0.5):.3f} "
+            print(f"    top={name} n={len(v)} depth=0 med_ms={_pct(v, 0.5):.3f} "
                   f"share={_pct(v, 0.5) / max(tot, 1e-9) * 100:.0f}%", flush=True)
     for k in snap:
         _ms[k].clear()

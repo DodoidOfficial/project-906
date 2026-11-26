@@ -164,22 +164,58 @@ def tiny_model(args, out: Path) -> Path:
     """Generate (or reuse) the architecturally-identical tiny config."""
     cfg = out / "config.json"
     if cfg.exists() and not args.regen_model:
-        return out
+        # Reuse ONLY if the file on disk describes the model being asked for. It happily reused a
+        # 12-layer real-hidden config for a run whose banner said `layers=4`, and then the run
+        # "measured" a model nobody requested while every printed line looked self-consistent.
+        # Comparing three fields is enough to catch the knobs this probe actually varies.
+        want = {"num_hidden_layers": args.layers, "n_routed_experts": args.experts}
+        try:
+            have = json.loads(cfg.read_text())
+        except (OSError, ValueError):
+            have = {}
+        # The generator flattens text_config onto the top level; read whichever shape is present so
+        # this check does not silently compare against nothing.
+        src = have if "num_hidden_layers" in have else have.get("text_config", {})
+        mismatch = {k: (src.get(k), v) for k, v in want.items() if src.get(k) != v}
+        if args.real_hidden and src.get("hidden_size") == 256:
+            mismatch["hidden_size"] = (src.get("hidden_size"), "real")
+        elif not args.real_hidden and src.get("hidden_size") not in (None, 256):
+            mismatch["hidden_size"] = (src.get("hidden_size"), 256)
+        if mismatch:
+            print(f"[probe] config on disk does not match this request: "
+                  f"{ {k: f'have {a} want {b}' for k, (a, b) in mismatch.items()} } -- "
+                  f"regenerating instead of measuring the wrong model", flush=True)
+        else:
+            return out
     out.mkdir(parents=True, exist_ok=True)
-    # The generator owns the tiny architecture (4 layers, 8 experts, per-layer schedules
-    # truncated to match). There are deliberately no --layers/--experts flags here: shrinking
-    # the model by editing config.json afterwards would need the same schedule-truncation logic,
-    # and a second copy of it is how a "tiny" model ends up with a schedule that does not match
-    # its layer count -- which would capture a graph for a model that does not exist.
+    # The generator owns the architecture, and --layers/--experts/--real-hidden are passed THROUGH
+    # to it rather than emulated here: it is the one that knows how to truncate the per-layer type
+    # schedules to the layer count. A second copy of that logic is how a model ends up with a
+    # schedule describing a different number of layers than it has.
+    #
+    # This pass-through was added by a patch that did not apply and asserted nothing, so the probe
+    # printed `dims=real-dims layers=12` while generating a 4-layer hidden=256 model. Every number
+    # from that run was for a model that did not exist as described. Print what is ASKED for and
+    # the generator prints what it BUILT; compare them.
     # --quant is NOT optional for this purpose. Without it the generator drops
     # quantization_config, and the capture then inventories UNQUANTIZED GEMMs instead of the
     # W4A16 WNA16 kernels the checkpoint actually serves -- a bill of materials for a model we do
     # not run, produced by a run that looked completely healthy.
     cmd = [str(PY), str(TINY_GEN), str(out), "--real", Path(REAL_MODEL),
            "--real-mla-dims", "--quant", "--mtp"]
+    if args.layers:
+        cmd += ["--layers", str(args.layers)]
+    if args.experts:
+        cmd += ["--experts", str(args.experts)]
+    if args.real_hidden:
+        cmd += ["--real-hidden"]
+    if args.index_topk:
+        cmd += ["--index-topk", str(args.index_topk)]
+    if args.regen_model:
+        cmd += ["--regen-model"]
     print("[probe] generating tiny config:", " ".join(shlex.quote(str(c)) for c in cmd),
           flush=True)
-    _ = (args.layers, args.experts)   # reported only; see comment above
+
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
     tail = (r.stdout + r.stderr).strip().splitlines()[-4:]
     print("\n".join(tail)[:900], flush=True)
@@ -303,7 +339,7 @@ def drive_work(port: int, n_req: int, url_path: str = "/v1/completions") -> int:
     import urllib.request
     body = _json.dumps({"model": "GLM-5.3-Flash", "prompt": "Hi.", "max_tokens": 24,
                         "temperature": 0.0}).encode()
-    ok = 0
+    ok, why = 0, ""
     for i in range(n_req):
         req = urllib.request.Request(f"http://127.0.0.1:{port}{url_path}", data=body,
                                     headers={"Content-Type": "application/json"})
@@ -311,8 +347,18 @@ def drive_work(port: int, n_req: int, url_path: str = "/v1/completions") -> int:
             with urllib.request.urlopen(req, timeout=120) as r:
                 if r.status == 200:
                     ok += 1
-        except (urllib.error.URLError, OSError, TimeoutError):
+                    why = ""
+                else:
+                    why = f"HTTP {r.status}"
+        except urllib.error.HTTPError as e:
+            # The status alone is not enough to act on; vLLM puts the reason in the body.
+            why = f"HTTP {e.code}: {e.read(400).decode(errors='replace')[:220]}"
             break
+        except (urllib.error.URLError, OSError, TimeoutError) as e:
+            why = f"{type(e).__name__}: {e}"
+            break
+    if why:
+        print(f"[probe] request failed after {ok} ok: {why}", flush=True)
     return ok
 
 
@@ -341,6 +387,30 @@ def graph_records(trace_glob: str):
     return graphs
 
 
+def survivors(proc: subprocess.Popen) -> list:
+    """PIDs still alive in the probe's own process group.
+
+    Uses `ps -g <pgid>` rather than pgrep -f: a pattern that appears in the caller's own command
+    line matches the caller, and a kill loop built that way has SIGTERMed this shell before
+    (documented box hazard).
+    """
+    try:
+        pgid = os.getpgid(proc.pid)
+    except (OSError, ProcessLookupError):
+        return []
+    try:
+        r = subprocess.run(["ps", "-o", "pid=,stat=,", "-g", str(pgid)],
+                           capture_output=True, text=True, timeout=15)
+    except (subprocess.TimeoutExpired, OSError):
+        return []
+    out = []
+    for line in r.stdout.splitlines():
+        f = line.split()
+        if len(f) >= 2 and f[0].isdigit() and "Z" not in f[1]:
+            out.append(int(f[0]))
+    return out
+
+
 def kill_group(proc: subprocess.Popen, why: str) -> None:
     """TERM the process group, then the group again harder if it lingers.
 
@@ -348,9 +418,13 @@ def kill_group(proc: subprocess.Popen, why: str) -> None:
     bug to chase. What matters is that nothing keeps the cards: a wedged 8-rank job holds its
     devices and starves the serving session.
     """
-    if proc.poll() is not None:
-        return
-    print(f"[probe] stopping server ({why})", flush=True)
+    # NOTE the removed early `return` when the launcher had already exited. The launcher can exit
+    # while its TP8 children keep running in the same process group -- which is exactly how one run
+    # left `vllm serve` holding all 8 GPUs and port 8123 after the probe reported completion, and
+    # how the next run then "correctly refused" while the leak sat invisible. Exit status of the
+    # parent says nothing about the group.
+    if proc.poll() is None:
+        print(f"[probe] stopping server ({why})", flush=True)
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except (ProcessLookupError, PermissionError):
@@ -366,12 +440,29 @@ def kill_group(proc: subprocess.Popen, why: str) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+    time.sleep(3)
+    # VERIFY the teardown, and say so out loud either way. A probe that leaks a TP8 server does not
+    # merely waste VRAM: it holds the devices the next measurement needs and occupies the port, so
+    # the next run's readiness check sees a server that is not its own.
+    left = survivors(proc)
+    if left:
+        print(f"[probe] TEARDOWN INCOMPLETE: {len(left)} process(es) still in the probe's group "
+              f"pids={left[:12]}. Reap them before starting anything else -- and never kill -9 a "
+              "PID you have not checked, never anything on port 8000 (the resident inference "
+              "server).", flush=True)
+    else:
+        print("[probe] teardown verified: no processes left in the probe's group", flush=True)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--experts", type=int, default=8)
+    ap.add_argument("--real-hidden", action="store_true",
+                    help="keep the real hidden_size / intermediate sizes. The default tiny "
+                         "profile runs at hidden=256, which is fine for kernel IDENTITY and "
+                         "launch latency and WRONG for kernel TIMES: a 4096-wide GEMM priced at "
+                         "256 is fiction. Any number quoted from a run must name its mode.")
     ap.add_argument("--tp", type=int, default=8)
     ap.add_argument("--spec-tokens", type=int, default=2)
     ap.add_argument("--max-model-len", type=int, default=512)
@@ -398,7 +489,13 @@ def main() -> int:
     ap.add_argument("--min-nodes", type=int, default=8,
                     help="a captured decode graph must hold at least this many kernel nodes")
     ap.add_argument("--out", default=str(NATIVE / "capture_probe"))
-    ap.add_argument("--regen-model", action="store_true")
+    ap.add_argument("--index-topk", type=int, default=None,
+                    help="DSA sparse-attention fan-out (real checkpoint: 2048)")
+    ap.add_argument("--regen-model", action="store_true",
+                    help="regenerate tiny/config.json instead of reusing the file on disk. "
+                         "Without this, a config change is SILENTLY IGNORED and the run measures "
+                         "whatever model was generated last -- which is how a --layers 12 "
+                         "--real-hidden run quietly ran the old 4-layer hidden=256 model.")
     ap.add_argument("--enforce-eager", action="store_true",
                     help="no CUDA graphs: the graph inventory cannot pass, but the region timer "
                          "can. Regions exist only in eager execution, so this is the mode that "
@@ -408,8 +505,9 @@ def main() -> int:
 
     out = Path(args.out)
     trace_dir = out / "traces"
-    print(f"[probe] model=tiny(dummy) layers={args.layers} experts={args.experts} tp={args.tp} "
-          f"spec={args.spec_tokens} gmu={args.gmu}", flush=True)
+    mode = "real-dims" if args.real_hidden else "tiny(hidden=256: identity+latency only)"
+    print(f"[probe] model=dummy layers={args.layers} experts={args.experts} dims={mode} "
+          f"tp={args.tp} spec={args.spec_tokens}", flush=True)
 
     bad = preflight(args)
     if bad is not None:
@@ -482,8 +580,11 @@ def main() -> int:
                 ltxt = (out / "probe_server.log").read_text(errors="replace")
             except OSError:
                 ltxt = ""
-            if t_ready is None and ("Application startup complete" in ltxt
-                                    or "Starting vLLM server" in ltxt):
+            # Readiness is a 200 from /v1/models, not a log substring. "Starting vLLM server on
+            # http://..." is printed BEFORE uvicorn binds, and treating it as ready produced twelve
+            # "Connection refused" retries against a port nothing listened on -- while the log said
+            # the app had started, so the two signals contradicted each other and neither was true.
+            if t_ready is None and health(args.port, "/v1/models") == 200:
                 t_ready = time.time()
                 print(f"[probe] server ready at {t_ready - t0:.0f}s "
                       f"(deadline was {args.deadline:.0f}s)", flush=True)
