@@ -17,6 +17,10 @@
 // about without checking the counts: an interposed-symbol miss shows as n=0.
 #define _GNU_SOURCE
 #include <stdio.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <unistd.h>
+#include <sys/types.h>
 #include <stdlib.h>
 #include <string.h>
 #include <dlfcn.h>
@@ -102,6 +106,9 @@ static void dump_census(void) {
         fprintf(out, "    %-9llu  %.90s\n", cen[order[i]].n, cen[order[i]].name);
 }
 
+
+static int graphs_on = -1;
+static char out_path[4096];   /* set in init(); declared here because init() is above */
 
 static long long now_ns(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
@@ -208,14 +215,31 @@ static void init(void) {
         } else {
             snprintf(path, sizeof(path), "%s", p);
         }
-        out = fopen(path, "w");
+        snprintf(out_path, sizeof(out_path), "%s", path);
+        /* APPEND, not "w". A torch process forks children (resource tracker, work
+         * subprocesses) that load this shim too, and each one running init() with mode "w"
+         * TRUNCATED whatever the parent had already written -- which is what looked like a
+         * stats writer clobbering the graph-inventory header record, and is also how a trace
+         * can lose its first records while still ending with a clean "final" dump. A header
+         * is written only when the file is newly created. */
+        out = fopen(path, "a");
         if (out) {
+            /* Unbuffered: two writers on one trace file (the periodic stats dump and the graph
+             * inventory), plus forked children that inherit the stdio buffer, mean a buffered
+             * stream can flush at a stale offset onto someone else's record. */
+            setvbuf(out, NULL, _IONBF, 0);
+            /* Every process writes its own header. Not "only when the file is new": a
+             * reused path then carries no header at all, and the report parser (and the gate
+             * that checks it) keys off that line to know which run it is looking at. With
+             * append semantics, N processes means N headers -- which is the truth. */
             fprintf(out, "# hip-trace pid=%d path=%s\n", (int)getpid(), path);
             fflush(out);
         }
     }
     const char *cz = getenv("GFX906_HIP_TRACE_CENSUS");
     census_on = cz && cz[0] == '1';
+    const char *gi = getenv("GFX906_HIP_TRACE_GRAPHS");
+    graphs_on = (gi && gi[0] == '1') ? 1 : 0;
     const char *es = getenv("GFX906_HIP_TRACE_EVERYSEC");
     report_every_sec = es ? atol(es) : 30;
     if (report_every_sec > 0 && out) {
@@ -248,6 +272,161 @@ WRAP(hipError_t, hipGraphLaunch, (hipGraphExec_t g, hipStream_t st), HIP_ERROR_N
     long long t0 = now_ns();
     hipError_t rc = real_hipGraphLaunch(g, st);
     note(CAT_GRAPH_LAUNCH, now_ns() - t0); return rc;
+}
+/* ---- captured-graph kernel inventory ---------------------------------------
+ *
+ * Kernel-level GPU tracing is unavailable on this box (rocprofiler-sdk collects zero records;
+ * docs/gfx906/FINDINGS-rocprofv3-silence.md), so the question "what is a decode step actually
+ * made of" has been answered by ablation, and ablation has saturated. But a captured graph
+ * carries its ENTIRE kernel inventory on the host side, and reading it needs no profiler, no
+ * privilege, no device work and no boot: `hipGraphGetNodes` + `hipGraphKernelNodeGetParams` +
+ * `dladdr` yields every kernel the graph will run, with counts.
+ *
+ * The count is the point. A per-step span (62 ms) that exceeds the sum of everything I have
+ * priced (~20 ms) has exactly two explanations: the priced kernels are slower in situ, or there
+ * are kernels that were never in any price list. This instrument distinguishes them at the
+ * cheapest possible level -- it says HOW MANY launches a step is, and WHICH symbols, so a
+ * surprise (casts, copies, per-layer scalar ops, the drafter's own layer) becomes visible
+ * without a single millisecond being measured.
+ *
+ * Enumerated at INSTANTIATE time, once per graph, never on the launch path.
+ */
+typedef hipError_t (*fn_get_nodes_t)(hipGraph_t, hipGraphNode_t *, size_t *);
+typedef hipError_t (*fn_node_type_t)(hipGraphNode_t, hipGraphNodeType *);
+typedef hipError_t (*fn_knp_t)(hipGraphNode_t, hipKernelNodeParams *);
+typedef char *(*fn_demangle_t)(const char *, char *, size_t *, int *);
+static fn_get_nodes_t r_get_nodes;
+static fn_node_type_t r_node_type;
+static fn_knp_t r_knp;
+static fn_demangle_t r_demangle;
+
+#define MAX_NODES 200000
+static hipGraphNode_t *g_nodes;
+
+static void graph_inventory(hipGraph_t graph, const char *via) {
+    if (getenv("GFX906_HIP_TRACE_GRAPHS_DEBUG"))
+        fprintf(stderr, "[hip-trace] inventory: entry graphs_on=%d graph=%p via=%s\n",
+                graphs_on, (void *)graph, via);
+    if (graphs_on != 1) return;
+    if (!r_get_nodes) r_get_nodes = (fn_get_nodes_t)dlsym(RTLD_DEFAULT, "hipGraphGetNodes");
+    if (!r_node_type)
+        r_node_type = (fn_node_type_t)dlsym(RTLD_DEFAULT, "hipGraphNodeGetType");
+    if (!r_knp) r_knp = (fn_knp_t)dlsym(RTLD_DEFAULT, "hipGraphKernelNodeGetParams");
+    if (!r_demangle) r_demangle = (fn_demangle_t)dlsym(RTLD_DEFAULT, "__cxa_demangle");
+    if (!r_get_nodes || !r_node_type || !out) return;
+    if (!g_nodes) g_nodes = (hipGraphNode_t *)malloc(sizeof(hipGraphNode_t) * MAX_NODES);
+    size_t n = 0;
+    hipError_t grc = r_get_nodes(graph, NULL, &n);
+    if (getenv("GFX906_HIP_TRACE_GRAPHS_DEBUG"))
+        fprintf(stderr, "[hip-trace] inventory: get_nodes rc=%d n=%zu\n", (int)grc, n);
+    if (grc != hipSuccess || n == 0) return;
+    size_t cap = n < (size_t)MAX_NODES ? n : (size_t)MAX_NODES;
+    size_t got = cap;
+    if (r_get_nodes(graph, g_nodes, &got) != hipSuccess || got == 0) return;
+
+    /* Names come from dladdr on the node's host stub. Triton kernels are loaded through
+     * hipModuleLoad*, so dladdr may resolve to nothing; those are counted under an address
+     * bucket rather than dropped -- a kernel I cannot name is still a kernel that runs, and
+     * silently dropping unnamed nodes is precisely the blind spot this exists to remove. */
+    static char names[512][192];
+    static long counts[512];
+    int nd = 0, kern = 0;
+    for (size_t i = 0; i < got; i++) {
+        hipGraphNodeType t = hipGraphNodeTypeKernel;
+        if (r_node_type(g_nodes[i], &t) != hipSuccess) continue;
+        if (t != hipGraphNodeTypeKernel) continue;
+        kern++;
+        const char *nm = "?";
+        char buf[192]; buf[0] = 0;
+        if (r_knp) {
+            hipKernelNodeParams kp;
+            memset(&kp, 0, sizeof(kp));
+            if (r_knp(g_nodes[i], &kp) == hipSuccess && kp.func) {
+                Dl_info di;
+                if (dladdr(kp.func, &di) && di.dli_sname) {
+                    nm = di.dli_sname;
+                    if (r_demangle && di.dli_sname[0] == '_' && di.dli_sname[1] == 'Z') {
+                        char *d = r_demangle(di.dli_sname, NULL, NULL, NULL);
+                        if (d) { snprintf(buf, sizeof(buf), "%s", d); free(d); nm = buf; }
+                    }
+                } else {
+                    snprintf(buf, sizeof(buf), "module:%p", kp.func);
+                    nm = buf;
+                }
+            }
+        }
+        snprintf(buf, 0, "");   /* no-op; keeps buf live for the compare below */
+        char key[192];
+        snprintf(key, sizeof(key), "%s", nm);
+        int hit = -1;
+        for (int j = 0; j < nd; j++) if (!strcmp(names[j], key)) { hit = j; break; }
+        if (hit >= 0) { counts[hit]++; continue; }
+        if (nd < 512) { snprintf(names[nd], sizeof(names[nd]), "%s", key); counts[nd] = 1; nd++; }
+    }
+    /* ONE write, under the FILE lock. The first version emitted one fprintf per record, and
+     * the exit-time statistics writer -- same FILE*, different notion of where the cursor is,
+     * because a forked child inherits the buffer and the offset -- overwrote the middle of the
+     * header record: the trace contained `lags nodes=8/8 kernel_nodes=8 ...` with the leading
+     * `# graph via=...` eaten. A record that can be overwritten by another writer is worse
+     * than no record, because the grep that looks for it fails for the wrong reason. */
+    size_t need = 256 + (size_t)nd * 224;
+    char *buf = (char *)malloc(need);
+    if (!buf) return;
+    size_t used = (size_t)snprintf(buf, need, "# graph via=%s nodes=%zu/%zu kernel_nodes=%d "
+                                   "distinct_kernels=%d%s\n",
+                                   via, got, n, kern, nd, (n > cap) ? " (TRUNCATED)" : "");
+    for (int j = 0; j < nd; j++) {
+        int best = j;
+        for (int k = j + 1; k < nd; k++) if (counts[k] > counts[best]) best = k;
+        long tc = counts[j]; counts[j] = counts[best]; counts[best] = tc;
+        char tn[192]; snprintf(tn, sizeof(tn), "%s", names[j]);
+        snprintf(names[j], sizeof(names[j]), "%s", names[best]);
+        snprintf(names[best], sizeof(names[best]), "%s", tn);
+    }
+    for (int j = 0; j < nd && used + 224 < need; j++)
+        used += (size_t)snprintf(buf + used, need - used, "# kernel %ld %s\n",
+                                 counts[j], names[j]);
+    if (out_path[0]) {
+        /* O_APPEND write to the fd, not fprintf to the FILE*: the append flag makes the
+         * kernel pick the end-of-file offset atomically, which is the only guarantee that
+         * holds when another writer (stats dump, or a forked child that inherited the buffer)
+         * is also producing records. The first version lost the header record this way. */
+        int fd = out_path[0] ? open(out_path, O_WRONLY | O_APPEND) : -1;
+        if (fd >= 0) {
+            ssize_t w = write(fd, buf, used);
+            (void)w;
+            close(fd);
+        } else if (graphs_on == 1) {
+            /* Say so. A tracer that drops a record silently is the failure mode this file has
+             * already been burned by twice (an undercount read as a cheap workload, and a
+             * header record overwritten by the stats writer). */
+            fprintf(stderr, "[hip-trace] graph inventory: could not append to %s (errno=%d)%s",
+                    out_path[0] ? out_path : "<unset>", errno, "\n");
+        }
+    }
+    free(buf);
+}
+
+WRAP(hipError_t, hipGraphInstantiate,
+     (hipGraphExec_t * pe, hipGraph_t g, hipGraphNode_t * errnode, char * logbuf,
+      size_t buflen), HIP_ERROR_NOT_INITIALIZED)
+    hipError_t rc = real_hipGraphInstantiate(pe, g, errnode, logbuf, buflen);
+    if (rc == hipSuccess) graph_inventory(g, "instantiate");
+    return rc;
+}
+WRAP(hipError_t, hipGraphInstantiateWithParams,
+     (hipGraphExec_t * pe, hipGraph_t g, hipGraphInstantiateParams * params),
+     HIP_ERROR_NOT_INITIALIZED)
+    hipError_t rc = real_hipGraphInstantiateWithParams(pe, g, params);
+    if (rc == hipSuccess) graph_inventory(g, "instantiate_with_params");
+    return rc;
+}
+WRAP(hipError_t, hipGraphInstantiateWithFlags,
+     (hipGraphExec_t * pe, hipGraph_t g, unsigned long long flags),
+     HIP_ERROR_NOT_INITIALIZED)
+    hipError_t rc = real_hipGraphInstantiateWithFlags(pe, g, flags);
+    if (rc == hipSuccess) graph_inventory(g, "instantiate_with_flags");
+    return rc;
 }
 WRAP(hipError_t, hipStreamSynchronize, (hipStream_t st), HIP_ERROR_NOT_INITIALIZED)
     long long t0 = now_ns();
