@@ -145,9 +145,14 @@ def gfx906_ar_census(input_, ca_comm, pynccl_comm, symm_pred) -> None:
         key = (nbytes, "pull" if custom else "declined", "symm_wins_ahead" if symm else "-", why)
         _GFX906_AR_N += 1
         _GFX906_AR_BY[key] = _GFX906_AR_BY.get(key, 0) + 1
-        if _GFX906_AR_N - _GFX906_AR_REPORTED >= 256:
+        # Print the FIRST call immediately, then every 64. This instrument's only report used to be the
+        # atexit line, and teardown stops workers with a signal -- so atexit never ran and a run that
+        # counted thousands of collectives printed exactly nothing, indistinguishable from a run that
+        # counted none. It is the same defect that silenced the no_rccl seam in a served window: the
+        # absence of a report was never evidence of the absence of calls.
+        if _GFX906_AR_N == 1 or _GFX906_AR_N - _GFX906_AR_REPORTED >= 64:
             _GFX906_AR_REPORTED = _GFX906_AR_N
-            gfx906_ar_report("periodic")
+            gfx906_ar_report(f"n={_GFX906_AR_N}")
     except Exception:
         pass
 
@@ -553,7 +558,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 # logs -- and a window came back unable to tell them apart. An instrument that reports
                 # one of its three outcomes is an instrument that reports nothing.
                 _tot = sum(_GFX906_NO_RCCL.values())
-                if _tot - _GFX906_NO_RCCL.get("_reported", 0) >= 512:
+                if _tot - _GFX906_NO_RCCL.get("_reported", 0) >= 64:
                     _GFX906_NO_RCCL["_reported"] = _tot
                     print(f"[gfx906-ablate] no_rccl counts skip={_GFX906_NO_RCCL['skip']} "
                           f"pull={_GFX906_NO_RCCL['pull']} normal={_GFX906_NO_RCCL['normal']} "
