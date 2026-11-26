@@ -94,6 +94,88 @@ def _gfx906_install_exit_report() -> None:
 _gfx906_install_exit_report()
 
 
+# ---------------------------------------------------------------------------
+# gfx906 all-reduce routing census (`VLLM_GFX906_AR_CENSUS=1`).
+#
+# Why this exists instead of another window: the inventory showed three pull collectives and ONE RCCL
+# collective inside the SAME captured graph, at four layers with identical hidden size. Identical
+# payload, different route -- so the discriminator is not size, and my earlier "small sizes fall back"
+# framing was a category error inherited from grouping graphs by node count. The candidates are layout
+# (`is_weak_contiguous`), a branch ordered AHEAD of the custom one (`all_reduce_symmetric_with_copy`,
+# whose kernel is also `ncclDevKernel_Generic`, which my inventory would count as "RCCL fell back" when
+# it was a different accepted path), and a different process group. Only executing the real predicates
+# distinguishes them.
+#
+# The census calls the SAME predicates the dispatch calls, and only classifies -- it never changes the
+# route. Duplicating the predicate list would mean measuring my copy of the logic instead of the logic.
+# ---------------------------------------------------------------------------
+_GFX906_AR_ON = None
+_GFX906_AR_N = 0
+_GFX906_AR_BY: dict = {}
+_GFX906_AR_REPORTED = 0
+
+
+def _gfx906_ar_census_enabled() -> bool:
+    global _GFX906_AR_ON
+    if _GFX906_AR_ON is None:
+        import os
+        _GFX906_AR_ON = os.environ.get("VLLM_GFX906_AR_CENSUS", "") not in ("", "0")
+    return bool(_GFX906_AR_ON)
+
+
+def gfx906_ar_census(input_, ca_comm, pynccl_comm, symm_pred) -> None:
+    """Classify one all_reduce by payload + which predicate would take it. Never raises."""
+    global _GFX906_AR_N, _GFX906_AR_REPORTED
+    try:
+        nbytes = input_.numel() * input_.element_size()
+        weak = bool(__import__("vllm.distributed.device_communicators.custom_all_reduce",
+                                fromlist=["is_weak_contiguous"]).is_weak_contiguous(input_))
+        symm = False
+        try:
+            symm = bool(pynccl_comm is not None and not pynccl_comm.disabled
+                        and symm_pred(pynccl_comm.world_size, input_))
+        except Exception:
+            symm = False
+        custom = bool(ca_comm is not None and not ca_comm.disabled
+                      and ca_comm.should_custom_ar(input_))
+        # Why custom declined -- the three predicates that can split identical shapes.
+        why = "taken" if custom else (
+            "mod16" if nbytes % 16 else
+            "not_weak_contiguous" if not weak else "ceiling_or_disabled")
+        key = (nbytes, "pull" if custom else "declined", "symm_wins_ahead" if symm else "-", why)
+        _GFX906_AR_N += 1
+        _GFX906_AR_BY[key] = _GFX906_AR_BY.get(key, 0) + 1
+        if _GFX906_AR_N - _GFX906_AR_REPORTED >= 256:
+            _GFX906_AR_REPORTED = _GFX906_AR_N
+            gfx906_ar_report("periodic")
+    except Exception:
+        pass
+
+
+def gfx906_ar_report(reason: str = "exit") -> None:
+    """Print the routing table: payload bytes -> route, with the decline reason. Prints even on 0."""
+    try:
+        print(f"[gfx906-ar] census {reason}: calls={_GFX906_AR_N} distinct={len(_GFX906_AR_BY)}",
+              flush=True)
+        for (nbytes, route, symm, why), n in sorted(_GFX906_AR_BY.items(),
+                                                    key=lambda kv: -kv[1])[:14]:
+            tok = nbytes / 1024
+            print(f"  {nbytes:9d}B ({tok:6.1f}KiB) n={n:6d} route={route:8s} "
+                  f"ahead_of_custom={symm:16s} decline={why}", flush=True)
+        if _GFX906_AR_N == 0:
+            print("  [gfx906-ar] CENSUS NEVER REACHED -- this is not the path the engine uses",
+                  flush=True)
+    except Exception as exc:
+        print(f"[gfx906-ar] report failed: {exc!r}", flush=True)
+
+
+try:
+    import atexit as _atexit
+    _atexit.register(lambda: gfx906_ar_report("atexit"))
+except Exception:
+    pass
+
+
 class CudaCommunicator(DeviceCommunicatorBase):
     def __init__(
         self,
@@ -443,6 +525,13 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
 
     def all_reduce(self, input_):
+        if _gfx906_ar_census_enabled():
+            try:
+                from vllm.distributed.device_communicators.cuda_communicator import \
+                    should_nccl_symm_mem_allreduce as _symm_pred
+                gfx906_ar_census(input_, self.ca_comm, self.pynccl_comm, _symm_pred)
+            except Exception:
+                pass
         # gfx906 `no_rccl` seam. Placed FIRST because every path below the custom ones ends in a
         # collective we are trying to remove, and because should_custom_ar() is the same predicate the
         # real dispatch uses -- deciding with a different predicate would mean measuring something

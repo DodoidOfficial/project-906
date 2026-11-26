@@ -81,6 +81,24 @@ SERVING_ENV = {
 }
 
 
+def host_mem_available_gib() -> float:
+    """MemAvailable in GiB, or -1 if unreadable.
+
+    A probe at real dims OOM-killed the resident inference server: 62 GiB host RAM, llama-server alone
+    holding ~42.5 GiB of mapped weights, so an 8-worker TP8 boot competes with it and the OOM killer
+    takes the largest RSS -- the model, not the probe. Losing that unit loses the caller's session, so
+    this is a hard gate that refuses when the number cannot be read rather than hoping.
+    """
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / (1024 * 1024)
+    except (OSError, ValueError):
+        return -1.0
+    return -1.0
+
+
 def http_code(port: int, path: str = "/v1/models", timeout: int = 5) -> int:
     """Is the PROBE's own server answering? Distinct from health(), which asks about the resident
     inference server on :8000 -- conflating the two is how a readiness check silently asks a
@@ -166,6 +184,16 @@ def preflight(args) -> int | None:
                       "GiB/card and cannot run beside it at all.")
     else:
         print(f"[probe] VRAM headroom: {free:.1f} GiB free on the worst card", flush=True)
+    ram = host_mem_available_gib()
+    print(f"[probe] host MemAvailable={ram:.1f} GiB (floor {args.min_free_ram_gib} GiB; the resident "
+          "inference server holds ~42 GiB of mapped weights)", flush=True)
+    if ram < args.min_free_ram_gib:
+        print(f"CAPTURE-PROBE: REFUSED (nothing launched): host MemAvailable {ram:.1f} GiB is below "
+              f"the {args.min_free_ram_gib} GiB floor. A TP8 probe needs host RAM as well as VRAM, "
+              "and the kernel OOM killer takes the largest RSS -- which is llama-server, i.e. the "
+              "caller's own session. Lower --layers or free host RAM; do not launch and hope.",
+              flush=True)
+        return 2
     h = health()
     if h != 200:
         return refuse(f"llama-server on :8000 is not healthy (got {h}). This probe must leave it "
@@ -507,6 +535,9 @@ def main() -> int:
                     help="how long to keep polling after the server is ready; the deadline is a "
                          "cap on a hung boot, not the expected runtime")
     ap.add_argument("--top", type=int, default=25)
+    ap.add_argument("--min-free-ram-gib", type=float, default=28.0,
+                    help="host RAM floor for a TP8 probe: the resident inference server holds ~42 "
+                         "GiB of mapped weights and an OOM kill takes the largest RSS")
     ap.add_argument("--min-free-gib", type=float, default=2.0)
     ap.add_argument("--min-nodes", type=int, default=8,
                     help="a captured decode graph must hold at least this many kernel nodes")
