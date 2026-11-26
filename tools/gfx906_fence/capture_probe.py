@@ -1,0 +1,490 @@
+#!/usr/bin/env python3
+"""Boot vLLM far enough to CAPTURE the decode graph, without loading a byte of weights.
+
+Why this exists
+---------------
+The captured graph is the only trustworthy answer to "what is in a decode step" (kernel-level
+profiling is unavailable on this GPU -- docs/gfx906/FINDINGS-rocprofv3-silence.md), and a
+served window is a stupid way to ask that question: capture happens during boot, before a
+single token is generated, so a window spends ~5 minutes and a boot-budget slot to reach a
+point it passed anyway, and pays for a measurement we do not want.
+
+So: reach capture, write the inventory, die. No serving, no benchmark, no timings -- and
+therefore no requirement for a quiet box. A window exists to produce *timings*, which is why it
+must stop llama-server on port 8000 and be supervised. This produces a node list from dummy
+weights, where the tensor CONTENTS are irrelevant because a CUDA graph is captured from shapes.
+It runs beside a live session.
+
+What it does not fake
+---------------------
+* Real weights are 177.7 GiB, i.e. 22.2 GiB of the 32 GiB cards, and llama-server already holds
+  ~25 GiB per card. So the full 45-layer model cannot be allocated beside it, dummy or not --
+  allocation is allocation. This probe therefore runs the tiny-config model produced by
+  ~/vllm-native/_glm53_tiny_model.py: identical architecture (mHC, KDA, MLA, indexer, MoE, MTP),
+  4 layers instead of 45, 8 experts instead of 288, `index_topk` 64 instead of 2048. It keeps the
+  real W4A16 quantization config (`--quant`) so the captured GEMMs are the serving GEMMs. The
+  result is a PER-LAYER bill of materials plus the once-per-step pieces; it is NOT a whole-step
+  node count, and reading it as one would be the same category error as pricing a kernel from a
+  guessed shape. Shrunken experts and index_topk change shapes, and therefore change split-K and
+  tile-count decisions inside kernels -- the kernel IDENTITY is representative, the node COUNT is
+  not, and nothing in this file should be quoted as a per-step total.
+* `--load-format dummy` allocates real buffers with garbage values. Nothing here depends on
+  values: the inventory is node topology. If a future capture path ever becomes data-dependent
+  (a shape chosen from a tensor), the probe's own numbers would change with the seed, and the
+  probe re-runs cheaply enough to notice that.
+* Capture must be PROVEN, not assumed. This box has already produced a run where CUDA graphs were
+  silently off (FINDINGS-sparse-runs-eager-cudagraph-none.md). PASS therefore requires graph
+  inventory records with a plausible node count, not a happy log line.
+
+Usage
+-----
+    python3 tools/gfx906_fence/capture_probe.py --layers 4 --deadline 1200
+    python3 tools/gfx906_fence/capture_probe.py --dry-run     # plan only, no GPU work
+
+Exit 0 on a proven capture, 1 on no capture, 2 on refused/unsafe start.
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent.parent
+NATIVE = Path("/home/user/vllm-native")
+TINY_GEN = NATIVE / "_glm53_tiny_model.py"
+REAL_MODEL = "/llm/vllm/GLM-5.3-Flash-W4A16-MTP"
+VLLM = REPO / ".venv/bin/vllm"
+PY = REPO / ".venv/bin/python"
+HIP_TRACE_SO = Path("/home/user/build/libgfx906_hip_trace.so")
+HEALTH = "http://127.0.0.1:8000/health"
+
+# The serving environment, as promoted. These choose which kernels get captured, so a probe that
+# omitted them would inventory a different model than the one we serve.
+SERVING_ENV = {
+    "VLLM_GLM5NEXT_DENSE_MLA": "0",       # sparse is the serving path, not the scaffold
+    "VLLM_GLM5NEXT_DSA_FORCE": "1",
+    "VLLM_GFX906_MQA_LOGITS_TILED": "1",
+    "VLLM_GFX906_PAGED_MQA_TILED": "1",
+    "VLLM_GFX906_SPARSE_CG": "1",         # without this there is no graph to inventory
+    "VLLM_GFX906_SPARSE_FUSED_DRAFT": "1",
+    "VLLM_GFX906_MHC_TRITON": "1",
+    "VLLM_CUSTOM_ALLREDUCE_ALGO": "2stage_pull",
+}
+
+
+def health() -> int:
+    try:
+        r = subprocess.run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", HEALTH],
+                           capture_output=True, text=True, timeout=15)
+        return int(r.stdout.strip() or 0)
+    except Exception:
+        return 0
+
+
+def free_vram_gib() -> float | None:
+    """Least free VRAM across cards, in GiB, or None if unreadable.
+
+    Checked because vLLM reads gpu-memory-utilization as a fraction of TOTAL and aborts at
+    startup if the cards are not that free -- an abort that looks like a model bug and is really
+    'someone else lives here'."""
+    try:
+        r = subprocess.run(["rocm-smi", "--showmeminfo", "vram", "--json"],
+                           capture_output=True, text=True, timeout=60)
+        d = json.loads(r.stdout)
+    except Exception:
+        return None
+    vals = []
+    for v in d.values():
+        try:
+            vals.append((int(v["VRAM Total Memory (B)"]) - int(v["VRAM Total Used Memory (B)"]))
+                        / 2**30)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return min(vals) if vals else None
+
+
+def refuse(reason: str) -> int:
+    print(f"REFUSED: {reason}", flush=True)
+    return 2
+
+
+def preflight(args) -> int | None:
+    """Safety gates, all of them cheap and all of them about the box hazard."""
+    pid = NATIVE / "window.pid"
+    if pid.exists():
+        try:
+            w = int(pid.read_text().strip())
+            os.kill(w, 0)
+            return refuse(f"a supervised window is running (pid {w} from window.pid). This probe "
+                          "takes all 8 GPUs for its capture phase; do not overlap it with a "
+                          "timing window -- the window's numbers would be garbage and its "
+                          "anchor would look wedged.")
+        except (ValueError, ProcessLookupError, PermissionError):
+            pass                      # stale pid file: not a running window
+    if not HIP_TRACE_SO.exists():
+        return refuse(f"{HIP_TRACE_SO} missing -- run tools/gfx906_fence/build_hip_trace.sh. "
+                      "Without the shim there is no inventory, only a boot.")
+    if not TINY_GEN.exists():
+        return refuse(f"{TINY_GEN} missing; the probe needs the tiny-config generator")
+    if os.system("pgrep -f '[v]llm serve' >/dev/null 2>&1") == 0:
+        return refuse("a vllm serve is already running (this probe uses port "
+                      f"{args.port} and all 8 GPUs)")
+    free = free_vram_gib()
+    if free is not None and args.gmu <= 0:
+        args.gmu = auto_gmu(free)
+        print(f"[probe] gpu-memory-utilization set to {args.gmu} "
+              f"(85% of {free:.1f} GiB free on the worst card)", flush=True)
+    if free is None:
+        print("[probe] could not read VRAM headroom (rocm-smi); continuing", flush=True)
+    elif free < args.min_free_gib:
+        return refuse(f"only {free:.1f} GiB free on the worst card; this probe needs "
+                      f"~{args.min_free_gib:.1f} GiB per card for the tiny dummy-weight model. "
+                      "llama-server holds ~25 GiB/card; the real 45-layer model needs 22.2 "
+                      "GiB/card and cannot run beside it at all.")
+    else:
+        print(f"[probe] VRAM headroom: {free:.1f} GiB free on the worst card", flush=True)
+    h = health()
+    if h != 200:
+        return refuse(f"llama-server on :8000 is not healthy (got {h}). This probe must leave it "
+                      "running -- it is the session that runs the probe. Fix that before adding "
+                      "GPU load, not after.")
+    return None
+
+
+def tiny_model(args, out: Path) -> Path:
+    """Generate (or reuse) the architecturally-identical tiny config."""
+    cfg = out / "config.json"
+    if cfg.exists() and not args.regen_model:
+        return out
+    out.mkdir(parents=True, exist_ok=True)
+    # The generator owns the tiny architecture (4 layers, 8 experts, per-layer schedules
+    # truncated to match). There are deliberately no --layers/--experts flags here: shrinking
+    # the model by editing config.json afterwards would need the same schedule-truncation logic,
+    # and a second copy of it is how a "tiny" model ends up with a schedule that does not match
+    # its layer count -- which would capture a graph for a model that does not exist.
+    # --quant is NOT optional for this purpose. Without it the generator drops
+    # quantization_config, and the capture then inventories UNQUANTIZED GEMMs instead of the
+    # W4A16 WNA16 kernels the checkpoint actually serves -- a bill of materials for a model we do
+    # not run, produced by a run that looked completely healthy.
+    cmd = [str(PY), str(TINY_GEN), str(out), "--real", Path(REAL_MODEL),
+           "--real-mla-dims", "--quant", "--mtp"]
+    print("[probe] generating tiny config:", " ".join(shlex.quote(str(c)) for c in cmd),
+          flush=True)
+    _ = (args.layers, args.experts)   # reported only; see comment above
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+    tail = (r.stdout + r.stderr).strip().splitlines()[-4:]
+    print("\n".join(tail)[:900], flush=True)
+    if cfg.exists():
+        try:
+            j = json.loads(cfg.read_text())
+            print(f"[probe] tiny config: layers={j.get('num_hidden_layers')} "
+                  f"experts={j.get('n_routed_experts')} "
+                  f"topk={j.get('num_experts_per_tok')} mtp={j.get('num_nextn_predict_layers')} "
+                  f"index_topk={j.get('index_topk')}", flush=True)
+        except (OSError, ValueError):
+            pass
+    if r.returncode != 0 or not cfg.exists():
+        raise SystemExit("tiny config generation failed; refusing to fall back to the real "
+                         "model, which cannot be allocated beside llama-server")
+    return out
+
+
+def auto_gmu(min_free_gib: float, total_gib: float = 32.0) -> float:
+    """gpu-memory-utilization that this machine can satisfy right now.
+
+    vLLM refuses to start unless *free* VRAM >= gpu_memory_utilization * TOTAL, and it states the
+    rule as a fraction of total -- which reads as "we have 32 GiB" to anyone who forgot that
+    llama-server is holding ~25 GiB of it. The probe therefore sizes its own ask from measured
+    free memory and takes 85% of it, leaving slack for activation and the graph pool. Without
+    this the run dies with 'Free memory on device cuda:6 (2.87/31.98 GiB) on startup is less than
+    desired' -- a memory-policy refusal that looks exactly like a model that cannot fit.
+    """
+    g = 0.85 * (min_free_gib / total_gib)
+    return max(0.05, min(0.95, round(g, 3)))
+
+
+def make_tp_compatible(cfg: Path, tp: int) -> list[str]:
+    """Round head-like counts up to a multiple of TP in the GENERATED config.
+
+    The tiny config shrinks heads (4 attention heads), and vLLM's SpeculativeConfig rejects
+    `heads % tp != 0` -- a fair rule, since a tensor-parallel shard of 4 heads over 8 ranks is
+    half a head each. Rounding the *generated artifact* is the right place for this: the
+    generator owns architecture, this only reconciles it with the chosen TP.
+
+    Printed field by field, because an inventory captured at 8 heads is not shaped like one
+    captured at 64, and a silent shape edit is precisely how a probe ends up describing a model
+    that nobody runs. Kernel IDENTITY survives this; node COUNTS and tile decisions do not.
+    """
+    try:
+        j = json.loads(cfg.read_text())
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"cannot read {cfg}: {exc}")
+    text = j.get("text_config", j)
+    changes: list[str] = []
+    for k, v in list(text.items()):
+        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
+            continue
+        # ONLY head-like counts. Including "expert" here sounded reasonable and was wrong: it
+        # rewrote num_experts_per_tok 2 -> 8 on an 8-expert model, i.e. every expert active,
+        # which is a different MoE and would have been captured as one. Top-k and expert counts
+        # are architecture; vLLM's TP rule is about sharding heads.
+        if "head" not in k:
+            continue
+        if v % tp == 0:
+            continue
+        new = ((v + tp - 1) // tp) * tp
+        text[k] = new
+        changes.append(f"{k}: {v} -> {new}")
+    if changes:
+        cfg.write_text(json.dumps(j, indent=2) + "\n")
+    return changes
+
+
+def serve_argv(model_dir: Path, args) -> list[str]:
+    """Serve argv: the serving path's structure, with the work removed.
+
+    Flags that change graph STRUCTURE are kept (TP, spec-decode, sparse backend, mHC route).
+    Flags that only produce throughput are shrunk (max-model-len, max-num-seqs), because the
+    node list does not depend on them and memory does.
+    """
+    spec = {"method": "mtp", "num_speculative_tokens": args.spec_tokens}
+    return [
+        "serve", str(model_dir),
+        "--served-model-name", "GLM-5.3-Flash",
+        "--tensor-parallel-size", str(args.tp),
+        "--load-format", "dummy",              # allocate, never read: no 117.5 s loader
+        "--max-model-len", str(args.max_model_len),
+        "--max-num-seqs", str(args.max_num_seqs),
+        "--gpu-memory-utilization", str(args.gmu),
+        # No --swap-space: this vLLM removed the flag and argparse dies on the whole boot.
+        # Bound the KV pool EXPLICITLY. Without this, vLLM sizes KV as
+        # (gpu_memory_utilization * total) - its_own_usage, which is a number computed as if the
+        # machine were empty -- and then tries to allocate it. Beside llama-server that
+        # allocation is the thing that OOMs, and the crash names the allocator, not the sizing
+        # rule. Block count is the honest knob here: the probe never runs a request, so it needs
+        # enough blocks to satisfy a dummy run, not a working set.
+        "--num-gpu-blocks-override", str(args.gpu_blocks),
+        "--skip-mm-profiling",
+        "--speculative-config", json.dumps(spec),
+        "--host", "127.0.0.1", "--port", str(args.port),
+    ] + (["--enforce-eager"] if args.enforce_eager else [])
+    # No "--no-enforce-eager": vLLM declares --enforce-eager as a store-true flag, so the
+    # negative form is an argparse error and the whole boot dies on the command line. Omitting
+    # the flag is what "graphs on" means here.
+
+
+def graph_records(trace_glob: str):
+    """Parse `# graph` / `# kernel` records straight out of the traces."""
+    graphs, cur = [], None
+    for path in sorted(glob.glob(trace_glob)):
+        try:
+            fh = open(path, errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for ln in fh:
+                p = ln.split()
+                if len(p) > 2 and p[0] == "#" and p[1] == "graph":
+                    d = dict(x.split("=", 1) for x in p[2:] if "=" in x)
+                    d["file"] = os.path.basename(path)
+                    d["_k"] = 0
+                    graphs.append(d)
+                    cur = d
+                elif len(p) > 2 and p[0] == "#" and p[1] == "kernel" and cur is not None:
+                    try:
+                        cur["_k"] += int(p[2])
+                    except ValueError:
+                        pass
+    return graphs
+
+
+def kill_group(proc: subprocess.Popen, why: str) -> None:
+    """TERM the process group, then the group again harder if it lingers.
+
+    vLLM's teardown after a mid-capture kill is slow and noisy; that is expected and is not a
+    bug to chase. What matters is that nothing keeps the cards: a wedged 8-rank job holds its
+    devices and starves the serving session.
+    """
+    if proc.poll() is not None:
+        return
+    print(f"[probe] stopping server ({why})", flush=True)
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    for _ in range(40):
+        if proc.poll() is not None:
+            break
+        time.sleep(1)
+    else:
+        print("[probe] still alive after 40 s of SIGTERM; sending SIGKILL to the group",
+              flush=True)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--layers", type=int, default=4)
+    ap.add_argument("--experts", type=int, default=8)
+    ap.add_argument("--tp", type=int, default=8)
+    ap.add_argument("--spec-tokens", type=int, default=2)
+    ap.add_argument("--max-model-len", type=int, default=512)
+    ap.add_argument("--max-num-seqs", type=int, default=8)
+    ap.add_argument("--gmu", type=float, default=0.0,
+                    help="0 = auto-size from measured free VRAM (see auto_gmu). Note the flag is "
+                         "a fraction of TOTAL, so beside llama-server it is a ceiling on the "
+                         "whole machine rather than a budget for us")
+    ap.add_argument("--port", type=int, default=8123)
+    ap.add_argument("--deadline", type=float, default=1500.0)
+    ap.add_argument("--gpu-blocks", type=int, default=512,
+                    help="explicit KV size; 512 blocks is ample for a dummy run and keeps the "
+                         "allocation inside whatever the resident server left behind")
+    ap.add_argument("--top", type=int, default=25)
+    ap.add_argument("--min-free-gib", type=float, default=2.0)
+    ap.add_argument("--min-nodes", type=int, default=8,
+                    help="a captured decode graph must hold at least this many kernel nodes")
+    ap.add_argument("--out", default=str(NATIVE / "capture_probe"))
+    ap.add_argument("--regen-model", action="store_true")
+    ap.add_argument("--enforce-eager", action="store_true",
+                    help="deliberately negative control: expect FAIL, to prove the gate can fail")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    out = Path(args.out)
+    trace_dir = out / "traces"
+    print(f"[probe] model=tiny(dummy) layers={args.layers} experts={args.experts} tp={args.tp} "
+          f"spec={args.spec_tokens} gmu={args.gmu}", flush=True)
+
+    bad = preflight(args)
+    if bad is not None:
+        return bad
+
+    model_dir = tiny_model(args, out / "tiny")
+    for ch in make_tp_compatible(model_dir / "config.json", args.tp):
+        print(f"[probe] TP reconciliation in tiny config: {ch}", flush=True)
+    argv = serve_argv(model_dir, args)
+    # The shim substitutes %p with each rank's pid; glob must therefore ask for the
+    # SUBSTITUTED names. Passing the template ("trace_%p.txt") matches nothing, and the probe sat
+    # out its entire deadline reporting "no capture" while 256 graph records sat on disk.
+    trace_tmpl = str(trace_dir / "trace_%p.txt")
+    trace_glob = trace_tmpl.replace("%p", "*")
+    env = dict(os.environ)
+    env.update(SERVING_ENV)
+    env["HIP_VISIBLE_DEVICES"] = "0,1,2,3,4,5,6,7"
+    env["VLLM_WORKER_MULTIPROC_METHOD"] = "fork"
+    env["GFX906_HIP_TRACE_FILE"] = trace_tmpl
+    env["GFX906_HIP_TRACE_GRAPHS"] = "1"
+    env["GFX906_HIP_TRACE_EVERYSEC"] = "0"      # topology run: no host-time census wanted
+    env["VLLM_GFX906_TRITON_MAP"] = "1"
+    # APPEND. ~/vllm-native-env.sh preloads the NCCL shim that libtorch_hip resolves
+    # ncclCommResume from; replacing LD_PRELOAD makes torch fail to import and the run looks
+    # like a broken probe instead of a broken command line.
+    env["LD_PRELOAD"] = " ".join(dict.fromkeys(
+        [str(HIP_TRACE_SO)] + [p for p in (env.get("LD_PRELOAD") or "").split() if p]))
+
+    if args.dry_run:
+        print("[probe] dry run; argv would be:\n  ", " ".join(shlex.quote(x) for x in argv),
+              flush=True)
+        print(f"[probe] traces -> {trace_tmpl} (read back as {trace_glob})\n[probe] env adds: "
+              f"{', '.join(sorted(SERVING_ENV))}, LD_PRELOAD={env['LD_PRELOAD']}", flush=True)
+        print("[probe] no weights read, no KV filled, no requests served, llama-server untouched",
+              flush=True)
+        return 0
+
+    trace_dir.mkdir(parents=True, exist_ok=True)
+    for f in glob.glob(str(trace_dir / "trace_*.txt")):
+        os.unlink(f)
+    log = open(out / "probe_server.log", "w")
+    # The env script must be SOURCED (it sets LD_LIBRARY_PATH for rccl-gfx906 and LD_PRELOAD);
+    # run through bash -lc so the child inherits exactly the serving environment.
+    shell = "source ~/vllm-native-env.sh >/dev/null 2>&1; " + " ".join(
+        [shlex.quote(str(VLLM))] + [shlex.quote(a) for a in argv])
+    t0 = time.time()
+    proc = subprocess.Popen(["bash", "-lc", shell], stdout=log, stderr=subprocess.STDOUT,
+                            env=env, preexec_fn=os.setsid, cwd=str(out))
+    print(f"[probe] server pid={proc.pid}; log {out/'probe_server.log'}; deadline "
+          f"{args.deadline:.0f}s", flush=True)
+
+    captured: list[dict] = []
+    reason = "deadline expired with no capture"
+    try:
+        while time.time() - t0 < args.deadline:
+            if proc.poll() is not None:
+                reason = f"server exited early rc={proc.returncode} (see probe_server.log)"
+                break
+            graphs = graph_records(trace_glob)
+            # A log line saying capture finished is evidence, not decoration: if the shim ever
+            # stops binding, the probe must report "no inventory" rather than "no capture",
+            # because those two failures mean opposite things about the engine.
+            big = [g for g in graphs if int(g.get("kernel_nodes", 0)) >= args.min_nodes]
+            if big:
+                captured = big
+                reason = (f"captured {len(big)} graph(s), max kernel_nodes="
+                          f"{max(int(g['kernel_nodes']) for g in big)}")
+                break
+            time.sleep(5)
+    except KeyboardInterrupt:
+        reason = "interrupted"
+    finally:
+        kill_group(proc, reason if not captured else "capture recorded; nothing to serve")
+        log.close()
+
+    graphs = graph_records(trace_glob)
+    print(f"\n[probe] {reason}", flush=True)
+    print(f"[probe] graph records in traces: {len(graphs)}; elapsed {time.time()-t0:.0f}s",
+          flush=True)
+    for g in graphs[:8]:
+        print(f"   {g['file']}: nodes={g.get('nodes')} kernel_nodes={g.get('kernel_nodes')} "
+              f"distinct={g.get('distinct_kernels')} via={g.get('via')}", flush=True)
+
+    if not captured and "less than desired" in (out / "probe_server.log").read_text(
+            errors="replace"):
+        print("[probe] this was a VRAM *policy* refusal, not an out-of-memory. "
+              "gpu-memory-utilization is a fraction of TOTAL and llama-server holds most of it; "
+              "re-run with --gmu below the free fraction, or shrink llama-server's KV cache.",
+              flush=True)
+
+    if not captured:
+        try:
+            logtxt = (out / "probe_server.log").read_text(errors="replace")
+        except OSError:
+            logtxt = ""
+        if "Graph capturing finished" in logtxt:
+            print("\n[probe] the SERVER REPORTS CAPTURE FINISHED but no inventory records were "
+                  "found. That is an instrumentation failure, not an engine failure: check that "
+                  "LD_PRELOAD reached the workers and that the graph-instantiate wrappers still "
+                  "bind (tools/gfx906_fence/test_graph_inventory.sh).", flush=True)
+    if not captured:
+        print("\nCAPTURE-PROBE: FAIL -- no captured graph met --min-nodes "
+              f"{args.min_nodes}. Read that as a result: either CUDA graphs did not engage "
+              "(check VLLM_GFX906_SPARSE_CG, and see FINDINGS-sparse-runs-eager-cudagraph-none.md) "
+              "or the tiny config took a different code path than serving.", flush=True)
+        h = health()
+        print(f"[probe] llama-server health after run: {h} (must be 200)", flush=True)
+        return 1
+
+    print("\n[probe] bill of materials (counts are NODES, not time):", flush=True)
+    subprocess.run([str(PY), str(REPO / "tools/gfx906_fence/join_inventory.py"), trace_glob,
+                    "--top", str(args.top), "--aggregate"], check=False)
+    h = health()
+    print(f"\n[probe] llama-server health after run: {h} (must be 200)", flush=True)
+    print("CAPTURE-PROBE: PASS" if h == 200 else
+          "CAPTURE-PROBE: PASS(capture) BUT llama-server health lost -- restore before anything "
+          "else", flush=True)
+    return 0 if h == 200 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -303,6 +303,100 @@ static fn_demangle_t r_demangle;
 #define MAX_NODES 200000
 static hipGraphNode_t *g_nodes;
 
+/* Module-function names, learned by interposing hipModuleGetFunction.
+ *
+ * dladdr cannot name a kernel that was loaded as a *module* function -- which is every Triton
+ * kernel and every aiter/composable-kernel .hsaco -- so on the engine's own sparse-decode call
+ * path 6 of 9 graph nodes came back as bare addresses. But anything that launches a module
+ * kernel must first obtain its handle, and it obtains it by calling
+ *     hipModuleGetFunction(&fn, mod, "kernel_name")
+ * with the name as a plain C string. That is an authoritative address->name map for the exact
+ * set of kernels the process can launch, and it needs no cooperation from Python.
+ *
+ * Table is linear and tiny (tens to a few hundred entries); writes happen at load time only,
+ * never on a launch path. */
+#define MODSYM_MAX 4096
+static void *mod_sym_fn[MODSYM_MAX];
+static char mod_sym_nm[MODSYM_MAX][160];
+static int mod_sym_n = 0;
+static int mod_sym_overflow = 0;
+static long mod_sym_calls = 0;      /* hipModuleGetFunction calls actually intercepted */
+static long mod_sym_unresolved = 0;   /* inventory nodes that fell back to a bare address */
+
+/* Which file a `lib:<name>+0x<offset>` actually came from. The offset is only meaningful with
+ * the path, and the path is only stable if we record it once per process rather than making the
+ * report guess between site-packages, /usr/lib and a private prefix. */
+static char lib_map[64][2][256];
+static int lib_map_n = 0;
+
+static void lib_map_record(const char *base, const char *path) {
+    if (!base || !path) return;
+    for (int i = 0; i < lib_map_n; i++) if (!strcmp(lib_map[i][0], base)) return;
+    if (lib_map_n >= 64) return;
+    snprintf(lib_map[lib_map_n][0], 256, "%s", base);
+    snprintf(lib_map[lib_map_n][1], 256, "%s", path);
+    lib_map_n++;
+    if (!out_path[0]) return;
+    char rec[600];
+    int n = snprintf(rec, sizeof(rec), "# libmap %s %s\n", base, path);
+    if (n <= 0) return;
+    int fd = open(out_path, O_WRONLY | O_APPEND);
+    if (fd >= 0) { ssize_t w = write(fd, rec, (size_t)n); (void)w; close(fd); }
+}
+
+static const char *mod_sym_lookup(void *fn) {
+    for (int i = 0; i < mod_sym_n; i++) if (mod_sym_fn[i] == fn) return mod_sym_nm[i];
+    return NULL;
+}
+
+static void mod_sym_record(void *fn, const char *name) {
+    if (!fn || !name) return;
+    for (int i = 0; i < mod_sym_n; i++) if (mod_sym_fn[i] == fn) return;   /* first name wins */
+    if (mod_sym_n >= MODSYM_MAX) { mod_sym_overflow = 1; return; }
+    mod_sym_fn[mod_sym_n] = fn;
+    snprintf(mod_sym_nm[mod_sym_n], sizeof(mod_sym_nm[0]), "%s", name);
+    mod_sym_n++;
+}
+
+/* Append the learned map so a report can join offline too, in the same `# sym` format the
+ * Python symbol writer uses -- one format, two producers, one joiner. */
+static void mod_sym_dump(void) {
+    if (!out_path[0]) return;
+    size_t need = 128 + (size_t)mod_sym_n * 224;
+    char *buf = (char *)malloc(need);
+    if (!buf) return;
+    /* The header is written even when the table is empty, and carries the intercept count.
+     * "No symbol map" and "the wrapper never bound" produced identical output the first time
+     * this was wired up, and the difference decides whether the tool or the workload is wrong. */
+    size_t used = (size_t)snprintf(buf, need,
+                                   "# symmap pid=%d n=%d origin=hipModuleGetFunction "
+                                   "getfunction_calls=%ld addr_only_nodes=%ld%s\n",
+                                   (int)getpid(), mod_sym_n, mod_sym_calls, mod_sym_unresolved,
+                                   mod_sym_overflow ? " (TRUNCATED)" : "");
+    for (int i = 0; i < mod_sym_n && used + 224 < need; i++)
+        used += (size_t)snprintf(buf + used, need - used, "# sym func=0x%lx mod=0x0 name=%s\n",
+                                 (unsigned long)(uintptr_t)mod_sym_fn[i], mod_sym_nm[i]);
+    int fd = open(out_path, O_WRONLY | O_APPEND);
+    if (fd >= 0) { ssize_t w = write(fd, buf, used); (void)w; close(fd); }
+    free(buf);
+}
+
+typedef hipError_t (*fn_module_get_function_t)(hipFunction_t *fun, hipModule_t mod,
+                                               const char *name);
+static fn_module_get_function_t r_module_get_function;
+
+WRAP(hipError_t, hipModuleGetFunction,
+     (hipFunction_t * fun, hipModule_t mod, const char *name), HIP_ERROR_NOT_INITIALIZED)
+    hipError_t rc = real_hipModuleGetFunction(fun, mod, name);
+    /* Record the name the caller asked for, keyed by the handle it was handed. This is the only
+     * source that covers NON-Triton module kernels (aiter .hsaco, hiprtc, cutlass packaged in a
+     * module), which Triton's load hook cannot see: on the in-situ sparse path 3 of 9 nodes were
+     * exactly those, and they stayed anonymous until this wrapper existed. */
+    mod_sym_calls++;
+    if (rc == hipSuccess && fun && name) mod_sym_record((void *)*fun, name);
+    return rc;
+}
+
 static void graph_inventory(hipGraph_t graph, const char *via) {
     if (getenv("GFX906_HIP_TRACE_GRAPHS_DEBUG"))
         fprintf(stderr, "[hip-trace] inventory: entry graphs_on=%d graph=%p via=%s\n",
@@ -336,25 +430,58 @@ static void graph_inventory(hipGraph_t graph, const char *via) {
         if (r_node_type(g_nodes[i], &t) != hipSuccess) continue;
         if (t != hipGraphNodeTypeKernel) continue;
         kern++;
-        const char *nm = "?";
+        /* NULL means "still unnamed" so the three sources chain: module-handle table (learned
+         * from hipModuleGetFunction), then dladdr host stub, then the address itself. The first
+         * version initialised this to "?", which made every fallback dead code -- a sentinel
+         * that is never false cannot gate anything. */
+        const char *nm = NULL;
         char buf[192]; buf[0] = 0;
         if (r_knp) {
             hipKernelNodeParams kp;
             memset(&kp, 0, sizeof(kp));
             if (r_knp(g_nodes[i], &kp) == hipSuccess && kp.func) {
-                Dl_info di;
-                if (dladdr(kp.func, &di) && di.dli_sname) {
-                    nm = di.dli_sname;
-                    if (r_demangle && di.dli_sname[0] == '_' && di.dli_sname[1] == 'Z') {
-                        char *d = r_demangle(di.dli_sname, NULL, NULL, NULL);
-                        if (d) { snprintf(buf, sizeof(buf), "%s", d); free(d); nm = buf; }
-                    }
-                } else {
-                    snprintf(buf, sizeof(buf), "module:%p", kp.func);
+                const char *ms = mod_sym_lookup((void *)kp.func);
+                if (ms) {
+                    snprintf(buf, sizeof(buf), "%s", ms);
                     nm = buf;
+                } else {
+                    Dl_info di;
+                    int dl_ok = dladdr(kp.func, &di);
+                    if (dl_ok && di.dli_sname) {
+                        nm = di.dli_sname;      /* mangled still beats anonymous */
+                        if (r_demangle && di.dli_sname[0] == '_' && di.dli_sname[1] == 'Z') {
+                            char *d = r_demangle(di.dli_sname, NULL, NULL, NULL);
+                            if (d) { snprintf(buf, sizeof(buf), "%s", d); free(d); nm = buf; }
+                        }
+                    } else {
+                        /* Address as identity: counted, never dropped.
+                         *
+                         * If dladdr knew the FILE but not the symbol, this is a hidden/local
+                         * kernel inside a shared library -- not a module function at all, which
+                         * is why interposing hipModuleGetFunction returned nothing for it
+                         * (getfunction_calls=0 proved that, and disproved my first guess). Emit
+                         * `lib:<basename>+0x<offset>` so the offset can be resolved OFFLINE
+                         * against `nm -C --defined-only`, which sees local symbols that dladdr
+                         * refuses to return. A bare load address is unresolvable across runs;
+                         * a file plus offset is stable and reviewable. */
+                        mod_sym_unresolved++;
+                        if (dl_ok && di.dli_fname && di.dli_fbase) {
+                            unsigned long off = (unsigned long)((char *)kp.func -
+                                                                (char *)di.dli_fbase);
+                            const char *base = strrchr(di.dli_fname, '/');
+                            base = base ? base + 1 : di.dli_fname;
+                            lib_map_record(base, di.dli_fname);
+                            snprintf(buf, sizeof(buf), "lib:%s+0x%lx", base, off);
+                        } else {
+                            snprintf(buf, sizeof(buf), "module:0x%lx",
+                                     (unsigned long)(uintptr_t)kp.func);
+                        }
+                        nm = buf;
+                    }
                 }
             }
         }
+        if (!nm) nm = "?";   /* node had no usable func: still a kernel node, still counted */
         snprintf(buf, 0, "");   /* no-op; keeps buf live for the compare below */
         char key[192];
         snprintf(key, sizeof(key), "%s", nm);
@@ -411,21 +538,21 @@ WRAP(hipError_t, hipGraphInstantiate,
      (hipGraphExec_t * pe, hipGraph_t g, hipGraphNode_t * errnode, char * logbuf,
       size_t buflen), HIP_ERROR_NOT_INITIALIZED)
     hipError_t rc = real_hipGraphInstantiate(pe, g, errnode, logbuf, buflen);
-    if (rc == hipSuccess) graph_inventory(g, "instantiate");
+    if (rc == hipSuccess) { graph_inventory(g, "instantiate"); mod_sym_dump(); }
     return rc;
 }
 WRAP(hipError_t, hipGraphInstantiateWithParams,
      (hipGraphExec_t * pe, hipGraph_t g, hipGraphInstantiateParams * params),
      HIP_ERROR_NOT_INITIALIZED)
     hipError_t rc = real_hipGraphInstantiateWithParams(pe, g, params);
-    if (rc == hipSuccess) graph_inventory(g, "instantiate_with_params");
+    if (rc == hipSuccess) { graph_inventory(g, "instantiate_with_params"); mod_sym_dump(); }
     return rc;
 }
 WRAP(hipError_t, hipGraphInstantiateWithFlags,
      (hipGraphExec_t * pe, hipGraph_t g, unsigned long long flags),
      HIP_ERROR_NOT_INITIALIZED)
     hipError_t rc = real_hipGraphInstantiateWithFlags(pe, g, flags);
-    if (rc == hipSuccess) graph_inventory(g, "instantiate_with_flags");
+    if (rc == hipSuccess) { graph_inventory(g, "instantiate_with_flags"); mod_sym_dump(); }
     return rc;
 }
 WRAP(hipError_t, hipStreamSynchronize, (hipStream_t st), HIP_ERROR_NOT_INITIALIZED)

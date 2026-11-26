@@ -8,6 +8,7 @@
  *   objdump -T /usr/lib/x86_64-linux-gnu/libamdhip64.so | grep -E 'hip(Graph|Launch)'
  *   hipLaunchKernel                 hip_4.2
  *   hipGraphLaunch                  hip_4.3
+ *   hipModuleGetFunction            hip_4.2   (interposed to learn module-kernel names)
  *   hipGraphInstantiate             hip_4.3
  *   hipGraphGetNodes                hip_4.4   (called through dlsym, not interposed)
  *   hipGraphInstantiateWithFlags    hip_4.5
@@ -27,6 +28,7 @@ hip_4.2 {
         hipMemcpy;
         hipMemcpyAsync;
         hipMemsetAsync;
+        hipModuleGetFunction;
     local:
         *;
 };

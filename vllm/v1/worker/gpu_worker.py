@@ -17,6 +17,15 @@ import torch.nn as nn
 
 import vllm.envs as envs
 from vllm import gfx906_ablate, gfx906_step_timer
+from vllm.gfx906_triton_map import bootstrap_if_enabled as _gfx906_triton_map_bootstrap
+
+# Installed at module import, i.e. before this worker compiles or loads a single kernel, and in
+# every worker process whether it was forked or spawned. Both halves of that matter: a hook
+# registered only in the API-server process is absent from a spawned worker, and a hook
+# installed after warmup misses every kernel the warmup loaded -- either way the graph inventory
+# still has its nodes, they are just anonymous, which is indistinguishable from a graph full of
+# unnamed work. No-ops unless VLLM_GFX906_TRITON_MAP or GFX906_HIP_TRACE_FILE is set.
+_gfx906_triton_map_bootstrap()
 from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
