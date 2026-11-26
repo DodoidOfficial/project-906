@@ -168,14 +168,53 @@ def clock_stats(path: Path) -> dict:
         "clk_pcie_busy": sorted(p for p in pcie_busy if p)[:3],
     }
     if sclk_busy:
+        # Distribution, not minimum. Window 20261125-1955 is the object lesson: 94% of its
+        # busy samples were at mclk 1000 (max) and 75% at sclk 1725 (max), and the minimum
+        # came from 21 samples out of 5336 -- 0.4%. Reported as "sag 46.4%" that reads as a
+        # DVFS finding when the run had none, and it came within one careless sentence of
+        # overturning a caller who was right. A minimum is a question ("how often, and was
+        # it during the scored reps?"), so the verdict below is computed from the fractions
+        # and the minimum is kept only as a labelled outlier count.
+        mxx = max(mclk_busy) if mclk_busy else 0
+        n = len(sclk_busy)
+        # "at max" tolerates the intermediate DPM states, which are NOT sag: this box steps
+        # sclk 1725 -> 1606 -> 1485 -> ... and 1606 is 93% of max, i.e. the card is boosted
+        # and merely not at the top bin. A 95% tolerance would have called window 20261125-
+        # 1955's perfectly healthy run "clocks not pinned" (75% at max) and manufactured the
+        # DVFS finding all over again, in the opposite direction.
+        at_s = sum(1 for s in sclk_busy if s >= mx * 0.90)
+        at_m = sum(1 for m in mclk_busy if m >= mxx * 0.90) if mclk_busy else 0
+        low_s = sum(1 for s in sclk_busy if s < mx * 0.75)
+        low_pct = round(100.0 * low_s / n, 1)
+        out["clk_busy_n"] = n
+        out["clk_busy_sclk_at_max_pct"] = round(100.0 * at_s / n, 1)
+        out["clk_busy_mclk_at_max_pct"] = round(100.0 * at_m / max(1, len(mclk_busy)), 1)
+        out["clk_busy_sclk_p50"] = int(statistics.median(sclk_busy))
         out["clk_busy_sclk_min"] = min(sclk_busy)
-        out["clk_busy_sag_pct"] = round(100.0 * (1.0 - min(sclk_busy) / mx), 1)
-        out["clk_busy_mclk_min"] = min(mclk_busy)
+        out["clk_busy_sclk_low_n"] = low_s
+        out["clk_busy_sclk_low_pct"] = low_pct
+        out["clk_busy_mclk_min"] = min(mclk_busy) if mclk_busy else None
+        # Retained for continuity with older rows, explicitly labelled as the outlier
+        # statistic it is -- do not read it as "the clocks sagged by this much".
+        out["clk_busy_sag_pct_outlier"] = round(100.0 * (1.0 - min(sclk_busy) / mx), 1)
+        if (out["clk_busy_sclk_at_max_pct"] >= 90.0
+                and out["clk_busy_mclk_at_max_pct"] >= 90.0
+                and low_pct <= 2.0):
+            out["clk_verdict"] = (f"clocks pinned at max under load (sclk {mx} MHz in "
+                                  f"{out['clk_busy_sclk_at_max_pct']}% of busy samples, "
+                                  f"mclk {mxx} MHz in {out['clk_busy_mclk_at_max_pct']}%) "
+                                  f"-- DVFS excluded; {low_s} low sample(s) are outliers")
+        else:
+            out["clk_verdict"] = (f"clocks NOT pinned: only "
+                                  f"{out['clk_busy_sclk_at_max_pct']}% of busy samples at "
+                                  f"sclk max and {out['clk_busy_mclk_at_max_pct']}% at mclk "
+                                  f"max -- DVFS is a live candidate for this arm")
     else:
         # Named rather than left blank: a sampler that ran outside the load window must not
         # be readable as "clocks were fine".
         out["clk_busy_sclk_min"] = None
-        out["clk_busy_sag_pct"] = None
+        out["clk_busy_sag_pct_outlier"] = None
+        out["clk_verdict"] = "no busy samples -- DVFS neither confirmed nor excluded"
         out["clk_note"] = (f"no sample reached {BUSY_PCT}% utilisation -- the sampler ran "
                            "outside the load window, so DVFS is neither confirmed nor "
                            "excluded by this run")

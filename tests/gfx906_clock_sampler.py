@@ -54,8 +54,10 @@ def test_steady_clocks_under_load_report_no_sag(tmp_path):
     p = _write(tmp_path, [{"sclk_mhz": 1180, "mclk_mhz": 1000, "use_pct": 95,
                            "pcie": "0 (8.0GT/s x16)"}] * 20)
     got = cs.clock_stats(p)
-    assert got["clk_busy_sag_pct"] == 0.0, got
+    assert got["clk_busy_sag_pct_outlier"] == 0.0, got
     assert got["clk_busy_sclk_min"] == 1180, got
+    assert got["clk_busy_sclk_at_max_pct"] == 100.0, got
+    assert got["clk_verdict"].startswith("clocks pinned"), got
     assert got["clk_pcie_busy"] == ["0 (8.0GT/s x16)"], got
     assert "clk_note" not in got or not got["clk_note"], got
 
@@ -66,9 +68,36 @@ def test_a_real_dvfs_sag_under_load_is_caught(tmp_path):
     rows += [{"sclk_mhz": 400, "mclk_mhz": 350, "use_pct": 80,
               "pcie": "0 (8.0GT/s x16)"}] * 10
     got = cs.clock_stats(_write(tmp_path, rows))
-    # The statistic is the busy MINIMUM against the observed maximum: 400/1180 -> 66% sag.
-    assert got["clk_busy_sag_pct"] == pytest.approx(66.1, abs=0.2), got
+    # Half the samples at 400 MHz is a real sag: 50% of busy samples below 75% of max, and
+    # the outlier statistic says 66.1% (400/1180) which is the right question to ask.
+    assert got["clk_busy_sag_pct_outlier"] == pytest.approx(66.1, abs=0.2), got
     assert got["clk_busy_sclk_min"] == 400, got
+    assert got["clk_busy_sclk_low_pct"] == 50.0, got
+    assert got["clk_verdict"].startswith("clocks NOT pinned"), got
+    assert "live candidate" in got["clk_verdict"], got
+
+
+def test_this_box_s_real_clock_histogram_is_called_clean(tmp_path):
+    """The distribution behind window 20261125-1955, as sampled.
+
+    sclk 1725/1606/1485 are intermediate DPM states, not sag -- 1606 is 93% of max, so a
+    tolerance that only accepted the top bin would call this run "not pinned" and invent a
+    DVFS finding. And the 21 samples at 925 MHz out of 4253 busy samples are exactly what the
+    minimum reports as "sag 46.4%": a statistic that turns 0.5% of samples into a headline
+    would have spent the evening disproving a caller who was right about the box.
+    """
+    rows = ([{"sclk_mhz": 1725, "mclk_mhz": 1000, "use_pct": 100}] * 3292
+            + [{"sclk_mhz": 1606, "mclk_mhz": 1000, "use_pct": 100}] * 705
+            + [{"sclk_mhz": 1485, "mclk_mhz": 800, "use_pct": 100}] * 248
+            + [{"sclk_mhz": 1386, "mclk_mhz": 800, "use_pct": 100}] * 16
+            + [{"sclk_mhz": 925, "mclk_mhz": 350, "use_pct": 100}] * 21)
+    got = cs.clock_stats(_write(tmp_path, rows))
+    assert got["clk_busy_sclk_at_max_pct"] == pytest.approx(94.0, abs=0.2), got
+    assert got["clk_busy_mclk_at_max_pct"] == pytest.approx(94.0, abs=0.2), got
+    assert got["clk_busy_sag_pct_outlier"] == pytest.approx(46.4, abs=0.2), got
+    assert got["clk_busy_sclk_low_pct"] <= 0.5, got
+    assert got["clk_verdict"].startswith("clocks pinned"), got
+    assert "DVFS excluded" in got["clk_verdict"], got
 
 
 def test_idle_clocks_are_not_reported_as_a_clean_result(tmp_path):
@@ -81,8 +110,9 @@ def test_idle_clocks_are_not_reported_as_a_clean_result(tmp_path):
     p = _write(tmp_path, [{"sclk_mhz": 925, "mclk_mhz": 350, "use_pct": 0,
                            "pcie": "0 (8.0GT/s x8)"}] * 15)
     got = cs.clock_stats(p)
-    assert got["clk_busy_sag_pct"] is None, got
+    assert got["clk_busy_sag_pct_outlier"] is None, got
     assert got["clk_busy_sclk_min"] is None, got
+    assert "neither confirmed nor excluded" in got["clk_verdict"], got
     assert "neither confirmed nor excluded" in got["clk_note"], got
     assert got["clk_busy_frac_pct"] == 0.0, got
 
@@ -100,7 +130,7 @@ def test_mixed_link_widths_are_visible_under_load(tmp_path):
               "pcie": "0 (8.0GT/s x8)"} for _ in range(5)]
     got = cs.clock_stats(_write(tmp_path, rows))
     assert len(got["clk_pcie_busy"]) == 2, got
-    assert got["clk_busy_sag_pct"] == 0.0, got
+    assert got["clk_busy_sag_pct_outlier"] == 0.0, got
 
 
 def test_missing_or_unparseable_csv_is_named_not_zero(tmp_path):
