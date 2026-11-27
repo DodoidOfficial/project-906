@@ -3,6 +3,7 @@
 
 
 import os
+import sys   # used by the AR census call-site walk; a missing import here fails silently inside a try/except
 
 import torch
 from torch.distributed import ProcessGroup
@@ -114,6 +115,41 @@ _gfx906_install_exit_report()
 _GFX906_AR_ON = None
 _GFX906_AR_N = 0
 _GFX906_AR_BY: dict = {}
+# Where the DECLINED collectives come from. Sizes alone could not answer the question that matters for
+# the 128 KiB ceiling: a 200 KiB all-reduce is worth chasing only if it happens in the workload we care
+# about, and the anchor census showed 200 KiB requested 376 times without saying whether that was c=3
+# decode, draft-verify, or prefill chunks. Site labels answer it; sizes cannot.
+#
+# Cost is the reason this is declined-only. Collectives run hundreds of times per step, so a frame walk on
+# every call would be measuring the census. Declines are the rare, decision-relevant case.
+_GFX906_AR_SITES: dict = {}
+# Named files only. A substring heuristic like "skip anything mentioning gfx906" looks tidy and silently
+# ate the first test written against this feature, because the test file itself is named gfx906_*.py --
+# which is the general hazard of skipping frames by pattern instead of by name.
+_AR_SKIP_FILES = ("cuda_communicator.py", "communication_op.py", "parallel_state.py",
+                  "custom_all_reduce.py", "torch_function.py", "utils.py",
+                  "gfx906_ablate.py", "gfx906_region_timer.py", "gfx906_step_timer.py")
+
+
+def _gfx906_ar_call_site(limit: int = 16) -> str:
+    """First frame outside the communication plumbing, as `file:function`.
+
+    `co_first_lineno` rather than `f_lineno` on purpose: a function that all-reduces from several branches
+    must land in ONE bucket, or the table splits into a dozen rows that each mean nothing.
+    """
+    try:
+        frame = sys._getframe(1)
+        for _ in range(limit):
+            if frame is None:
+                break
+            code = frame.f_code
+            base = code.co_filename.rsplit("/", 1)[-1]
+            if base not in _AR_SKIP_FILES:
+                return f"{base}:{code.co_name}"
+            frame = frame.f_back
+        return "<beyond-scan>"
+    except Exception:
+        return "<site-error>"
 _GFX906_AR_REPORTED = 0
 
 
@@ -144,6 +180,15 @@ def gfx906_ar_census(input_, ca_comm, pynccl_comm, symm_pred) -> None:
         why = "taken" if custom else (
             "mod16" if nbytes % 16 else
             "not_weak_contiguous" if not weak else "ceiling_or_disabled")
+        if not custom:
+            # Declined only: attribute the traffic to a caller and a phase (capture vs eager serve), so
+            # "the band is being hit" can be read as "by this code, in this mode".
+            try:
+                cap = bool(torch.cuda.is_current_stream_capturing())
+            except Exception:
+                cap = False
+            skey = (_gfx906_ar_call_site(), "capture" if cap else "serve", nbytes, why)
+            _GFX906_AR_SITES[skey] = _GFX906_AR_SITES.get(skey, 0) + 1
         key = (nbytes, "pull" if custom else "declined", "symm_wins_ahead" if symm else "-", why)
         _GFX906_AR_N += 1
         _GFX906_AR_BY[key] = _GFX906_AR_BY.get(key, 0) + 1
@@ -171,6 +216,18 @@ def gfx906_ar_report(reason: str = "exit") -> None:
                   f"ahead_of_custom={symm:16s} decline={why}", flush=True)
         if _GFX906_AR_N == 0:
             print("  [gfx906-ar] CENSUS NEVER REACHED -- this is not the path the engine uses",
+                  flush=True)
+        # Declined traffic by caller and phase. This is the column that says whether raising the two-shot
+        # ceiling is a c=1 lever, a concurrency lever, or a prefill-only lever.
+        if _GFX906_AR_SITES:
+            print("  [gfx906-ar] declined collectives by call site:", flush=True)
+            for (site, phase, nbytes, why), n in sorted(_GFX906_AR_SITES.items(),
+                                                        key=lambda kv: -kv[1])[:12]:
+                print(f"    n={n:6d} {nbytes / 1024:8.1f}KiB phase={phase:7s} "
+                      f"decline={why:20s} from {site}", flush=True)
+        else:
+            print("  [gfx906-ar] no declined collectives recorded (so the ceiling arm has nothing to "
+                  "change in this workload -- a null result about the workload, not the instrument)",
                   flush=True)
     except Exception as exc:
         print(f"[gfx906-ar] report failed: {exc!r}", flush=True)
