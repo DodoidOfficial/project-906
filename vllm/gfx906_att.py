@@ -85,7 +85,34 @@ def gfx906_att_init() -> None:
         _log(f"init failed ({type(exc).__name__}: {exc}) -> INSTRUMENTATION INERT")
 
 
-def gfx906_att_step() -> None:  # noqa: C901 - the step hook is intentionally a flat state machine
+def _should_arm(seen: int, tokens: int | None) -> tuple[bool, str]:
+    """Decide whether this step starts the traced span, and say why in the log line.
+
+    Two triggers, because the two regimes have different bottlenecks and only one of them is a decode step.
+    The floors computed from the checkpoint put decode ~10x off its byte floor (latency-bound) and prefill
+    ~3x off fp16 FMA peak (compute-bound, no MFMA) -- so a census aimed at decode says nothing about a
+    40 s prefill, and vice versa.
+
+      step    : arm at VLLM_GFX906_ATT_START-th executed step (decode; default start 400, past warmup).
+      prefill : arm at the first step whose scheduled-token count reaches MIN_TOKENS, i.e. a chunked
+                prefill step. Capture and warmup forwards are small-batch, so a token threshold selects
+                prefill without needing to know how many warmup steps happened -- which the worker does
+                not tell us and which changes with every compile config.
+    """
+    trig = os.environ.get("VLLM_GFX906_ATT_TRIGGER", "step")
+    if trig == "prefill":
+        want = int(os.environ.get("VLLM_GFX906_ATT_MIN_TOKENS", "1024"))
+        floor = int(os.environ.get("VLLM_GFX906_ATT_MIN_STEPS", "3"))
+        if seen >= floor and tokens is not None and tokens >= want:
+            return True, f"prefill trigger tokens={tokens}>={want} at step={seen}"
+        return False, ""
+    start_at = int(os.environ.get("VLLM_GFX906_ATT_START", "400"))
+    if seen >= start_at:
+        return True, f"step trigger step={seen}>={start_at}"
+    return False, ""
+
+
+def gfx906_att_step(scheduled_tokens: int | None = None) -> None:  # noqa: C901
     """Call once per executed step, at the TOP of the step (before executing it).
 
     Arming happens at the top of the first traced step and closing at the top of the step after the last
@@ -102,10 +129,10 @@ def gfx906_att_step() -> None:  # noqa: C901 - the step hook is intentionally a 
     if not _ENABLED or _GAVE_UP or _LIB is None or gfx906_att_capturing():
         return
     try:
-        start_at = int(os.environ.get("VLLM_GFX906_ATT_START", "20"))
         _STEPS_SEEN += 1
         if not _ARMED:
-            if _STEPS_SEEN < start_at:
+            ok, why = _should_arm(_STEPS_SEEN, scheduled_tokens)
+            if not ok:
                 return
             se_mask = int(os.environ.get("VLLM_GFX906_ATT_SE_MASK", "1"), 0)
             target_cu = int(os.environ.get("VLLM_GFX906_ATT_TARGET_CU", "0"))
@@ -121,7 +148,7 @@ def gfx906_att_step() -> None:  # noqa: C901 - the step hook is intentionally a 
             _ARMED = True
             _ARM_AT = _STEPS_SEEN
             _STEPS_LEFT = _STEPS_TARGET
-            _log(f"ARMED at step={_STEPS_SEEN} (span={_STEPS_TARGET} steps)")
+            _log(f"ARMED at step={_STEPS_SEEN} (span={_STEPS_TARGET} steps) [{why}]")
             return
         _STEPS_LEFT -= 1
         if _STEPS_LEFT > 0:

@@ -1341,7 +1341,7 @@ class Worker(WorkerBase):
         # that the span closes before the step after the last traced one executes, and so arming never
         # lands inside a CUDA-graph capture. No-ops, never raises, and prints a named reason if it is
         # enabled but the collector is not preloaded.
-        gfx906_att.gfx906_att_step()
+        gfx906_att.gfx906_att_step(scheduler_output.total_num_scheduled_tokens)
         # Wait for the previous step's sends so this forward pass cannot
         # overwrite buffers they are still reading.
         if self._pp_send_work:

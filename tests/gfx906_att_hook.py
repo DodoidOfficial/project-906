@@ -196,3 +196,37 @@ def test_report_announces_the_clock_assumption_and_empty_result(tmp_path):
     assert "GHz" in proc.stdout, "durations are gfx ticks: the clock must be stated with any number"
     assert "NO RECORDS" in proc.stdout, "an empty log is an instrument failure, not a fast step"
     assert proc.returncode == 1, f"empty result must fail loudly, got rc={proc.returncode}"
+
+
+def test_prefill_trigger_arms_on_a_big_step_only():
+    """A census of a 40 s prefill cannot come from a decode trigger, and vice versa: the two regimes have
+    different floors (decode ~10x off bytes, prefill ~3x off fp16 peak). The prefill trigger selects a
+    chunked-prefill step by scheduled-token count, which is robust to how many warmup steps a given
+    compile config happens to run."""
+    stub = StubLib()
+    mod = armed_module({"VLLM_GFX906_ATT": "1", "VLLM_GFX906_ATT_TRIGGER": "prefill",
+                        "VLLM_GFX906_ATT_MIN_TOKENS": "1024", "VLLM_GFX906_ATT_MIN_STEPS": "3",
+                        "VLLM_GFX906_ATT_STEPS": "2"}, stub)
+    buf = io.StringIO()
+    seq = [1, 1, 1, 2, 3, 4096, 4096, 1]
+    with contextlib.redirect_stdout(buf):
+        for tk in seq:
+            mod.gfx906_att_step(tk)
+    kinds = [c[0] for c in stub.calls]
+    assert kinds.count("begin") == 1, kinds
+    assert "prefill trigger tokens=4096>=1024" in buf.getvalue(), buf.getvalue()
+    # armed at the 6th step (index 6), closed after 2 traced steps -> end on the 8th call
+    assert kinds.index("begin") == 1 and kinds[-1] == "end", kinds
+
+
+def test_prefill_trigger_does_not_fire_on_decode_only_traffic():
+    stub = StubLib()
+    mod = armed_module({"VLLM_GFX906_ATT": "1", "VLLM_GFX906_ATT_TRIGGER": "prefill",
+                        "VLLM_GFX906_ATT_MIN_TOKENS": "1024", "VLLM_GFX906_ATT_MIN_STEPS": "3"}, stub)
+    with contextlib.redirect_stdout(io.StringIO()):
+        for _ in range(50):
+            mod.gfx906_att_step(3)          # decode-sized steps with MTP rows
+    # Nothing at all: no init (the collector is only armed once a trigger fires) and no begin/end.
+    assert stub.calls == [], (
+        f"prefill trigger armed on decode-sized steps: {stub.calls}. A decode census labelled prefill is "
+        "worse than no measurement.")
