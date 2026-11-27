@@ -45,9 +45,14 @@
 #include <rocprof_trace_decoder/trace_decoder_instrument.h>
 #include <rocprof_trace_decoder/trace_decoder_types.h>
 
+/* pid on EVERY line. In a TP8 window all eight ranks write one log, and a record stream without
+ * process attribution cannot be split per device -- the same defect that made an earlier census
+ * unattributable (a "GUARD NEVER REACHED" line from a worker that never all-reduces sitting next to
+ * counts from workers that do). Cheap here, unrecoverable after the fact. */
 #define LOGP(...)                      \
     do {                               \
-        printf("[att] " __VA_ARGS__);  \
+        printf("[att pid=%d] ", (int)getpid()); \
+        printf(__VA_ARGS__);           \
         fflush(stdout);                \
     } while (0)
 
