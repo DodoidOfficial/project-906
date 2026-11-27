@@ -74,6 +74,17 @@ if [ "${npass:-0}" -gt 0 ] && [ "${nrec:-0}" != "${npass:-0}" ]; then
   echo "[gate] SUSPECT: nrec=$nrec != nonzero rows=$npass -- one counter is parsing a line format that"
   echo "[gate]          changed. Fix the parser before believing any verdict from this gate."
 fi
+# Second content gate, on the census itself rather than on raw records: records can exist while the
+# aggregate does not, and a window that yields wave rows but no per-kernel totals is not a census.
+if ! grep -qE 'AGG COVERAGE kernels=[1-9]' "$OUT"; then
+  echo "[gate] GATE FAIL: wave records decoded but no AGG aggregate was emitted."
+  echo "[gate]        Per-kernel totals would be missing from the window; check the AGG block in att_end."
+  exit 1
+fi
+if ! grep -qE 'wrapped_durations=[0-9]+' "$OUT"; then
+  echo "[gate] GATE FAIL: coverage line lacks the wrapped-duration count; totals would be unbounded."
+  exit 1
+fi
 if [ "$npass" -gt 0 ]; then
   printf '%s\n' "${ROWS[@]:0:8}" | sed 's/^/[gate] ROW /'
   echo "[gate] GATE PASS: $npass record(s) with nonzero device duration"

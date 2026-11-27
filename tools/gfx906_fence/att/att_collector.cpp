@@ -56,6 +56,30 @@
         fflush(stdout);                \
     } while (0)
 
+/* Per-kernel aggregation. Two rules baked in here, both learned the hard way:
+ *
+ *  * Aggregate EVERY wave. The print cap is a readability device; in window 20261126-2308 it left a
+ *    report with 340 of 32,399 records printing "96.6% share" as though it held the census.
+ *  * Report PER-LAUNCH spans, not summed wave durations. Waves of one launch overlap, so summing them
+ *    overstates a multi-wave kernel by its concurrency -- the last window's 343 printed wave rows lived
+ *    inside a 0.2 ms window. Launches are recovered by clustering each kernel's wave intervals: waves
+ *    that start within GAP of the current launch's end belong to it. The gap is printed on every report
+ *    because it is an assumption, not a fact from the hardware.
+ */
+#include <set>
+#include <vector>
+struct AggKernel
+{
+    std::string name;
+    std::vector<std::pair<int64_t, int64_t>> iv;
+    uint64_t waves = 0;
+    uint64_t launches = 0;
+    int64_t span_ticks = 0;
+};
+static std::map<uint64_t, AggKernel> g_agg;
+static std::set<unsigned> g_se_with_records;
+static int64_t g_wrapped = 0;
+
 static const char *st(hsa_status_t s) {
     const char *p = nullptr;
     hsa_status_string(s, &p);
@@ -319,7 +343,7 @@ static void build_entry_map(const std::vector<uint64_t> &pcs_in) {
                 k++;
             uint64_t owner = desc[k].first;
             g_desc_readable++;
-            if (g_entry_named.size() < 64)
+            if (g_entry_named.size() < 4096)   /* was 64: the cap, not the symbol table, limited naming */
                 LOGP("  traced PC %s found at %s+%#llx (descriptor %s %s, offset from it %#llx)\n",
                      hex(word).c_str(), hex(lo).c_str(), (unsigned long long)off, hex(owner).c_str(),
                      demangle(*desc[k].second).substr(0, 48).c_str(),
@@ -593,6 +617,7 @@ struct DecodeCtx {
     uint64_t n_wave = 0, n_occ = 0, n_info = 0, n_other = 0, n_zero_dur = 0;
     int64_t rt_freq = 0;
     uint64_t max_dur = 0;
+    int64_t n_wrapped = 0;   /* records with end < begin: a decoder/clock artifact, not a kernel */
     std::map<uint64_t, uint64_t> start_pc; /* cu<<16|simd<<8|wave -> kernel entry VA */
     /* The decoder flushes occupancy records in batches, which can land AFTER the wave record of
      * the same wave, so the kernel entry VA cannot be resolved inside the callback.  Waves are
@@ -681,9 +706,15 @@ static rocprofiler_thread_trace_decoder_status_t trace_cb(
             for (uint64_t i = 0; i < n; i++) {
                 c.n_wave++;
                 int64_t dur = w[i].end_time - w[i].begin_time;
-                if (dur <= 0)
+                /* Wrapped durations are real here: some records report end < begin, and casting a
+                 * negative dur to uint64_t produced max_dur = 1.8e19 in window 20261126-2308 -- a
+                 * "longest kernel" of ~380 years. Count them separately and never let them into a
+                 * maximum or an aggregate; silently summing them would corrupt every total. */
+                if (dur < 0)
+                    c.n_wrapped++;
+                else if (dur == 0)
                     c.n_zero_dur++;
-                if ((uint64_t)dur > c.max_dur)
+                if (dur > 0 && (uint64_t)dur > c.max_dur)
                     c.max_dur = (uint64_t)dur;
                 DecodeCtx::WaveRow r{};
                 r.cu = w[i].cu;
@@ -1114,6 +1145,19 @@ extern "C" int att_end(const char *tag) {
             std::string kn = kernel_for_pc(pc);
             if ((g_hit_range != hr || g_hit_none != hn) && !g_probe_pc)
                 g_probe_pc = pc;
+            /* Aggregate EVERY wave, not just the printed ones. In window 20261126-2308 the log counted
+             * 32,399 wave records but printed ~340 per rank, and a report parsing the printed rows
+             * reported shares of 96% as if it had seen the census. Aggregating here makes the print cap
+             * a readability device instead of a measurement limit. */
+            if (pc)
+            {
+                auto &ag = g_agg[pc];
+                if (ag.name.empty())
+                    ag.name = kn;
+                ag.iv.push_back({r.begin, r.end});
+                if (r.end > r.begin)
+                    ag.waves++;
+            }
             if (printed++ < max_print)
                 LOGP("RECORD se=%u cu=%u simd=%u wave=%u begin=%lld end=%lld dur=%lld "
                        "insts=%llu entry=%s kernel=%s\n",
@@ -1124,6 +1168,9 @@ extern "C" int att_end(const char *tag) {
                        (unsigned long long)(printed - max_print));
         }
         fflush(stdout);
+        if (dc.n_wave)
+            g_se_with_records.insert(G.se_ids[i]);
+        g_wrapped += dc.n_wrapped;
         total_waves += dc.n_wave;
         total_nz_dur += dc.n_wave - dc.n_zero_dur;
         max_dur = std::max(max_dur, dc.max_dur);
@@ -1140,6 +1187,83 @@ extern "C" int att_end(const char *tag) {
          (unsigned long long)g_hit_none);
     if (g_hit_range || g_hit_none)
         dump_neighbours(g_probe_pc ? g_probe_pc : 0);
+    /* ---- per-kernel device time, aggregated over every wave (see AggKernel notes) ---- */
+    if (!g_agg.empty())
+    {
+        const double ghz = getenv("ATT_GHZ") ? atof(getenv("ATT_GHZ")) : 1.725;
+        const double t_per_us = ghz * 1000.0;   /* gfx clock ticks per microsecond, at the STATED clock */
+        const double gap_us = getenv("ATT_AGG_GAP_US") ? atof(getenv("ATT_AGG_GAP_US")) : 3.0;
+        const int64_t gap = (int64_t)(gap_us * t_per_us);
+        int64_t total_span = 0;
+        for (auto &kv : g_agg)
+        {
+            auto &a = kv.second;
+            std::sort(a.iv.begin(), a.iv.end());
+            a.launches = 0;
+            a.span_ticks = 0;
+            /* Cluster on WAVE-START proximity, not interval overlap. Overlap merging joins distinct
+             * launches: on a 40-replay toy graph it reported launches=6, silently folding 34 launches of
+             * the same kernel into a single long span. Waves belonging to one launch begin within a few
+             * microseconds of each other, so `begin <= this_launch_begin + gap` is the join test and the
+             * span is min(begin)..max(end) over that group. */
+            bool open = false;
+            int64_t lo = 0, hi = 0;
+            for (const auto &p : a.iv)
+            {
+                if (!open)
+                {
+                    lo = p.first; hi = p.second; open = true;
+                }
+                else if (p.first <= lo + gap)
+                {
+                    if (p.second > hi)
+                        hi = p.second;
+                }
+                else
+                {
+                    if (hi > lo) { a.launches++; a.span_ticks += (hi - lo); }
+                    lo = p.first; hi = p.second;
+                }
+            }
+            if (open && hi > lo) { a.launches++; a.span_ticks += (hi - lo); }
+            total_span += a.span_ticks;
+        }
+        LOGP("AGG per-kernel device time: launches clustered on wave-start proximity (gap=%.0f us), "
+             "per-launch spans not summed waves, clock=%.3f GHz (STATED: ticks are meaningless "
+             "without it)\n", gap_us, ghz);
+        std::vector<std::pair<int64_t, const AggKernel *>> rank;
+        for (const auto &kv : g_agg)
+            if (kv.second.span_ticks > 0)
+                rank.push_back({kv.second.span_ticks, &kv.second});
+        std::sort(rank.begin(), rank.end(),
+                  [](const std::pair<int64_t, const AggKernel *> &x,
+                     const std::pair<int64_t, const AggKernel *> &y) { return x.first > y.first; });
+        size_t shown = 0;
+        for (const auto &e : rank)
+        {
+            if (shown >= 25)
+            {
+                LOGP("AGG ... %zu further kernels below the top-25 cut\n", rank.size() - shown);
+                break;
+            }
+            LOGP("AGG %s launches=%llu waves=%llu span_us=%.1f share=%.1f%%\n", e.second->name.c_str(),
+                 (unsigned long long)e.second->launches, (unsigned long long)e.second->waves,
+                 (double)e.first / t_per_us, total_span ? 100.0 * e.first / total_span : 0.0);
+            shown++;
+        }
+        /* Coverage FIRST: a census that traced one SE of sixteen or truncated at 99% must not read as a
+         * complete accounting, and "10x off the floor" is exactly the kind of number that makes a partial
+         * capture look like a discovery. */
+        LOGP("AGG COVERAGE kernels=%zu distinct_SEs=%zu waves_aggregated=%llu wrapped_durations=%lld "
+             "span_total_us=%.1f (divide by traced step count for per-step cost)\n",
+             g_agg.size(), g_se_with_records.size(),
+             (unsigned long long)[&] { uint64_t s = 0; for (auto &kv : g_agg) s += kv.second.waves; return s; }(),
+             (long long)g_wrapped, (double)total_span / t_per_us);
+        g_agg.clear();
+        g_se_with_records.clear();
+        g_wrapped = 0;
+    }
+
     /* Fill, not just capacity. A span whose trace data reached the end of the buffer yields FEWER
      * records than the traced steps imply, and without this line that reads as "the step got cheaper"
      * rather than "the capture was truncated" -- the same silent-zero class of defect that has distorted
