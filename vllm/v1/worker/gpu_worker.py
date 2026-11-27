@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm import gfx906_ablate, gfx906_step_timer
+from vllm import gfx906_ablate, gfx906_att, gfx906_step_timer
 from vllm.gfx906_triton_map import bootstrap_if_enabled as _gfx906_triton_map_bootstrap
 
 # Installed at module import, i.e. before this worker compiles or loads a single kernel, and in
@@ -1337,6 +1337,11 @@ class Worker(WorkerBase):
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # ATT kernel-trace span bracketing (opt-in, VLLM_GFX906_ATT=1). Called at the TOP of the step so
+        # that the span closes before the step after the last traced one executes, and so arming never
+        # lands inside a CUDA-graph capture. No-ops, never raises, and prints a named reason if it is
+        # enabled but the collector is not preloaded.
+        gfx906_att.gfx906_att_step()
         # Wait for the previous step's sends so this forward pass cannot
         # overwrite buffers they are still reading.
         if self._pp_send_work:

@@ -666,7 +666,7 @@ static rocprofiler_thread_trace_decoder_status_t trace_cb(
                     c.occ_end++;
                 if (c.printed_occ < 6) {
                     c.printed_occ++;
-                    printf("[att] OCC se=%d %s cu=%u simd=%u wave=%u tg=%u me=%u pipe=%u time=%llu "
+                    LOGP("OCC se=%d %s cu=%u simd=%u wave=%u tg=%u me=%u pipe=%u time=%llu "
                            "entry=%s\n",
                            c.se_index, o[i].start ? "START" : "END  ", o[i].cu, o[i].simd,
                            o[i].wave_id, o[i].workgroup_id, o[i].me_id, o[i].pipe_id,
@@ -779,7 +779,7 @@ static void hexdump(const char *tag, const uint8_t *p, size_t n) {
         nz += p[i] != 0;
     LOGP("%s: %zu bytes, %zu nonzero\n", tag, n, nz);
     for (size_t i = 0; i < n && i < 64; i += 8) {
-        printf("[att]   +0x%04zx:", i);
+        LOGP("  +0x%04zx:", i);
         for (size_t j = i; j < i + 8 && j < n; j++)
             printf(" %02x", p[j]);
         printf("\n");
@@ -926,7 +926,7 @@ extern "C" int att_begin(int qidx) {
 extern "C" int att_end(const char *tag) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     printf("\n================================================================\n");
-    printf("[att] === ATT session '%s': stop, flush, decode ===\n", tag ? tag : "(untagged)");
+    LOGP("=== ATT session '%s': stop, flush, decode ===\n", tag ? tag : "(untagged)");
     printf("================================================================\n");
     /* Every code object the traced phase ran is loaded by now (torch loads lazily on first use), so
      * the descriptor -> entry-VA name map can be built from here on. */
@@ -1115,12 +1115,12 @@ extern "C" int att_end(const char *tag) {
             if ((g_hit_range != hr || g_hit_none != hn) && !g_probe_pc)
                 g_probe_pc = pc;
             if (printed++ < max_print)
-                printf("[att] RECORD se=%u cu=%u simd=%u wave=%u begin=%lld end=%lld dur=%lld "
+                LOGP("RECORD se=%u cu=%u simd=%u wave=%u begin=%lld end=%lld dur=%lld "
                        "insts=%llu entry=%s kernel=%s\n",
                        G.se_ids[i], r.cu, r.simd, r.wave, (long long)r.begin, (long long)r.end,
                        (long long)dur, (unsigned long long)r.insts, hex(pc).c_str(), kn.c_str());
             else if ((printed - max_print) % 200 == 0)
-                printf("[att] ... %llu more records not printed (ATT_MAX_RECORDS)\n",
+                LOGP("... %llu more records not printed (ATT_MAX_RECORDS)\n",
                        (unsigned long long)(printed - max_print));
         }
         fflush(stdout);
@@ -1140,6 +1140,26 @@ extern "C" int att_end(const char *tag) {
          (unsigned long long)g_hit_none);
     if (g_hit_range || g_hit_none)
         dump_neighbours(g_probe_pc ? g_probe_pc : 0);
+    /* Fill, not just capacity. A span whose trace data reached the end of the buffer yields FEWER
+     * records than the traced steps imply, and without this line that reads as "the step got cheaper"
+     * rather than "the capture was truncated" -- the same silent-zero class of defect that has distorted
+     * every other instrument on this box. Scan for the highest written byte instead of trusting a
+     * producer index we do not own; 32 MB of reads is milliseconds next to a window. */
+    if (G.out_host && G.out_bytes >= 8)
+    {
+        const uint64_t *w = (const uint64_t *)G.out_host;
+        size_t nw = G.out_bytes / 8, hi = 0;
+        for (size_t i = nw; i-- > 0;)
+            if (w[i]) { hi = (i + 1) * 8; break; }
+        unsigned pct = (unsigned)(hi * 100 / G.out_bytes);
+        LOGP("BUFFER FILL: %llu B written of %zu MiB = %u%%\n",
+             (unsigned long long)hi, G.out_bytes >> 20, pct);
+        if (pct >= 92)
+            LOGP("TRUNCATION RISK: trace data reached %u%% of the buffer. Records past this point are "
+                 "MISSING, so per-kernel totals from this span are LOWER BOUNDS, not measurements. "
+                 "Raise ATT_BUFFER_MB or shorten the span before quoting a number.\n", pct);
+    }
+
     LOGP("TOTALS: %llu wave record(s), %llu with nonzero duration, longest=%llu gfx-clock units\n",
          (unsigned long long)total_waves, (unsigned long long)total_nz_dur,
          (unsigned long long)max_dur);

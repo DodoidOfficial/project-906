@@ -58,15 +58,22 @@ echo "[gate] workload exit=$rc   llama-server health after: $H1"
 if [ "$H1" != "200" ]; then echo "[gate] STOP: health stopped being 200 during the run"; cat "$OUT" | tail -40; exit 9; fi
 
 echo "[gate] ---- collector output ($OUT) ----"
-grep -E "^\[att\]|^\[work\]" "$OUT" | head -80
+grep -E "^\[att( pid=[0-9]+)?\]|^\[work\]" "$OUT" | head -80
 
 # The content test: a RECORD row whose dur= field is > 0.
-mapfile -t ROWS < <(grep -E '^\[att\] RECORD ' "$OUT" | awk '{for(i=1;i<=NF;i++) if($i ~ /^dur=/){split($i,a,"="); if(a[2]+0>0) {print; next}}}')
-nrec=$(grep -cE '^\[att\] RECORD ' "$OUT" || true)
+mapfile -t ROWS < <(grep -E '^\[att( pid=[0-9]+)?\] RECORD ' "$OUT" | awk '{for(i=1;i<=NF;i++) if($i ~ /^dur=/){split($i,a,"="); if(a[2]+0>0) {print; next}}}')
+nrec=$(grep -cE '^\[att( pid=[0-9]+)?\] RECORD ' "$OUT" || true)
 npass=${#ROWS[@]}
 
 echo "[gate] ---- content ----"
 echo "[gate] wave/kernel records printed: $nrec ; with nonzero duration: $npass"
+# The two counters must agree on the same line format. Adding pid= to record rows silently zeroed this
+# counter once already while the gate stayed green on the other one, which is how an instrument change
+# gets mistaken for a regression in the thing being measured.
+if [ "${npass:-0}" -gt 0 ] && [ "${nrec:-0}" != "${npass:-0}" ]; then
+  echo "[gate] SUSPECT: nrec=$nrec != nonzero rows=$npass -- one counter is parsing a line format that"
+  echo "[gate]          changed. Fix the parser before believing any verdict from this gate."
+fi
 if [ "$npass" -gt 0 ]; then
   printf '%s\n' "${ROWS[@]:0:8}" | sed 's/^/[gate] ROW /'
   echo "[gate] GATE PASS: $npass record(s) with nonzero device duration"
