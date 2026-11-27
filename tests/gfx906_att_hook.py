@@ -230,3 +230,37 @@ def test_prefill_trigger_does_not_fire_on_decode_only_traffic():
     assert stub.calls == [], (
         f"prefill trigger armed on decode-sized steps: {stub.calls}. A decode census labelled prefill is "
         "worse than no measurement.")
+
+
+def test_only_the_selected_ranks_are_traced(monkeypatch):
+    """All eight ranks run identical captured graphs, so eight copies of the census buys nothing and is
+    paid for in pinned host pages. VLLM_GFX906_ATT_RANKS picks who traces; the others must say so ONCE
+    and stay out of the way -- not print per step, and not silently produce nothing."""
+    mod = load({"VLLM_GFX906_ATT": "1", "VLLM_GFX906_ATT_RANKS": "0,1",
+                "VLLM_GFX906_ATT_START": "1", "VLLM_GFX906_ATT_ASSUME_RANK": "5"})
+    stub = StubLib()
+    mod.gfx906_att_step()
+    mod._LIB, mod._ENABLED, mod._GAVE_UP, mod._INIT_DONE = stub, True, False, True
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        for _ in range(30):
+            mod.gfx906_att_step()
+    text = buf.getvalue()
+    assert stub.calls == [], f"rank 5 traced although RANKS=0,1: {stub.calls}"
+    lines = [ln for ln in text.splitlines() if ln]
+    assert len(lines) == 1, f"skip notice must print once, not per step; got {len(lines)} lines"
+    assert "produces NO kernel timings by request" in text, text
+
+
+def test_selected_rank_does_trace(monkeypatch):
+    mod = load({"VLLM_GFX906_ATT": "1", "VLLM_GFX906_ATT_RANKS": "5",
+                "VLLM_GFX906_ATT_START": "1", "VLLM_GFX906_ATT_ASSUME_RANK": "5",
+                "VLLM_GFX906_ATT_STEPS": "1"})
+    stub = StubLib()
+    mod.gfx906_att_step()
+    mod._LIB, mod._ENABLED, mod._GAVE_UP, mod._INIT_DONE = stub, True, False, True
+    with contextlib.redirect_stdout(io.StringIO()):
+        for _ in range(4):
+            mod.gfx906_att_step()
+    kinds = [c[0] for c in stub.calls]
+    assert "begin" in kinds and "end" in kinds, f"selected rank produced nothing: {kinds}"

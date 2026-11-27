@@ -41,6 +41,7 @@ _ARMED = False
 _GAVE_UP = False
 _INIT_DONE = False
 _ARM_AT = 0
+_RANK_QUIETED = False
 
 
 def _log(msg: str) -> None:
@@ -85,6 +86,33 @@ def gfx906_att_init() -> None:
         _log(f"init failed ({type(exc).__name__}: {exc}) -> INSTRUMENTATION INERT")
 
 
+_RANK = None
+
+
+def _tp_rank() -> int:
+    """TP rank of this worker, resolved once and cached.
+
+    All eight ranks run identical captured graphs, so tracing all eight buys a census eight times over and
+    pays for it in pinned host pages and log volume. `VLLM_GFX906_ATT_RANKS` picks who gets traced.
+    """
+    global _RANK
+    if _RANK is None:
+        try:
+            from vllm.distributed.parallel_state import get_tp_group
+            _RANK = int(get_tp_group().rank_in_group)
+        except Exception:
+            _RANK = int(os.environ.get("VLLM_GFX906_ATT_ASSUME_RANK", "0"))
+    return _RANK
+
+
+def _rank_selected() -> bool:
+    want = os.environ.get("VLLM_GFX906_ATT_RANKS", "all").strip()
+    if want in ("", "all"):
+        return True
+    ranks = {r.strip() for r in want.split(",") if r.strip()}
+    return str(_tp_rank()) in ranks
+
+
 def _should_arm(seen: int, tokens: int | None) -> tuple[bool, str]:
     """Decide whether this step starts the traced span, and say why in the log line.
 
@@ -120,13 +148,21 @@ def gfx906_att_step(scheduled_tokens: int | None = None) -> None:  # noqa: C901
     entirely -- arming inside a CUDA-graph capture would put HSA bookkeeping into the captured graph and
     the trace window would be meaningless.
     """
-    global _TRIED, _ARMED, _STEPS_LEFT, _GAVE_UP, _STEPS_SEEN, _INIT_DONE, _ARM_AT
+    global _TRIED, _ARMED, _STEPS_LEFT, _GAVE_UP, _STEPS_SEEN, _INIT_DONE, _ARM_AT, _RANK_QUIETED
     if not _INIT_DONE:
         # Lazy so the worker needs exactly one call site and cannot forget the init half of the pair.
         _INIT_DONE = True
         _TRIED = True
         gfx906_att_init()
     if not _ENABLED or _GAVE_UP or _LIB is None or gfx906_att_capturing():
+        return
+    if not _rank_selected():
+        # Deliberately silent after the first report: eight ranks x thousands of steps of "not my turn"
+        # is log noise that hides the lines that matter. The init line already said who is traced.
+        if not _RANK_QUIETED:
+            _RANK_QUIETED = True
+            _log(f"skipped: rank={_tp_rank()} not in VLLM_GFX906_ATT_RANKS "
+                 f"(this rank produces NO kernel timings by request)")
         return
     try:
         _STEPS_SEEN += 1
