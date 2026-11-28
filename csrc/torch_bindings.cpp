@@ -1118,6 +1118,8 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_custom_ar, custom_ar) {
   // allocation, distinct from the uncached block that carries the polled sequence
   // numbers. See csrc/custom_collective_common.cuh (PullData).
   custom_ar.def("set_pull_buffers(int fa, int[] pull_ptrs) -> ()");
+  custom_ar.def("set_pull_stats(int fa, int stats) -> ()");
+  custom_ar.def("pull_stats_fields(int fa) -> int");
   custom_ar.def("get_graph_buffer_ipc_meta(int fa) -> (int[], int[])");
   custom_ar.def(
       "register_graph_buffers(int fa, int[][] handles, int[][] offsets) -> ()");
@@ -1145,6 +1147,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C_custom_ar, CompositeExplicitAutograd, custom_ar) {
   custom_ar.impl("meta_size", TORCH_BOX(&meta_size));
   custom_ar.impl("register_buffer", TORCH_BOX(&register_buffer));
   custom_ar.impl("set_pull_buffers", TORCH_BOX(&set_pull_buffers));
+  custom_ar.impl("set_pull_stats", TORCH_BOX(&set_pull_stats));
+  custom_ar.impl("pull_stats_fields", TORCH_BOX(&pull_stats_fields));
   custom_ar.impl("get_graph_buffer_ipc_meta",
                  TORCH_BOX(&get_graph_buffer_ipc_meta));
   custom_ar.impl("register_graph_buffers", TORCH_BOX(&register_graph_buffers));

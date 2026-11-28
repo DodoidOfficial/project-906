@@ -146,6 +146,21 @@ void set_pull_buffers(fptr_t _fa, const std::vector<fptr_t>& pull_ptrs) {
   fa->set_pull_buffers(ptrs);
 }
 
+// Spin counter for the gfx906 pull all-reduce (VLLM_GFX906_AR_SPIN_STATS). Python owns the
+// buffer as an int64 tensor so it can read and zero it without a round trip through here;
+// this only installs the pointer, and must run BEFORE any graph capture because the
+// pointer is baked into the captured launch -- enabling it later silently changes nothing
+// about the replays, which is why the Python side enables it in __init__ and says so.
+void set_pull_stats(fptr_t _fa, fptr_t stats) {
+  auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  fa->set_pull_stats(reinterpret_cast<void*>(stats));
+}
+
+int64_t pull_stats_fields(fptr_t _fa) {
+  auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  return (int64_t) fa->pull_stats_fields();
+}
+
 // Use vector<int64_t> to represent byte data for python binding compatibility.
 std::tuple<std::vector<int64_t>, std::vector<int64_t>>
 get_graph_buffer_ipc_meta(fptr_t _fa) {

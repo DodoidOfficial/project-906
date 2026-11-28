@@ -3492,6 +3492,23 @@ def set_pull_buffers(fa: int, pull_ptrs: list[int]) -> None:
     return torch.ops._C_custom_ar.set_pull_buffers(fa, pull_ptrs)
 
 
+def set_pull_stats(fa: int, stats: int) -> None:
+    """Install the device pointer of the gfx906 AR spin counter (ns, per phase).
+
+    Must be called before any CUDA-graph capture: the pointer is baked into the captured
+    launch, so enabling it afterwards silently measures nothing in the replays.
+    """
+    return torch.ops._C_custom_ar.set_pull_stats(fa, stats)
+
+
+def pull_stats_fields(fa: int) -> int:
+    """Number of counter fields the extension was built with.
+
+    Python mirrors the field ORDER in an enum that lives in C++; this is the one piece it
+    can verify, so a mismatch is refused rather than guessed at."""
+    return torch.ops._C_custom_ar.pull_stats_fields(fa)
+
+
 def open_mem_handle(mem_handle: torch.Tensor):
     return torch.ops._C_custom_ar.open_mem_handle(mem_handle)
 

@@ -537,6 +537,8 @@ void dispose(fptr_t _fa);
 int64_t meta_size();
 void register_buffer(fptr_t _fa, const std::vector<int64_t>& fake_ipc_ptrs);
 void set_pull_buffers(fptr_t _fa, const std::vector<int64_t>& pull_ptrs);
+void set_pull_stats(fptr_t _fa, fptr_t stats);
+int64_t pull_stats_fields(fptr_t _fa);
 std::tuple<std::vector<int64_t>, std::vector<int64_t>>
 get_graph_buffer_ipc_meta(fptr_t _fa);
 void register_graph_buffers(fptr_t _fa,

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import atexit
 import os
 from contextlib import contextmanager
 from typing import Literal, cast
@@ -40,6 +41,37 @@ PULL_SLOT_BYTES = 1 << 20
 # The one-shot uses A0/A1 only, so the extra room costs it nothing -- but both paths
 # share one allocation, because the algo is chosen by env at init time while the
 # buffers must outlive that choice: kernel arguments freeze at graph capture.
+# Field order mirrors enum PullStatField in csrc/custom_all_reduce.cuh. The count is
+# checked against the extension at construction and a mismatch is a hard error: reading a
+# layout that cannot be verified would silently mislabel every field, which is worse than
+# not measuring.
+_PSTAT_NAMES = (
+    "a_launches", "a_prep", "a_peerwait", "a_reduce",
+    "b_launches", "b_peerwait", "b_gather",
+    "c_launches", "c_prep", "c_peerwait", "c_reduce",
+    "blocks", "payload_bytes",
+)
+_PSTAT_FIELDS = len(_PSTAT_NAMES)
+
+
+def _spin_stats_enabled() -> bool:
+    """Opt-in device-side spin counter (VLLM_GFX906_AR_SPIN_STATS=1).
+
+    Why a counter inside the kernel instead of trusting the ATT census: a spin is
+    CU-resident, so it IS kernel time and a covered census would have to count it -- but
+    the census we ran covered 4 SEs of an unknown total, dropped records at 99% buffer
+    fill, and aggregates by code object (module) rather than kernel. This counter is
+    immune to all three: it times inside the all-reduce kernel itself, on whichever SE ran
+    it, with no trace buffer to fill and no symbol table to resolve.
+    """
+    return os.environ.get("VLLM_GFX906_AR_SPIN_STATS", "0").strip().lower() not in (
+        "",
+        "0",
+        "false",
+        "no",
+    )
+
+
 PULL_REGIONS = 4
 
 # Largest payload the pull kernel is allowed to take, measured on this box
@@ -569,6 +601,32 @@ class CustomAllreduce:
                 PULL_REGIONS * PULL_SLOT_BYTES, group=group, uncached=True
             )
             ops.set_pull_buffers(self._ptr, self.pull_buffer_ptrs)
+            self.pull_stats = None
+            if _spin_stats_enabled():
+                # Must happen HERE, before any graph capture: the stats pointer is baked
+                # into the captured launch exactly like the payload slots, so enabling it
+                # after capture silently changes nothing about the replays and the counter
+                # reports zero forever -- a null that looks like a clean run.
+                self.pull_stats = torch.zeros(
+                    _PSTAT_FIELDS, dtype=torch.int64, device=self.device
+                )
+                ops.set_pull_stats(self._ptr, self.pull_stats.data_ptr())
+                n = int(ops.pull_stats_fields(self._ptr))
+                if n != _PSTAT_FIELDS:
+                    raise RuntimeError(
+                        f"gfx906 AR spin counter: extension reports {n} fields but "
+                        f"Python mirrors {_PSTAT_FIELDS} ({_PSTAT_NAMES}). Reading a layout "
+                        "that cannot be verified would mislabel every field, so this is a "
+                        "hard error rather than a warning."
+                    )
+                logger.info(
+                    "[ar-spin] rank=%d spin counter ENABLED (%d device-side fields, ns "
+                    "from the system-wide global timer; frozen at capture, so it covers "
+                    "every graph this process captures)",
+                    self.rank,
+                    n,
+                )
+                atexit.register(self._report_pull_stats)
         else:
             self.pull_buffer_ptrs = None
         self._init_mnnvl_buffer(
@@ -697,6 +755,69 @@ class CustomAllreduce:
         self.mnnvl_multimem_rs_multicast_ptr = handle.multicast_ptr + signal_size
 
     @contextmanager
+    def pull_spin_stats(self, *, reset: bool = False) -> dict[str, int] | None:
+        """Device-side timing inside the pull all-reduce, accumulated since the last reset,
+        in nanoseconds. None when the counter was not enabled.
+
+        Read straight off the device tensor the kernel atomically updates -- no C++ round
+        trip, so a measuring run can zero it between arms and price one arm at a time. The
+        stamps are the BLOCK's view (thread 0 across publish -> __syncthreads release),
+        which includes this block's own rendezvous latency on purpose: that latency is part
+        of what a barrier costs.
+        """
+        if getattr(self, "pull_stats", None) is None:
+            return None
+        raw = [int(v) for v in self.pull_stats.cpu().tolist()]
+        out = dict(zip(_PSTAT_NAMES, raw))
+        if reset:
+            self.pull_stats.zero_()
+            torch.cuda.synchronize()
+        return out
+
+    def _report_pull_stats(self) -> None:
+        """Exit report, per rank. A counter that recorded nothing says so explicitly:
+        'no collectives observed' and 'zero wait' are different claims and only one of
+        them is a measurement."""
+        try:
+            st = self.pull_spin_stats()
+        except Exception as e:  # noqa: BLE001 -- an exit hook must not mask a real error
+            print(
+                f"[ar-spin] rank={self.rank} pid={os.getpid()} stats unreadable: "
+                f"{type(e).__name__}: {e}",
+                flush=True,
+            )
+            return
+        if st is None:
+            return
+        a, b, c = st["a_launches"], st["b_launches"], st["c_launches"]
+        if a == 0 and b == 0 and c == 0:
+            print(
+                f"[ar-spin] rank={self.rank} pid={os.getpid()} NO COLLECTIVES RECORDED "
+                "-- enabled but nothing counted. Do NOT read this as zero wait: it means "
+                "the pull path never ran with the counter attached.",
+                flush=True,
+            )
+            return
+        per = lambda f, n: (st[f] / 1e3 / n) if n else float("nan")  # ns -> us
+        total = (
+            st["a_prep"] + st["a_peerwait"] + st["a_reduce"]
+            + st["b_peerwait"] + st["b_gather"]
+            + st["c_prep"] + st["c_peerwait"] + st["c_reduce"]
+        )
+        spin = st["a_peerwait"] + st["b_peerwait"] + st["c_peerwait"]
+        line = (
+            f"[ar-spin] rank={self.rank} pid={os.getpid()} "
+            f"twoshot={a} phaseB={b} oneshot={c} "
+            f"bytes_per_collective={st['payload_bytes'] / max(1, a + b + c):.0f} | "
+            f"phaseA us/c prep={per('a_prep', a):.1f} PEERWAIT={per('a_peerwait', a):.1f} "
+            f"reduce={per('a_reduce', a):.1f} | "
+            f"phaseB us/c PEERWAIT={per('b_peerwait', b):.1f} "
+            f"gather={per('b_gather', b):.1f} | "
+            f"oneshot us/c PEERWAIT={per('c_peerwait', c):.1f}"
+        )
+        line += f" | spin_share={spin / total:.3f}" if total else " | total time zero"
+        print(line, flush=True)
+
     def capture(self):
         """The main responsibility of this context manager is the
         `register_graph_buffers` call at the end of the context.

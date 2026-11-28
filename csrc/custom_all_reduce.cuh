@@ -63,11 +63,34 @@ DINLINE P* get_tmp_buf(Signal* sg) {
  * to avoid -- or fall back mid-kernel, which a captured graph cannot do. A stuck
  * collective surfaces as vLLM's execute-model timeout rather than as bad tokens.
  */
+
+// gfx906 pull-model SPIN COUNTER (opt-in: a null pointer compiles the writes out, so the
+// shipping path pays nothing). See FINDINGS-ar-spin-counter.md for why this exists and
+// what each field means. clock64() on gfx9+ is s_memrealtime (HW_REG_GLOBAL_TIMER):
+// nanoseconds, and SYSTEM-WIDE -- the same clock on all eight cards and the CPU, which is
+// what makes a cross-rank arrival spread meaningful. Stamps are taken by thread 0 of each
+// block, so "peer wait" is what the BLOCK observed (publish -> __syncthreads release),
+// including its own rendezvous latency, which is part of what a barrier costs.
+enum PullStatField : int {
+  PSTAT_A_LAUNCH = 0, PSTAT_A_PREP, PSTAT_A_PEERWAIT, PSTAT_A_REDUCE,
+  PSTAT_B_LAUNCH, PSTAT_B_PEERWAIT, PSTAT_B_GATHER,
+  PSTAT_C_LAUNCH, PSTAT_C_PREP, PSTAT_C_PEERWAIT, PSTAT_C_REDUCE,
+  PSTAT_BLOCKS, PSTAT_PAYLOAD_BYTES, PSTAT_NFIELDS
+};
+struct PullStats { unsigned long long f[PSTAT_NFIELDS]; };
+__device__ __forceinline__ unsigned long long pull_now_ns() {
+  return (unsigned long long) clock64();
+}
+__device__ __forceinline__ void pull_stat_add(PullStats* st, int field,
+                                              unsigned long long v) {
+  if (st != nullptr) atomicAdd(&st->f[field], v);
+}
+
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_1stage_pull(RankData* _dp, RankSignals sg,
                                     Signal* self_sg, T* __restrict__ result,
-                                    int rank, int size, PullData pd) {
+                                    int rank, int size, PullData pd, PullStats* st) {
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
   constexpr int64_t kSlotPacks = kPullSlotBytes / sizeof(P);
@@ -75,6 +98,8 @@ __global__ void __launch_bounds__(512, 1)
   const int stride = gridDim.x * blockDim.x;
   const RankData dp = *_dp;
   const uint32_t seq = self_sg->pull_ctr[blockIdx.x] + 1;
+  unsigned long long t0 = 0, t_run = 0;
+  if (st != nullptr && threadIdx.x == 0) t0 = pull_now_ns();
   // Payload comes from pd (cached); the sequence numbers come from sg/self_sg
   // (uncached). See PullData for why those two cannot share an allocation.
   P* const parity = reinterpret_cast<P*>(pd.ptrs[rank]) + (seq & 1) * kSlotPacks;
@@ -87,6 +112,7 @@ __global__ void __launch_bounds__(512, 1)
     __threadfence_system();
     pull_publish(&self_sg->pull_seq[blockIdx.x], seq);
   }
+  if (st != nullptr && threadIdx.x == 0) t_run = pull_now_ns();
 
   // 3. wait for this same seq from every peer. One thread per peer so the waits
   // overlap; my own publish is already visible by construction.
@@ -96,6 +122,12 @@ __global__ void __launch_bounds__(512, 1)
     }
   }
   __syncthreads();
+  if (st != nullptr && threadIdx.x == 0) {
+    const unsigned long long t = pull_now_ns();
+    pull_stat_add(st, PSTAT_C_PREP, t_run - t0);
+    pull_stat_add(st, PSTAT_C_PEERWAIT, t - t_run);
+    t_run = t;
+  }
 
   // 4. reduce.
   for (int idx = offset; idx < size; idx += stride) {
@@ -114,7 +146,16 @@ __global__ void __launch_bounds__(512, 1)
   // Advance this block's private counter. Safe here: pull_ctr is single-writer
   // (this rank, this block) and every peer read finished above.
   __syncthreads();
-  if (threadIdx.x == 0) self_sg->pull_ctr[blockIdx.x] = seq;
+  if (threadIdx.x == 0) {
+    if (st != nullptr) {
+      const unsigned long long t = pull_now_ns();
+      pull_stat_add(st, PSTAT_C_REDUCE, t - t_run);
+      pull_stat_add(st, PSTAT_C_LAUNCH, 1);
+      pull_stat_add(st, PSTAT_BLOCKS, 1);
+      pull_stat_add(st, PSTAT_PAYLOAD_BYTES, (unsigned long long) (size * sizeof(T)));
+    }
+    self_sg->pull_ctr[blockIdx.x] = seq;
+  }
 }
 
 /*
@@ -144,7 +185,7 @@ template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_2stage_scatter(RankData* _dp, RankSignals sg,
                                        Signal* self_sg, T* __restrict__ result,
-                                       int rank, int size, PullData pd) {
+                                       int rank, int size, PullData pd, PullStats* st) {
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
   constexpr int64_t kRegionPacks = kPullSlotBytes / sizeof(P);
@@ -153,6 +194,8 @@ __global__ void __launch_bounds__(512, 1)
   const int64_t stride = (int64_t)gridDim.x * blockDim.x;
   const int64_t first = (int64_t)b * blockDim.x + threadIdx.x;
   const uint32_t seq = self_sg->pull_ctr[b] + 1;
+  unsigned long long t0 = 0, t_run = 0;
+  if (st != nullptr && threadIdx.x == 0) t0 = pull_now_ns();
   P* const a = reinterpret_cast<P*>(pd.ptrs[rank]) + (seq & 1) * kRegionPacks;
   const int64_t chunk = ((int64_t)size + ngpus - 1) / ngpus;
   const int64_t lo = (int64_t)rank * chunk;
@@ -167,6 +210,7 @@ __global__ void __launch_bounds__(512, 1)
     __threadfence_system();
     pull_publish(&self_sg->pull2_a_seq[b], seq);
   }
+  if (st != nullptr && threadIdx.x == 0) t_run = pull_now_ns();
 
   // Reduce only MY chunk: peers' A slices intersected with my block's slice.
   if (threadIdx.x < ngpus && threadIdx.x != rank) {
@@ -175,6 +219,12 @@ __global__ void __launch_bounds__(512, 1)
     }
   }
   __syncthreads();
+  if (st != nullptr && threadIdx.x == 0) {
+    const unsigned long long t = pull_now_ns();
+    pull_stat_add(st, PSTAT_A_PREP, t_run - t0);
+    pull_stat_add(st, PSTAT_A_PEERWAIT, t - t_run);
+    t_run = t;
+  }
   P* const bb = reinterpret_cast<P*>(pd.ptrs[rank]) +
                 (2 + (seq & 1)) * kRegionPacks;
   for (int64_t i = first; i < size; i += stride) {
@@ -194,6 +244,13 @@ __global__ void __launch_bounds__(512, 1)
   if (threadIdx.x == 0) {
     __threadfence_system();
     pull_publish(&self_sg->pull2_b_seq[b], seq);
+    if (st != nullptr) {
+      const unsigned long long t = pull_now_ns();
+      pull_stat_add(st, PSTAT_A_REDUCE, t - t_run);
+      pull_stat_add(st, PSTAT_A_LAUNCH, 1);
+      pull_stat_add(st, PSTAT_BLOCKS, 1);
+      pull_stat_add(st, PSTAT_PAYLOAD_BYTES, (unsigned long long) (size * sizeof(T)));
+    }
   }
 }
 
@@ -214,7 +271,7 @@ template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_2stage_gather(RankData* _dp, RankSignals sg,
                                       Signal* self_sg, T* __restrict__ result,
-                                      int rank, int size, PullData pd) {
+                                      int rank, int size, PullData pd, PullStats* st) {
   using P = typename packed_t<T>::P;
   constexpr int64_t kRegionPacks = kPullSlotBytes / sizeof(P);
   const int b = blockIdx.x;
@@ -222,6 +279,8 @@ __global__ void __launch_bounds__(512, 1)
   const int64_t first = (int64_t)b * blockDim.x + threadIdx.x;
   const uint32_t seq = self_sg->pull_ctr[b] + 1;
   const int64_t chunk = ((int64_t)size + ngpus - 1) / ngpus;
+  unsigned long long t0 = 0, t_run = 0;
+  if (st != nullptr && threadIdx.x == 0) t0 = pull_now_ns();
 
   if (threadIdx.x < ngpus && threadIdx.x != rank) {
     const uint32_t* peer_seq = &sg.signals[threadIdx.x]->pull2_b_seq[b];
@@ -229,6 +288,10 @@ __global__ void __launch_bounds__(512, 1)
     }
   }
   __syncthreads();
+  if (st != nullptr && threadIdx.x == 0) {
+    t_run = pull_now_ns();
+    pull_stat_add(st, PSTAT_B_PEERWAIT, t_run - t0);
+  }
 
   for (int64_t i = first; i < size; i += stride) {
     const int64_t owner = i / chunk;
@@ -242,7 +305,15 @@ __global__ void __launch_bounds__(512, 1)
 
   // One increment per collective (this is the second of the two launches).
   __syncthreads();
-  if (threadIdx.x == 0) self_sg->pull_ctr[b] = seq;
+  if (threadIdx.x == 0) {
+    if (st != nullptr) {
+      const unsigned long long t = pull_now_ns();
+      pull_stat_add(st, PSTAT_B_GATHER, t - t_run);
+      pull_stat_add(st, PSTAT_B_LAUNCH, 1);
+      pull_stat_add(st, PSTAT_PAYLOAD_BYTES, (unsigned long long) (size * sizeof(T)));
+    }
+    self_sg->pull_ctr[b] = seq;
+  }
 }
 
 template <typename T, int ngpus>
@@ -328,6 +399,10 @@ class CustomAllreduce {
   std::vector<void*> graph_unreg_buffers_;
   PullData pull_data_{};
   bool pull_ready_ = false;
+  // Spin-counter buffer, allocated and owned by Python; null unless
+  // VLLM_GFX906_AR_SPIN_STATS asked for it. FROZEN AT GRAPH CAPTURE like the payload
+  // slots, so it must be set in __init__, before capture.
+  PullStats* pull_stats_ = nullptr;
   // a map from IPC handles to opened IPC pointers
   std::map<IPC_KEY, char*> ipc_handles_;
 
@@ -374,6 +449,16 @@ class CustomAllreduce {
   }
 
   bool pull_buffers_ready() const { return pull_ready_; }
+
+  // Spin counter: Python allocates one int64 tensor of PSTAT_NFIELDS entries per
+  // communicator, passes the device pointer here, and reads the tensor directly -- so
+  // nothing has to be marshalled back through the binding and a measuring run can zero
+  // it at any point. Passing 0 disables and compiles the kernel writes out.
+  void set_pull_stats(void* p) { pull_stats_ = reinterpret_cast<PullStats*>(p); }
+
+  // Python mirrors the field order, so it asks for the count and refuses to read a layout
+  // it cannot verify rather than silently mislabelling a field.
+  size_t pull_stats_fields() const { return (size_t) PSTAT_NFIELDS; }
 
   char* open_ipc_handle(const void* ipc_handle) {
     auto [it, new_handle] =
@@ -567,7 +652,7 @@ class CustomAllreduce {
  * so it needs its own launcher macro rather than an unused argument everywhere. */
 #define KLP(ngpus)                                                            \
   cross_device_reduce_1stage_pull<T, ngpus><<<blocks, threads, 0, stream>>>(  \
-      ptrs, sg_, self_sg_, output, rank_, size, pull_data_)
+      ptrs, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_)
 /* Two-shot is two launches on one stream: the stream order replaces the barrier that
  * would otherwise be needed between scatter and gather, which is why the second kernel
  * can read what the first one wrote to my own B region. */
@@ -575,10 +660,10 @@ class CustomAllreduce {
   do {                                                                        \
     cross_device_reduce_2stage_scatter<T, ngpus><<<blocks, threads, 0,        \
                                                     stream>>>(                \
-        ptrs, sg_, self_sg_, output, rank_, size, pull_data_);                \
+        ptrs, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_);                \
     cross_device_reduce_2stage_gather<T, ngpus><<<blocks, threads, 0,         \
                                                   stream>>>(                  \
-        ptrs, sg_, self_sg_, output, rank_, size, pull_data_);                \
+        ptrs, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_);                \
   } while (0)
 #define REDUCE_CASE(ngpus)                              \
   case ngpus: {                                         \
