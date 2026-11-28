@@ -100,12 +100,20 @@ def reps_for(target_us: float, unit_us: float) -> int:
 
 
 def run_arm(ca, rank, world, device, arm, *, barriers, steps, work_reps, hidden, delta_reps,
-            max_seconds, log):
+            max_seconds, log, measure=False):
     """Return (us_per_collective, ms_per_step, accepted, declined)."""
     inp = torch.zeros(1, 4096, device=device, dtype=torch.float16)   # real c=1 decode payload: 8 KiB
     a = torch.randn(hidden, hidden, device=device, dtype=torch.float16)
     accepted = declined = 0
     t_start = time.perf_counter()
+    # Measurement mode. Events price THIS rank's own device work (they do not wait for peers), and the
+    # arrival stamps tell us how far apart the ranks actually are at the barrier. The stamp is taken
+    # AFTER a device synchronize, because otherwise a full queue means the host timestamp precedes the
+    # device reaching the barrier -- and a "spread" measured that way is a property of the submitter,
+    # not of the GPUs. That synchronize perturbs pipelining, so the measuring run and the timing run are
+    # separate passes and are never compared against each other's absolute numbers.
+    evs: list = []
+    arrivals: list = []
 
     def work(reps: int):
         for _ in range(reps):
@@ -120,8 +128,15 @@ def run_arm(ca, rank, world, device, arm, *, barriers, steps, work_reps, hidden,
         else:
             accepted += 1
 
-    # Warm the path once so the timing does not include first-call setup.
+    # Warm the path once so the timing does not include first-call setup. The WORK needs warming too,
+    # and the first measurement run proved why: with only the collective warmed, per-rank busy time came
+    # back as 0.10 ms on four ranks and 1.4-3.2 ms on the rest, which is one-time module load for the
+    # unit matmul, not work. A "busy time" that includes a linker is not a busy time.
     collective()
+    if work_reps:
+        work(work_reps)
+        work(work_reps + delta_reps)
+    torch.cuda.synchronize()
     torch.cuda.synchronize()
     dist.barrier()
     torch.cuda.synchronize()
@@ -139,18 +154,35 @@ def run_arm(ca, rank, world, device, arm, *, barriers, steps, work_reps, hidden,
                 work(work_reps)
                 continue
             elif arm == "equal_work":
-                work(work_reps)
+                if measure:
+                    e0 = torch.cuda.Event(enable_timing=True)
+                    e1 = torch.cuda.Event(enable_timing=True)
+                    e0.record(); work(work_reps); e1.record(); evs.append((e0, e1))
+                else:
+                    work(work_reps)
             elif arm == "jitter":
                 # Half the ranks are late on this barrier, the other half on the next one, so every
                 # rank's TOTAL work over the step is identical and only the spread changes.
                 late = ((rank + i) % 2) == 0
-                work(work_reps + (delta_reps if late else 0))
+                reps = work_reps + (delta_reps if late else 0)
+                if measure:
+                    e0 = torch.cuda.Event(enable_timing=True)
+                    e1 = torch.cuda.Event(enable_timing=True)
+                    e0.record(); work(reps); e1.record(); evs.append((e0, e1))
+                else:
+                    work(reps)
+            if measure:
+                torch.cuda.synchronize()
+                arrivals.append(time.perf_counter())
             collective()
         torch.cuda.synchronize()
         dist.barrier()
+    torch.cuda.synchronize()
     dt = time.perf_counter() - t0
     total = steps * barriers
-    return dt / total * 1e6, dt / steps * 1e3, accepted, declined
+    busy_ms = sum(a.elapsed_time(b) for a, b in evs) if evs else 0.0
+    return (dt / total * 1e6, dt / steps * 1e3, accepted, declined,
+            {"busy_ms": busy_ms, "arrivals": arrivals, "steps": steps, "barriers": barriers})
 
 
 def worker(rank, world, args, q):
@@ -172,6 +204,11 @@ def worker(rank, world, args, q):
             dist.init_process_group("cpu:gloo,cuda:nccl", rank=rank, world_size=world)
         except Exception:
             dist.init_process_group("nccl", rank=rank, world_size=world)
+        # Object collectives (used below to gather arrival timestamps) must NOT ride the mixed
+        # cpu:gloo,cuda:nccl world group: a Python object pickle has no NCCL tensor path, and the call
+        # stalls with no CPU or GPU load on any rank -- which is exactly what this harness did for
+        # ten minutes. A dedicated gloo group is the standard idiom and is verifiably CPU-routed.
+        obj_group = dist.new_group(backend="gloo")
         from vllm.distributed.device_communicators.custom_all_reduce import CustomAllreduce
         ca = CustomAllreduce(group=dist.group.WORLD, device=rank)
         if ca.disabled:
@@ -193,11 +230,25 @@ def worker(rank, world, args, q):
         for d_us in args.delta_us:
             delta_reps = reps_for(d_us, unit)
             for arm in args.arm_list:
+                if args.measure:
+                    log(f"measuring arm={arm} delta={d_us:.0f}us "
+                        f"barriers={args.barriers} steps={args.steps}", )
                 r = run_arm(ca, rank, world, device, arm, barriers=args.barriers, steps=args.steps,
                             work_reps=work_reps, hidden=args.unit_hidden, delta_reps=delta_reps,
-                            max_seconds=args.max_seconds, log=log)
-                if rank == 0:
-                    q.put((( arm, d_us), r))
+                            max_seconds=args.max_seconds, log=log, measure=args.measure)
+                if args.measure:
+                    log(f"done arm={arm} delta={d_us:.0f}us busy={r[4]['busy_ms']:.2f}ms "
+                        f"arrivals={len(r[4]['arrivals'])}")
+                if args.measure:
+                    # Spread is a cross-rank quantity: gather it, do not print one rank's view and call
+                    # it the spread.
+                    got: list = [None] * world
+                    dist.all_gather_object(got, (r[4]["busy_ms"], r[4]["arrivals"],
+                                                 r[4]["barriers"], r[4]["steps"]), group=obj_group)
+                    if rank == 0:
+                        q.put(((arm, d_us), got))
+                elif rank == 0:
+                    q.put(((arm, d_us), r[:4]))
                 dist.barrier()
         ok = True
     except BaseException as e:  # noqa: BLE001 -- a silent child is worse than a loud one
@@ -228,6 +279,9 @@ def main() -> int:
     ap.add_argument("--max-seconds", type=float, default=300.0)
     ap.add_argument("--arms", default="work_only,pipelined,equal_work,jitter")
     ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--measure", action="store_true",
+                    help="per-rank busy time + cross-rank arrival spread (perturbs pipelining; "
+                         "separate pass from the timing arms)")
     a = ap.parse_args()
     a.arm_list = a.arms.split(",")
 
@@ -274,6 +328,41 @@ def main() -> int:
     want = len(a.arm_list) * len(a.delta_us)
     print(f"[ar-isolation] arms completed {n_seen} of {want} "
           f"({'complete' if n_seen == want else 'INCOMPLETE -- table is partial'})")
+
+    if a.measure:
+        print(f"\n{'arm':>11} {'delta':>6} {'busy ms r-min/r-max':>20} {'step ms':>9} "
+              f"{'excess':>8} {'spread mean us':>14} {'spread p95 us':>13}")
+        spread_of = {}
+        for (arm, d), got in sorted(results.items()):
+            busy = [g[0] for g in got]
+            arrs = [g[1] for g in got]
+            n = min(len(x) for x in arrs)
+            if n == 0:
+                print(f"{arm:>11} {d:>6.0f}   NO ARRIVALS -- instrument failed, not a zero spread")
+                continue
+            spr = sorted((max(x[i] for x in arrs) - min(x[i] for x in arrs)) * 1e6 for i in range(n))
+            mean = sum(spr) / len(spr)
+            p95 = spr[int(0.95 * (len(spr) - 1))]
+            spread_of[(arm, d)] = (mean, p95)
+            # step wall from the arrivals themselves: first to last arrival, per step
+            steps = got[0][3] or a.steps
+            span_ms = (max(x[-1] for x in arrs) - min(x[0] for x in arrs)) * 1e3
+            step_ms = span_ms / max(1, steps)
+            maxbusy = max(busy)
+            excess = step_ms - maxbusy
+            print(f"{arm:>11} {d:>6.0f} {f'{min(busy):.2f}/{maxbusy:.2f}':>20} {step_ms:>9.2f} "
+                  f"{excess:>8.2f} {mean:>14.1f} {p95:>13.1f}")
+        print("\n  'excess' = step wall minus the SLOWEST rank's own device work. That is time the step")
+        print("  spends beyond what the busiest rank must compute -- the ceiling on what removing")
+        print("  barriers could recover, because the step cannot end before that rank finishes anyway.")
+        inj = [(dd, spread_of.get(("jitter", dd))) for dd in a.delta_us
+               if spread_of.get(("jitter", dd))]
+        if len(inj) >= 2:
+            print("\n  INSTRUMENT VALIDATION -- the injected spread is ground truth, so the probe must")
+            print("  report it. If measured spread does not track injected delta, the probe is fiction:")
+            for dd, (mean, _p) in inj:
+                print(f"    injected {dd:>6.0f} us  ->  measured spread mean {mean:>7.1f} us")
+        return 0
 
     print(f"\n{'arm':>12} {'delta_us':>9} {'us/collective':>14} {'ms/step':>10} {'accepted':>9}"
           f" {'declined':>9}")
