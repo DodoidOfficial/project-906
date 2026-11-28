@@ -27,6 +27,14 @@ REPO = Path(__file__).resolve().parents[1]
 
 #: arm -> (file, marker) that must exist for the arm to be real.
 SEAM_SITES: dict[str, tuple[str, str]] = {
+    # Added 2026-11-28: the no_rccl seam landed on 2026-11-26 and this table was not updated, so the
+    # gate had been red for two days -- and a permanently red gate is the kind that teaches people to
+    # skim the summary line. Note the marker form: this seam is consumed through the communicator's own
+    # _gfx906_arm_on() wrapper, not _ablate.on(), which is why a generic sweep would not have found it.
+    "no_rccl": (
+        "vllm/distributed/device_communicators/cuda_communicator.py",
+        '_gfx906_arm_on("no_rccl")',
+    ),
     "moe_kernels": (
         "vllm/model_executor/layers/fused_moe/experts/gfx906_w4a16_moe.py",
         '_ablate.on("moe_kernels")',
