@@ -17,6 +17,11 @@ OFF BY DEFAULT. ``VLLM_GFX906_MHC_PRE_OP`` selects:
     "tcontig"    weight cached (K, M) contiguous        --  51 us/call,  4.7x
     "reduce"     (fnT * x.unsqueeze(-1)).sum(1)         --  25 us/call,  9.7x
 
+Every figure above is priced at a DECODE row count (T=1..3) and means nothing at
+prefill row counts: `reduce` additionally holds a (T, K, M) temporary, so above ~42 rows
+it becomes the `tcontig` GEMM rather than OOMing the boot. See
+REDUCE_MAX_TRANSIENT_BYTES for the window that found that.
+
 Numerics: all three are fp32 in / fp32 out, but they are different kernels with
 different summation order, so results differ by ~4e-4 absolute on a magnitude ~6
 quantity (relative ~6e-5). That is small but NOT free on a 45-layer recurrent
@@ -38,6 +43,26 @@ import torch
 
 _MODES = ("", "tcontig", "reduce")
 _logged = False
+
+# Why `reduce` needs a cap, and why that cap is not a performance tuning knob.
+#
+# `reduce` has no GEMM in it, which is exactly why it beats the transposed matmul at
+# decode shapes. It also materialises (T, K, M) fp32 -- K*M*4 bytes PER TOKEN, 1.5 MiB
+# per token at GLM's (16384, 24). So it costs 4.5 MiB at decode T=3 and 1.5 GiB at the
+# T=1024 the memory-profile run hands it, which is how window 20261128-0047 died twice
+# on boot with `torch.OutOfMemoryError: Tried to allocate 1.50 GiB` while the same mode
+# measured 4.12 ms/step offline at T=3. The comment here used to read "(T, K, M) fp32
+# temporary (1.57 MB at T=1)": the mechanism was documented at the only shape anybody
+# had priced it at, and nobody multiplied by the T that prefill brings.
+#
+# So cap it on predicted bytes and fall back to the GEMM above the cap. The win is a
+# decode lever, so it keeps the win; prefill keeps the shape it always had. 64 MiB is
+# ~42 rows at GLM's shape -- well above any decode batch (c=1 with MTP k=2 is 3 rows)
+# and four orders of magnitude below what prefill asks for.
+REDUCE_MAX_TRANSIENT_BYTES = 64 << 20
+_REDUCE_CAP_DEFAULT = REDUCE_MAX_TRANSIENT_BYTES
+_fallback_stats = {"count": 0, "max_bytes": 0, "max_rows": 0}
+_warned_cap = False
 # Cached (K, M) contiguous copies of `fn`, keyed by tensor identity.
 #
 # Weights are loaded once and frozen before the first forward, but a loader may
@@ -71,6 +96,43 @@ def fn_kmajor(fn: torch.Tensor) -> torch.Tensor:
     return t
 
 
+def reduce_transient_bytes(rows: int, k: int, m: int,
+                          elem_size: int = 4) -> int:
+    """Predicted bytes of the `reduce` form's (rows, K, M) temporary.
+
+    Pure arithmetic on purpose: a gate can ask this at the real shapes -- 1024 x 16384 x
+    24 fp32 = 1.5 GiB -- without allocating 1.5 GiB on a busy box to find out.
+    """
+    return int(rows) * int(k) * int(m) * int(elem_size)
+
+
+def reduce_fallback_stats() -> dict:
+    """MEASURED fallback state, not the configured cap. Tests and arm notes read this to
+    learn whether the mode actually ran, rather than trusting the env var."""
+    return dict(_fallback_stats)
+
+
+def _warn_reduce_cap_once() -> None:
+    global _warned_cap
+    if _warned_cap:
+        return
+    _warned_cap = True
+    import logging
+    log = logging.getLogger("vllm.gfx906_mhc")
+    # Ask for warning_once only if it exists: on a plain stdlib logger it raises
+    # AttributeError, which is how a fallback warning in kernels/mhc/torch.py hid a
+    # crash for three weeks behind six misread test failures.
+    warn = getattr(log, "warning_once", log.warning)
+    warn("[gfx906-mhc] VLLM_GFX906_MHC_PRE_OP=reduce is running the (K,M)-contiguous "
+         "GEMM instead of the reduction: the reduction would need %d MiB of (T,K,M) "
+         "temporary against a %d MiB cap (first seen at T=%d, %d fallbacks so far). "
+         "This mode is a DECODE-shape lever, so a prefill-heavy run silently stops "
+         "exercising it -- read reduce_fallback_stats() before concluding anything about "
+         "'reduce'.", _fallback_stats["max_bytes"] >> 20,
+         REDUCE_MAX_TRANSIENT_BYTES >> 20, _fallback_stats["max_rows"],
+         _fallback_stats["count"])
+
+
 def pre_mixes(x: torch.Tensor, fn: torch.Tensor,
               mode: str | None = None) -> torch.Tensor:
     """``x @ fn.t()`` computed the way this GPU actually wants.
@@ -86,9 +148,23 @@ def pre_mixes(x: torch.Tensor, fn: torch.Tensor,
     if mode == "tcontig":
         return torch.matmul(x, fn_kmajor(fn))
     # "reduce": no GEMM library at all -- a broadcast multiply and a reduction.
-    # Cheapest at T=1 and the only variant that keeps summation in Triton-visible
-    # eager ops, at the cost of a (T, K, M) fp32 temporary (1.57 MB at T=1).
-    return (fn_kmajor(fn) * x.unsqueeze(-1)).sum(1)
+    # Cheapest at decode row counts and the only variant that keeps summation in
+    # Triton-visible eager ops, at the cost of a (T, K, M) fp32 temporary. That cost is
+    # linear in T and prefill brings a big T, so the size is checked before the op runs,
+    # not after the OOM.
+    fnk = fn_kmajor(fn)
+    need = reduce_transient_bytes(x.shape[0], fnk.shape[0], fnk.shape[1],
+                                  x.element_size())
+    if need > REDUCE_MAX_TRANSIENT_BYTES:
+        _fallback_stats["count"] += 1
+        _fallback_stats["max_bytes"] = max(_fallback_stats["max_bytes"], need)
+        _fallback_stats["max_rows"] = max(_fallback_stats["max_rows"],
+                                          int(x.shape[0]))
+        _warn_reduce_cap_once()
+        # Same (K,M)-contiguous operand the `tcontig` mode uses, so the fallback is not
+        # a third summation order -- it is the other shipped variant.
+        return torch.matmul(x, fnk)
+    return (fnk * x.unsqueeze(-1)).sum(1)
 
 
 def describe() -> str:
@@ -96,7 +172,9 @@ def describe() -> str:
     return {
         "": "reference matmul(x, fn.t()) -- 240 us/call on MI50",
         "tcontig": "weight cached (K,M) contiguous -- 51 us/call, 4.7x",
-        "reduce": "elementwise multiply + reduction -- 25 us/call, 9.7x",
+        "reduce": ("elementwise multiply + reduction -- 25 us/call, 9.7x, DECODE SHAPES "
+                   "ONLY (becomes the tcontig GEMM above "
+                   f"{REDUCE_MAX_TRANSIENT_BYTES >> 20} MiB of temporary)"),
     }[mode]
 
 
@@ -120,7 +198,18 @@ def cache_info() -> int:
 
 
 def reset_cache() -> None:
-    """Test hook."""
+    """Test hook. Resets ALL module state, including the cap.
+
+    It used to leave REDUCE_MAX_TRANSIENT_BYTES alone, and that was not hypothetical: an
+    exploratory check in this session set the cap to 1<<60 to prove the guard fires,
+    reset_cache() "cleaned" between cases, and the next two cases then ran with the guard
+    disabled while being read as shipped-cap cases. A reset that restores some state and
+    not all turns a passing check into a lying one.
+    """
+    global _logged, _warned_cap, REDUCE_MAX_TRANSIENT_BYTES
     _kmajor_cache.clear()
-    global _logged
     _logged = False
+    _warned_cap = False
+    REDUCE_MAX_TRANSIENT_BYTES = _REDUCE_CAP_DEFAULT
+    for key in _fallback_stats:
+        _fallback_stats[key] = 0
