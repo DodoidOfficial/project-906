@@ -76,6 +76,102 @@ def _flag() -> bool:
 USE_TRITON_MHC_PRE = _flag()
 
 
+def _proj_flag() -> bool:
+    """Also fuse the projection itself into Triton. DEFAULT OFF until it wins an A/B.
+
+    The projection is the last torch op in this path. Two facts make it worth attacking
+    and one makes it dangerous:
+      * `tcontig` still costs 60.6 us/call for what is a 1.57 MB read -- a 2.4 us
+        transfer at the 751 GB/s this box copies at -- so almost all of it is a skinny
+        fp32 matmul being slow and a launch being charged;
+      * the eager `reduce` formulation did the same arithmetic by materialising
+        (T, MIX, K) fp32, 1.57 MB PER TOKEN, and OOMed the memory-profile run at
+        T=1024. Here the accumulator is MIX lanes wide and K streams, so the temporary
+        never exists;
+      * it changes the summation order yet again, and the 45-layer recurrent residual
+        mix is sensitive to that: `reduce` measured 0.0696 nats of max|d logp| against a
+        same-boot floor of 0.0528, i.e. the one variant that FAILED the logprob gate.
+        So this flag ships off and earns its default the same way `tcontig` did.
+    """
+    return os.environ.get("VLLM_GFX906_MHC_PRE_TRITON_PROJ", "0") == "1"
+
+
+USE_TRITON_MHC_PRE_PROJ = _proj_flag()
+PROJ_BLOCK_K = 512   # measured: 512 beat 128 at every split that kept the tile sane
+PROJ_TARGET_PROGRAMS = 96
+PROJ_MAX_SPLIT = 32
+
+
+def _proj_split(num_tokens: int, k: int) -> int:
+    """How many programs the projection should run as.
+
+    The measured reason this exists: at T=3 the whole op is THREE programs on a 60-CU
+    device, and both the cublas GEMM and a single-program-per-token Triton reduction
+    land at ~53 us/call against a 2.09 us byte floor for the 1.57 MB `fn` operand. That
+    is not a slow matmul, it is a latency-bound shape -- which is why `tcontig` fixed
+    18 ms of a 22 ms op and the remaining 5 ms turns out to need parallelism rather
+    than different arithmetic. Splitting K across programs and accumulating with
+    atomics measured 23.7 us at SPLIT=32 (2.13 ms/step) and 53-77 us at SPLIT=1;
+    SPLIT=64 was WORSE (32-36 us) from atomic contention, hence the cap.
+
+    Splitting by token count keeps the program count roughly constant as the batch
+    grows, so the win does not invert into a loss at higher concurrency.
+    """
+    per = max(1, PROJ_TARGET_PROGRAMS // max(1, num_tokens))
+    split = 1
+    while split < PROJ_MAX_SPLIT and split * 2 <= per:
+        split *= 2
+    while k % split != 0:            # never silently drop a K remainder
+        split //= 2
+    return split
+
+
+@triton.jit
+def _pre_mixes_kernel(
+    res_ptr,        # (T, K) activation dtype, one row per token
+    fn_ptr,         # (MIX, K) fp32, row stride may differ from K
+    out_ptr,        # (T, MIX) fp32
+    stride_res, stride_fn, stride_out,
+    K: tl.constexpr,
+    MIX: tl.constexpr,
+    MIXP: tl.constexpr,     # power-of-two >= MIX (24 -> 32)
+    BLOCK_K: tl.constexpr,
+    SPLIT: tl.constexpr,    # programs per token along K; must divide K
+):
+    """``out[t, m] = sum_k res[t, k] * fn[m, k]``, reduced in registers.
+
+    One program per token. The whole of ``fn`` is 1.57 MB at GLM shapes, which fits
+    this GPU's L2, so T tokens cost roughly one HBM pass rather than T of them. The
+    activation is cast on load exactly as the two downstream kernels do, which is why
+    the caller no longer needs an fp32 copy of the residual either: that copy was a
+    launch and a 64 KiB/token round trip, ninety times a step.
+
+    Summation order: BLOCK_K-wide chunks accumulated in fp32 across K. That is NOT the
+    order the cublas GEMM uses, so this is a numerics change and is gated as one.
+    """
+    t = tl.program_id(0).to(tl.int64)
+    ks = tl.program_id(1)
+    CHUNK: tl.constexpr = K // SPLIT
+    rp = res_ptr + t * stride_res
+    m = tl.arange(0, MIXP)
+    mm = m < MIX
+    acc = tl.zeros([MIXP], dtype=tl.float32)
+    offs = tl.arange(0, BLOCK_K)
+    for k0 in range(ks * CHUNK, (ks + 1) * CHUNK, BLOCK_K):
+        k = k0 + offs
+        rv = tl.load(rp + k).to(tl.float32)
+        fv = tl.load(fn_ptr + m[:, None] * stride_fn + k[None, :],
+                     mask=mm[:, None], other=0.0).to(tl.float32)
+        acc += tl.sum(rv[None, :] * fv, axis=1)
+    if SPLIT == 1:
+        tl.store(out_ptr + t * stride_out + m, acc, mask=mm)
+    else:
+        # Partials are accumulated rather than staged through a second kernel: the
+        # output is T*MIX = 72 floats at GLM shapes, and a reduce launch would cost
+        # more than the atomics it replaces. out must be zeroed by the caller.
+        tl.atomic_add(out_ptr + t * stride_out + m, acc, mask=mm)
+
+
 @triton.jit
 def _mix_sink_kernel(
     res_ptr,           # (T, HC*H) activation dtype, one row per token
@@ -227,11 +323,32 @@ def mhc_pre_native_triton(
     hc_hidden = hc_mult * hidden
     hc_mult3 = fn.shape[0]
 
-    # The GEMM stays on the existing path so VLLM_GFX906_MHC_PRE_OP still applies.
-    x = residual.reshape(num_tokens, hc_hidden).to(torch.float32)
-    mixes = gfx906_mhc.pre_mixes(x, fn)
-
     dev = residual.device
+    res2d = residual.reshape(num_tokens, hc_hidden)
+    if USE_TRITON_MHC_PRE_PROJ:
+        # Projection fused into Triton: no torch matmul, and no fp32 copy of the
+        # residual, because this kernel and both downstream ones cast on load.
+        split = _proj_split(num_tokens, hc_hidden)
+        if hc_hidden % split or hc_hidden % PROJ_BLOCK_K:
+            raise RuntimeError(
+                f"mHC pre projection cannot split K={hc_hidden} by {split} or block "
+                f"it by {PROJ_BLOCK_K}: a dropped K remainder would be a silent "
+                f"numerics error, so this is a refusal rather than a fallback")
+        # zeros, not empty: the split path accumulates with atomics
+        mixes = torch.zeros(num_tokens, hc_mult3, dtype=torch.float32, device=dev)
+        _pre_mixes_kernel[(num_tokens, split)](
+            res2d, fn, mixes,
+            res2d.stride(0), fn.stride(0), mixes.stride(0),
+            K=hc_hidden, MIX=hc_mult3,
+            MIXP=triton.next_power_of_2(hc_mult3), BLOCK_K=PROJ_BLOCK_K,
+            SPLIT=split, num_warps=8,
+        )
+        x = res2d
+    else:
+        # The GEMM stays on the existing path so VLLM_GFX906_MHC_PRE_OP still applies.
+        x = res2d.to(torch.float32)
+        mixes = gfx906_mhc.pre_mixes(x, fn)
+
     pre = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=dev)
     post = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=dev)
     comb = torch.empty(num_tokens, hc_mult * hc_mult, dtype=torch.float32, device=dev)
