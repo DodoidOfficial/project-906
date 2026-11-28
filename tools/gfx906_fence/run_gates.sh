@@ -30,6 +30,25 @@ EXCLUDE="gfx906_custom_ar_pull.py gfx906_pcie_bw.py"
 cd "$REPO" || { echo "no repo at $REPO"; exit 2; }
 [ -x "$PY" ] || { echo "no venv at $PY (source ~/vllm-native-env.sh elsewhere)"; exit 2; }
 
+# Environment before verdicts. The venv's torch resolves RCCL symbols out of
+# /usr/lib/x86_64-linux-gnu, which ~/vllm-native-env.sh is what puts on
+# LD_LIBRARY_PATH. Run this without it and `import torch` fails with
+# `libtorch_hip.so: undefined symbol: ncclCommResume` -- which presents as ~23 red
+# gates across unrelated files, indistinguishable on screen from having broken 23
+# things. Measured, not assumed: try the import, source only if it failed, and if it
+# STILL fails report NOT MEASURED and refuse to produce verdicts, because an
+# environment error is not a code result and a red gate nobody can act on is worse
+# than no gate.
+if ! "$PY" -c "import torch" >/dev/null 2>&1; then
+  [ -f "$HOME/vllm-native-env.sh" ] && . "$HOME/vllm-native-env.sh"
+fi
+if ! "$PY" -c "import torch" >/dev/null 2>&1; then
+  echo "NOT MEASURED: torch does not import here, so no gate result below would mean anything." >&2
+  "$PY" -c "import torch" 2>&1 | tail -3 >&2
+  echo "Fix the environment (source ~/vllm-native-env.sh) and re-run. Nothing here is a code result." >&2
+  exit 3
+fi
+
 pass=0; fail=0; notrun=0
 : > /tmp/run_gates.fails
 
