@@ -171,3 +171,47 @@ def test_operand_swap_is_still_wrong_on_cpu_too():
     ref = x @ fn.t()
     swapped = torch.matmul(fn, x.t()).t()
     assert (swapped - ref).abs().max().item() < 1e-2
+
+
+def test_fallback_warning_survives_a_plain_logger(monkeypatch, caplog):
+    """The line that says "you are NOT on the fused path" must be able to say it.
+
+    ``_logger`` in kernels/mhc/torch.py is a stdlib ``logging.Logger``, which has no ``warning_once``
+    (that is vLLM's logger wrapper). So the fall-back branch -- taken whenever the fused kernel is
+    enabled but not applicable to the tensors -- raised AttributeError on its way to warning, and the
+    documented graceful degradation was in fact a crash. Two things depended on that line being
+    reachable: anyone reading a benchmark to learn which path ran, and any shape the fused kernel
+    declines (hc_mult != 4, n_splits != 1, hidden not a multiple of the tile).
+
+    This test is deliberately run with a plain logger and a CPU tensor: it is asserting on the
+    messenger, not the math.
+    """
+    import logging
+
+    import importlib
+    # importlib, not `from ...mhc import torch`: that package's __init__ does `import torch`, so the
+    # attribute name on the package is third-party torch and the submodule is shadowed.
+    mhc_torch = importlib.import_module("vllm.model_executor.kernels.mhc.torch")
+    mhc_tri = importlib.import_module("vllm.model_executor.kernels.mhc.triton_native")
+
+    plain = logging.getLogger("gfx906_test_plain_logger")
+    assert not hasattr(plain, "warning_once"), "fixture assumes a stdlib logger"
+    monkeypatch.setattr(mhc_torch, "_logger", plain)
+    monkeypatch.setattr(mhc_tri, "USE_TRITON_MHC_PRE", True)
+
+    residual, fn, hc_scale, hc_base = _inputs(1)      # CPU tensors: the fused kernel declines these
+    with caplog.at_level(logging.WARNING):
+        out = mhc_torch.mhc_pre_torch(
+            residual=residual, fn=fn, hc_scale=hc_scale, hc_base=hc_base,
+            rms_eps=1e-6, hc_pre_eps=1e-6, hc_sinkhorn_eps=1e-6,
+            hc_post_mult_value=2.0, sinkhorn_repeat=20)
+    # (post_mix, comb_mix, layer_input). layer_input is the one output whose width is unambiguous:
+    # it is the collapsed hidden size, so a wrong tensor here means the reference path did not run.
+    assert len(out) == 3, f"expected the 3-tuple contract, got {len(out)} outputs"
+    assert out[-1].shape[-1] == residual.shape[-1], (
+        f"layer_input should be hidden-width ({residual.shape[-1]}); "
+        f"got shape {tuple(out[-1].shape)}")
+    text = " ".join(r.getMessage() for r in caplog.records)
+    assert "NOT the fused path" in text, (
+        "the fall-back ran but never announced which path it took; a reader cannot tell a fused "
+        f"measurement from a reference one. Captured: {text[:200]!r}")

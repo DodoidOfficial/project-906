@@ -113,7 +113,12 @@ def mhc_pre_torch(
             return _tri.mhc_pre_native_triton(
                 residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
                 hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat, n_splits)
-        _logger.warning_once(
+        # getattr, not a direct call: vLLM's logger has warning_once, but a stdlib logging.Logger does
+        # not, and this is the one line that tells a reader "you just timed the WRONG path". It must not
+        # be able to die with AttributeError on its way to saying so -- under a plain logger (tests, any
+        # entry point that does not go through vllm's logger factory) it did exactly that, which is how
+        # bench_mhc_sinkhorn.py came to publish torch-path numbers as if they described the fused kernel.
+        getattr(_logger, "warning_once", _logger.warning)(
             "gfx906 mHC: VLLM_GFX906_MHC_TRITON=1 but the fused path is not "
             "applicable (%s); running the PyTorch reference instead, so any "
             "timing from this run is NOT the fused path's.", why)
