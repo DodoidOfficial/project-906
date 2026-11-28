@@ -53,8 +53,14 @@ def _run(tokens: int, seed: int = 0):
 
 # ---------------------------------------------------------------- flag hygiene
 
-def test_mode_defaults_to_off():
-    assert gfx906_mhc.pre_op_mode() == ""
+def test_mode_default_is_the_promoted_path(monkeypatch):
+    """The default is a promotion record, not an accident: assert it, and assert the
+    opt-out still exists, so a silent reversion is a test failure rather than a
+    slower month. See gfx906_mhc._PROMOTED_MODE for the evidence behind it."""
+    monkeypatch.delenv("VLLM_GFX906_MHC_PRE_OP", raising=False)
+    assert gfx906_mhc.pre_op_mode() == gfx906_mhc._PROMOTED_MODE == "tcontig"
+    monkeypatch.setenv("VLLM_GFX906_MHC_PRE_OP", "")
+    assert gfx906_mhc.pre_op_mode() == "", "the pre-promotion path must stay reachable"
 
 
 def test_mode_rejects_garbage(monkeypatch):
@@ -64,11 +70,26 @@ def test_mode_rejects_garbage(monkeypatch):
 
 
 def test_off_path_builds_no_cache(monkeypatch):
-    """Inert means inert: no transpose, no copy, no extra allocation."""
+    """The REFERENCE path is inert: no transpose, no copy, no extra allocation.
+
+    "Off" is now an EXPLICIT `VLLM_GFX906_MHC_PRE_OP=`, not an unset variable:
+    tcontig was promoted as the default on 2026-11-28 (window 20261128-0337, span
+    61.63 -> 44.73 ms at c=1, max|dlogp| 0.0338 against a same-boot floor of 0.0528),
+    so an unset variable now selects the promoted path. Both states are asserted,
+    because "unset means the promoted thing, empty means the old thing" is the whole
+    contract that lets a pre-promotion run still be reproduced.
+    """
     _, fn, _, _ = _inputs(1)
-    monkeypatch.delenv("VLLM_GFX906_MHC_PRE_OP", raising=False)
+    monkeypatch.setenv("VLLM_GFX906_MHC_PRE_OP", "")
+    gfx906_mhc.reset_cache()
     gfx906_mhc.pre_mixes(torch.randn(1, D_MODEL), fn)
-    assert gfx906_mhc.cache_info() == 0
+    assert gfx906_mhc.cache_info() == 0, "the reference GEMM must not build the cache"
+    monkeypatch.delenv("VLLM_GFX906_MHC_PRE_OP", raising=False)
+    gfx906_mhc.reset_cache()
+    gfx906_mhc.pre_mixes(torch.randn(1, D_MODEL), fn)
+    assert gfx906_mhc.cache_info() == 1, (
+        "unset must select the promoted mode; if this fails the default moved back "
+        "without a promotion record")
 
 
 def test_describe_names_the_active_variant(monkeypatch):

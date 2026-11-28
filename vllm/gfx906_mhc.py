@@ -42,6 +42,17 @@ import os
 import torch
 
 _MODES = ("", "tcontig", "reduce")
+
+# Promoted 2026-11-28 from window 20261128-0337: c=1, 2k, graphed decode, span
+# 61.63 -> 44.73 ms (-16.90, predicted -16.84 offline), TPOT 33.36 -> 25.63, acceptance
+# flat (2.113 -> 2.116), text identical, and max|dlogp| 0.0338 nats AGAINST A SAME-BOOT
+# FLOOR of 0.0528 measured on the byte-identical sparse_cg_drift leg -- i.e. below what
+# this harness can resolve, which is as close to "no numerics change" as we can measure.
+# `reduce` is NOT promoted: it is faster again (42.91 ms) but its 0.0696 nats is ABOVE
+# that floor and its win is shape-conditional -- the byte cap makes it fall back to this
+# same GEMM above ~42 rows/step, so as a default it would make numerics a function of
+# batch size while the speed win evaporates at concurrency.
+_PROMOTED_MODE = "tcontig"
 _logged = False
 
 # Why `reduce` needs a cap, and why that cap is not a performance tuning knob.
@@ -70,6 +81,7 @@ _warned_cap = False
 # entry records both and rebuilds when either moves. Keying on id() alone would
 # happily serve a stale copy after an id reuse.
 _kmajor_cache: dict[int, tuple[int, int, torch.Size, torch.Tensor]] = {}
+_attested: set[str] = set()
 
 
 _LIVE_SEAM: object = None  # lazily resolved; False means "no seam in this build"
@@ -109,7 +121,12 @@ def pre_op_mode() -> str:
     live = _live_mode()
     if live is not None:
         return live
-    mode = os.environ.get("VLLM_GFX906_MHC_PRE_OP", "").strip().lower()
+    # UNSET means tcontig; an EXPLICIT empty value means the reference GEMM. The two
+    # are deliberately distinguishable, because after the promotion the only way to
+    # reproduce a pre-promotion measurement -- and every window before 20261128-0337
+    # -- is to export VLLM_GFX906_MHC_PRE_OP= and get the old path back on demand.
+    raw = os.environ.get("VLLM_GFX906_MHC_PRE_OP")
+    mode = _PROMOTED_MODE if raw is None else raw.strip().lower()
     if mode not in _MODES:
         raise ValueError(
             f"VLLM_GFX906_MHC_PRE_OP={mode!r} is not one of {_MODES}")
@@ -176,7 +193,21 @@ def pre_mixes(x: torch.Tensor, fn: torch.Tensor,
     ``(T, M)`` fp32 either way, so callers downstream (sigmoid / softmax /
     Sinkhorn) are untouched.
     """
-    mode = pre_op_mode() if mode is None else mode
+    ambient = mode is None
+    mode = pre_op_mode() if ambient else mode
+    if ambient and mode not in _attested:
+        _attested.add(mode)
+        # Attested HERE rather than at the call sites, because the promoted Triton pre
+        # (triton_native.py) calls this function without ever calling log_once: through
+        # the whole 20261128-0337 A/B the server logs never said which pre-op path ran,
+        # and a one-key arm difference was proved by timing alone. Once per distinct
+        # mode per process, at warning level so it survives a default log config.
+        import logging
+        import os as _os
+        logging.getLogger("vllm.gfx906_mhc").warning(
+            "[gfx906-mhc] pid=%d %s  (ambient path for every mhc_pre in this "
+            "process; a caller-supplied mode= is not attested here)",
+            _os.getpid(), describe())
     if not mode:
         # Reference path: not one extra operation when the flag is off.
         return torch.matmul(x, fn.t())

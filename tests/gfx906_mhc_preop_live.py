@@ -55,9 +55,15 @@ def test_no_control_file_is_inert(monkeypatch, tmp_path):
     m, _ab = load()
     monkeypatch.delenv("VLLM_GFX906_MHC_PRE_OP", raising=False)
     monkeypatch.delenv("VLLM_GFX906_MHC_PRE_OP_FILE", raising=False)
-    assert m.pre_op_mode() == "", "no config must mean the reference path"
-    monkeypatch.setenv("VLLM_GFX906_MHC_PRE_OP", "tcontig")
-    assert m.pre_op_mode() == "tcontig", "static env still works with no file"
+    # No file => the seam has no opinion, so the static config governs. With nothing
+    # set at all that is the PROMOTED mode, not the reference path (see the promotion
+    # record in gfx906_mhc._PROMOTED_MODE); an explicit empty value is what selects
+    # the reference GEMM.
+    assert m.pre_op_mode() == m._PROMOTED_MODE, "unset must follow the promotion"
+    monkeypatch.setenv("VLLM_GFX906_MHC_PRE_OP", "")
+    assert m.pre_op_mode() == "", "an explicit empty value opts out"
+    monkeypatch.setenv("VLLM_GFX906_MHC_PRE_OP", "reduce")
+    assert m.pre_op_mode() == "reduce", "static env still works with no file"
 
 
 def test_control_file_overrides_the_env(monkeypatch, tmp_path):
