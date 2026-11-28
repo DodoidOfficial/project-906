@@ -74,7 +74,7 @@ for f in $FILES; do
     out=$(timeout "$PER_GATE_TIMEOUT" "$PY" "$f" 2>&1)
     rc=$?
     how=script
-    if printf '%s' "$out" | grep -qiE "GATE: PASS|ALL CHECKS PASSED|: PASS\$"; then
+    if printf '%s' "$out" | grep -qiE "GATE: PASS|ALL CHECKS PASSED|ALL PASS\$|: PASS\$"; then
       verdict=PASS; pass=$((pass + 1))
     elif printf '%s' "$out" | grep -qiE "GATE: FAIL|FAIL \(|Traceback|Error"; then
       verdict=FAIL; fail=$((fail + 1)); printf '%s\n---\n' "$out" >> /tmp/run_gates.fails
@@ -99,6 +99,28 @@ for f in $FILES; do
     fi
   fi
   n=$(printf '%s' "$out" | grep -oE "[0-9]+ passed" | tail -1)
+
+  # A gate can be green and still not have run its own tests. Two ways that happened here:
+  # a test appended BELOW the file's `if __name__ == "__main__":` runner is never executed
+  # (2026-11-28: the k=0 gate printed "6 checks" while the file declared 7), and a gate
+  # whose verdict line the runner does not recognise is reported NOT MEASURED, which people
+  # route around. So: compare what the file DECLARES with what the gate SAYS it ran, and
+  # fail on a shortfall. Gates that print no count are left alone -- inventing a number for
+  # them would be the runner lying, not the gate.
+  declared=$(grep -c '^def test_' "$f" 2>/dev/null || echo 0)
+  ran=""
+  if [ "$how" = "script" ]; then
+    ran=$(printf '%s' "$out" | grep -oE '[0-9]+ [A-Za-z0-9_-]+ checks:' | head -1 | awk '{print $1}')
+  else
+    ran=$(printf '%s' "$out" | grep -oE '[0-9]+ passed' | tail -1 | awk '{print $1}')
+  fi
+  if [ -n "$ran" ] && [ "$declared" -gt 0 ] 2>/dev/null && [ "$ran" -lt "$declared" ]; then
+    if [ "$verdict" = "PASS" ]; then pass=$((pass - 1)); fi
+    verdict="FAIL (declared $declared tests, ran $ran)"
+    fail=$((fail + 1))
+    printf 'declared=%s ran=%s file=%s\n---\n%s\n' "$declared" "$ran" "$f" "$out" \
+      >> /tmp/run_gates.fails
+  fi
   printf '%-42s %-14s %s %s\n' "$base" "$verdict" "($how)" "${n:-}"
 done
 
