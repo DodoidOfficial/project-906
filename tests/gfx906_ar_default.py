@@ -198,6 +198,11 @@ def test_gfx906_ar_class_shape_after_spin_counter_insertion():
     assert "reset" in inspect.signature(CustomAllreduce.pull_spin_stats).parameters
     mod = inspect.getmodule(CustomAllreduce)
     names = mod._PSTAT_NAMES
-    assert len(names) == 13, names
+    # 16 fields: the per-collective counters were added because *_launches count BLOCKS
+    # (blocks/collective ~4 at decode payloads) and a per-step figure derived from them was
+    # off by that factor. Assert the collective fields exist so nobody re-derives counts.
+    assert len(names) == 16, names
+    for f in ("a_collectives", "b_collectives", "c_collectives"):
+        assert f in names, f
     for f in ("a_peerwait", "b_peerwait", "c_peerwait"):
         assert f in names, f

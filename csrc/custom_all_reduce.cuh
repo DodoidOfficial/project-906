@@ -75,7 +75,18 @@ enum PullStatField : int {
   PSTAT_A_LAUNCH = 0, PSTAT_A_PREP, PSTAT_A_PEERWAIT, PSTAT_A_REDUCE,
   PSTAT_B_LAUNCH, PSTAT_B_PEERWAIT, PSTAT_B_GATHER,
   PSTAT_C_LAUNCH, PSTAT_C_PREP, PSTAT_C_PEERWAIT, PSTAT_C_REDUCE,
-  PSTAT_BLOCKS, PSTAT_PAYLOAD_BYTES, PSTAT_NFIELDS
+  PSTAT_BLOCKS, PSTAT_PAYLOAD_BYTES,
+  // Counting/units fixes from window 20261127-2109. (a) The *_LAUNCH fields count BLOCK
+  // launches, and blocks = min(36, ceil(packs/512)) is 1..6 at decode sizes, so per-step
+  // figures derived from them carry that factor. With it measured (~4 at the observed size),
+  // the counter's ~292 block-launches/step becomes ~73 collectives/step, which agrees with
+  // the model's out_proj+down_proj row-parallel sites (~90) and with the ATT census bound
+  // (~500 kernel launches/step total, which cannot contain 584 AR launches). (b) PAYLOAD_BYTES
+  // multiplied PACKS by sizeof(T) instead of sizeof(P), under-reporting payload by the packing
+  // factor (4x for fp16): the reported 3.2 KiB was really ~12.9 KiB, which is why it looked
+  // like the wrong collective was being measured. Both are fixed explicitly rather than
+  // corrected in prose.
+  PSTAT_A_COLLECTIVES, PSTAT_B_COLLECTIVES, PSTAT_C_COLLECTIVES, PSTAT_NFIELDS
 };
 struct PullStats { unsigned long long f[PSTAT_NFIELDS]; };
 __device__ __forceinline__ unsigned long long pull_now_ns() {
@@ -151,8 +162,10 @@ __global__ void __launch_bounds__(512, 1)
       const unsigned long long t = pull_now_ns();
       pull_stat_add(st, PSTAT_C_REDUCE, t - t_run);
       pull_stat_add(st, PSTAT_C_LAUNCH, 1);
+      if (blockIdx.x == 0) pull_stat_add(st, PSTAT_C_COLLECTIVES, 1);
       pull_stat_add(st, PSTAT_BLOCKS, 1);
-      pull_stat_add(st, PSTAT_PAYLOAD_BYTES, (unsigned long long) (size * sizeof(T)));
+      pull_stat_add(st, PSTAT_PAYLOAD_BYTES,
+                      (unsigned long long) ((int64_t) size * (int64_t) sizeof(P)));
     }
     self_sg->pull_ctr[blockIdx.x] = seq;
   }
@@ -248,8 +261,10 @@ __global__ void __launch_bounds__(512, 1)
       const unsigned long long t = pull_now_ns();
       pull_stat_add(st, PSTAT_A_REDUCE, t - t_run);
       pull_stat_add(st, PSTAT_A_LAUNCH, 1);
+      if (blockIdx.x == 0) pull_stat_add(st, PSTAT_A_COLLECTIVES, 1);
       pull_stat_add(st, PSTAT_BLOCKS, 1);
-      pull_stat_add(st, PSTAT_PAYLOAD_BYTES, (unsigned long long) (size * sizeof(T)));
+      pull_stat_add(st, PSTAT_PAYLOAD_BYTES,
+                      (unsigned long long) ((int64_t) size * (int64_t) sizeof(P)));
     }
   }
 }
@@ -310,7 +325,9 @@ __global__ void __launch_bounds__(512, 1)
       const unsigned long long t = pull_now_ns();
       pull_stat_add(st, PSTAT_B_GATHER, t - t_run);
       pull_stat_add(st, PSTAT_B_LAUNCH, 1);
-      pull_stat_add(st, PSTAT_PAYLOAD_BYTES, (unsigned long long) (size * sizeof(T)));
+      if (blockIdx.x == 0) pull_stat_add(st, PSTAT_B_COLLECTIVES, 1);
+      pull_stat_add(st, PSTAT_PAYLOAD_BYTES,
+                      (unsigned long long) ((int64_t) size * (int64_t) sizeof(P)));
     }
     self_sg->pull_ctr[b] = seq;
   }

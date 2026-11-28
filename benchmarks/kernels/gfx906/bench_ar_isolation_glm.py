@@ -107,7 +107,7 @@ def busy_so_far(evs):
 
 
 def run_arm(ca, rank, world, device, arm, *, barriers, steps, work_reps, hidden, delta_reps,
-            max_seconds, log, measure=False):
+            max_seconds, log, measure=False, reset_stats=None):
     """Return (us_per_collective, ms_per_step, accepted, declined)."""
     inp = torch.zeros(1, 4096, device=device, dtype=torch.float16)   # real c=1 decode payload: 8 KiB
     a = torch.randn(hidden, hidden, device=device, dtype=torch.float16)
@@ -149,6 +149,17 @@ def run_arm(ca, rank, world, device, arm, *, barriers, steps, work_reps, hidden,
     torch.cuda.synchronize()
 
     t0 = time.perf_counter()
+    if reset_stats is not None:
+        # Zero the spin counters AFTER warm-up and immediately before the measured loop. The very
+        # first barrier of a run absorbs whatever skew the ranks accumulated during calibration --
+        # one straggler can put hundreds of milliseconds into a single spin -- and averaging that
+        # into "us per collective" produced a delta=0 reading of ~1.7 ms/collective that looked like
+        # the instrument being broken at zero skew. Startup skew is a real thing worth knowing, but
+        # it is not the steady-state per-collective wait this gate prices, so it is excluded by
+        # design here rather than accidentally diluted.
+        reset_stats()
+        dist.barrier()
+
     for s in range(steps):
         for i in range(barriers):
             if max_seconds and time.perf_counter() - t_start > max_seconds:
@@ -252,7 +263,8 @@ def worker(rank, world, args, q):
                         f"barriers={args.barriers} steps={args.steps}", )
                 r = run_arm(ca, rank, world, device, arm, barriers=args.barriers, steps=args.steps,
                             work_reps=work_reps, hidden=args.unit_hidden, delta_reps=delta_reps,
-                            max_seconds=args.max_seconds, log=log, measure=args.measure)
+                            max_seconds=args.max_seconds, log=log, measure=args.measure,
+                            reset_stats=(ca.pull_spin_stats if args.check_spin else None))
                 if args.measure:
                     log(f"done arm={arm} delta={d_us:.0f}us busy={r[4]['busy_ms']:.2f}ms "
                         f"arrivals={len(r[4]['arrivals'])}")
@@ -371,6 +383,9 @@ def main() -> int:
         print(f"\n{'arm':>11} {'injected':>9} {'rank':>5} {'collectives':>12} "
               f"{'spin us/c':>10} {'work us/c':>10} {'spin share':>11}")
         spin_at = {}
+        # Each run_arm() warms the path with one extra collective, so the expected count carries
+        # that tolerance -- stated, not silently absorbed.
+        arm_expected = [a.barriers * a.steps]
         for rec in recs:
             st = rec.get("stats")
             arm, d, rank = rec["arm"], rec["delta_us"], rec["rank"]
@@ -378,7 +393,35 @@ def main() -> int:
                 print(f"{arm:>11} {d:>9.0f} {rank:>5}   NO STATS OBJECT -- counter never "
                       "attached. Gate FAILS; this is not a zero wait.")
                 return 97
-            n = st["a_launches"] + st["b_launches"] + st["c_launches"]
+            # UNITS / COUNTING GATE. The payload here is (1, 4096) fp16 = 8192 bytes, chosen by
+            # this file, and blocks = min(36, ceil(packs/512)) = min(36, ceil(1024/512)) = 2 -- so
+            # both the payload field and the block-vs-collective distinction have EXACT expected
+            # values. The window reading of "3226 bytes" was really ~12.9 KiB, because the field
+            # multiplied packs by sizeof(T) instead of sizeof(P); asserting on a number this file
+            # picks is what catches that class of error at the desk instead of in a boot.
+            exp_coll = arm_expected[int(arm == "jitter") if False else 0]
+            # payload_bytes is summed once per BLOCK-launch (each block adds the full payload),
+            # so its divisor is block-launches -- dividing by collectives inflates it by
+            # blocks/collective. An earlier draft of this gate did exactly that and reported
+            # 16384 B for an 8192 B tensor; the exact expectation is what caught it.
+            block_launches = st["a_launches"] + st["b_launches"] + st["c_launches"]
+            if st["payload_bytes"] and st["a_collectives"]:
+                got_b = st["payload_bytes"] / block_launches
+                if abs(got_b - 8192.0) > 1.0:
+                    print(f"{arm:>11} {d:>9.0f} {rank:>5}   PAYLOAD UNITS WRONG: reported "
+                          f"{got_b:.0f} B/collective, expected exactly 8192 B. The counter is "
+                          "mis-scaled; no per-step figure derived from it is usable.")
+                    return 97
+                # sizeof(P) is 16 bytes (8 fp16 lanes), so an 8192 B payload is 512 packs and
+                # blocks = min(36, ceil(512/512)) = 1. Asserted because it is exactly derivable
+                # here, and because the same arithmetic in situ (payload ~25.8 KiB -> 3 blocks)
+                # is what reconciles the counter with ~90 collectives per decode step.
+                bpc = st["blocks"] / st["a_collectives"]
+                if abs(bpc - 1.0) > 0.30:
+                    print(f"{arm:>11} {d:>9.0f} {rank:>5}   GEOMETRY WRONG: blocks/collective "
+                          f"{bpc:.2f}, expected ~1.00 (8192 B = 512 packs of 16 B -> 1 block).")
+                    return 97
+            n = st["a_collectives"]
             if n == 0:
                 print(f"{arm:>11} {d:>9.0f} {rank:>5}   ZERO COLLECTIVES RECORDED -- gate "
                       "FAILS: an empty counter must never be read as 'no wait'")

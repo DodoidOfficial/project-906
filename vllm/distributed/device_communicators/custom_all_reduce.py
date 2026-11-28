@@ -45,11 +45,16 @@ PULL_SLOT_BYTES = 1 << 20
 # checked against the extension at construction and a mismatch is a hard error: reading a
 # layout that cannot be verified would silently mislabel every field, which is worse than
 # not measuring.
+# *_launches are BLOCK launches (thread 0 of each block); *_collectives count one per
+# all-reduce. Blocks/collectives is measured, never assumed -- at decode payloads it is ~4, and
+# dividing a per-step figure by the wrong factor was exactly what made the counter and the ATT
+# census disagree in window 20261127-2109.
 _PSTAT_NAMES = (
     "a_launches", "a_prep", "a_peerwait", "a_reduce",
     "b_launches", "b_peerwait", "b_gather",
     "c_launches", "c_prep", "c_peerwait", "c_reduce",
     "blocks", "payload_bytes",
+    "a_collectives", "b_collectives", "c_collectives",
 )
 _PSTAT_FIELDS = len(_PSTAT_NAMES)
 
@@ -797,6 +802,11 @@ class CustomAllreduce:
                 flush=True,
             )
             return
+        # Per-collective means divide by COLLECTIVES (one per all-reduce), not *_launches
+        # (one per block). The two differ by blocks-per-collective, ~4 at decode payloads.
+        na = max(1, st["a_collectives"])
+        nb = max(1, st["b_collectives"])
+        nc = max(1, st["c_collectives"])
         per = lambda f, n: (st[f] / 1e3 / n) if n else float("nan")  # ns -> us
         total = (
             st["a_prep"] + st["a_peerwait"] + st["a_reduce"]
@@ -807,12 +817,14 @@ class CustomAllreduce:
         line = (
             f"[ar-spin] rank={self.rank} pid={os.getpid()} "
             f"twoshot={a} phaseB={b} oneshot={c} "
+            f"collectives_A={st['a_collectives']} blocks_per_collective="
+            f"{(st['blocks'] / max(1, st['a_collectives'])):.2f} "
             f"bytes_per_collective={st['payload_bytes'] / max(1, a + b + c):.0f} | "
-            f"phaseA us/c prep={per('a_prep', a):.1f} PEERWAIT={per('a_peerwait', a):.1f} "
-            f"reduce={per('a_reduce', a):.1f} | "
-            f"phaseB us/c PEERWAIT={per('b_peerwait', b):.1f} "
-            f"gather={per('b_gather', b):.1f} | "
-            f"oneshot us/c PEERWAIT={per('c_peerwait', c):.1f}"
+            f"phaseA us/c prep={per('a_prep', na):.1f} PEERWAIT={per('a_peerwait', na):.1f} "
+            f"reduce={per('a_reduce', na):.1f} | "
+            f"phaseB us/c PEERWAIT={per('b_peerwait', nb):.1f} "
+            f"gather={per('b_gather', nb):.1f} | "
+            f"oneshot us/c PEERWAIT={per('c_peerwait', nc):.1f}"
         )
         line += f" | spin_share={spin / total:.3f}" if total else " | total time zero"
         print(line, flush=True)
