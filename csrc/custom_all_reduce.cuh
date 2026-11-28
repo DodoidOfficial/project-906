@@ -86,7 +86,8 @@ enum PullStatField : int {
   // factor (4x for fp16): the reported 3.2 KiB was really ~12.9 KiB, which is why it looked
   // like the wrong collective was being measured. Both are fixed explicitly rather than
   // corrected in prose.
-  PSTAT_A_COLLECTIVES, PSTAT_B_COLLECTIVES, PSTAT_C_COLLECTIVES, PSTAT_NFIELDS
+  PSTAT_A_COLLECTIVES, PSTAT_B_COLLECTIVES, PSTAT_C_COLLECTIVES,
+  PSTAT_NFIELDS
 };
 struct PullStats { unsigned long long f[PSTAT_NFIELDS]; };
 __device__ __forceinline__ unsigned long long pull_now_ns() {
@@ -209,6 +210,14 @@ __global__ void __launch_bounds__(512, 1)
   const uint32_t seq = self_sg->pull_ctr[b] + 1;
   unsigned long long t0 = 0, t_run = 0;
   if (st != nullptr && threadIdx.x == 0) t0 = pull_now_ns();
+  // An inter-collective IDLE field was tried here and removed before ever being reported. It
+  // stamped the interval from this block's previous collective exit to its next entry, but the
+  // exit stamp is only written by the pull phases, so a stale stamp paired with a later entry and
+  // the resulting intervals overlapped: gap_count came back ~20 against ~380 collectives, gaps up
+  // to 139 ms, and the sum EXCEEDED the pass wall time -- a provable bound its own gate caught.
+  // Idle time inside a decode step is a real open question (~50 ms of a ~73 ms step has neither
+  // kernel work nor measured spin in it), but it needs an instrument that can be checked against
+  // wall time, not one that violates it.
   P* const a = reinterpret_cast<P*>(pd.ptrs[rank]) + (seq & 1) * kRegionPacks;
   const int64_t chunk = ((int64_t)size + ngpus - 1) / ngpus;
   const int64_t lo = (int64_t)rank * chunk;

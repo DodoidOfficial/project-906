@@ -93,6 +93,19 @@ def unit_cost_us(hidden: int, device) -> float:
     return (time.perf_counter() - t0) / 100 * 1e6
 
 
+def time_block(fn, device):
+    """Median us for one call of fn(), measured with events after a sync."""
+    import torch
+    fn(); torch.cuda.synchronize()
+    ts = []
+    for _ in range(5):
+        e0 = torch.cuda.Event(enable_timing=True); e1 = torch.cuda.Event(enable_timing=True)
+        e0.record(); fn(); e1.record(); torch.cuda.synchronize()
+        ts.append(e0.elapsed_time(e1) * 1000.0)
+    ts.sort()
+    return ts[len(ts) // 2]
+
+
 def reps_for(target_us: float, unit_us: float) -> int:
     """Reps of the unit op for a requested duration. ZERO means zero -- no floor of one rep."""
     if target_us <= 0 or unit_us <= 0:
@@ -243,13 +256,37 @@ def worker(rank, world, args, q):
             log("custom allreduce DISABLED -- the arms would measure RCCL, not the pull two-shot")
             q.put((rank, "disabled", None))
             return
+        warm_a = torch.randn(args.unit_hidden, args.unit_hidden, device=device, dtype=torch.float16)
+        warm_b = torch.randn(args.unit_hidden, args.unit_hidden, device=device, dtype=torch.float16)
+        warm_c = torch.empty(args.unit_hidden, args.unit_hidden, device=device, dtype=torch.float16)
+        # DVFS warm phase, BEFORE any measurement. A few pipelined collectives are not enough to
+        # pin clocks: this box sags to 350 MHz memory clock when a device idles (docs/gfx906/
+        # dvfs-mi50.md), and a microbenchmark like this one idles constantly -- between calibration,
+        # between arms, and at every barrier -- which is exactly the regime where a cold reading gets
+        # mistaken for a property of the protocol. A real 2-second sustained load is cheap here and
+        # removes the confound instead of arguing about it. Real vLLM decode does not need this
+        # because the device is loaded continuously; that asymmetry is why it belongs in the bench.
+        warm_end = time.perf_counter() + args.warm_seconds
+        while time.perf_counter() < warm_end:
+            for _ in range(50):
+                torch.matmul(warm_a, warm_b, out=warm_c)
+            torch.cuda.synchronize()
+        dist.barrier()
+
+        # Calibration AFTER warming, because it is what defines the injected delta. Calibrating on
+        # cold clocks and then running warm made every "delta=200 us" actually deliver ~0.4x that
+        # (measured: 144.6 us/rep cold vs 57.5 us warm), so the injected quantity -- the one number
+        # this harness is supposed to KNOW -- was wrong by 2.5x. The gate still passed because it
+        # compares like with like, but any absolute statement about "us of spread" was fiction.
         unit = unit_cost_us(args.unit_hidden, device)
+
         work_reps = reps_for(args.work_us, unit)
         if rank == 0:
             print(f"[cfg] unit matmul {args.unit_hidden}x{args.unit_hidden} = {unit:.1f} us; "
                   f"work {args.work_us} us -> {work_reps} reps; "
                   f"barriers/step={args.barriers} steps={args.steps}; deltas={args.delta_us}",
                   flush=True)
+
         # One warm-up pass: the first timed pass on this box runs at idle clocks and has already
         # produced one bogus 1.75x reading. Nothing here may be compared across a cold/warm boundary.
         run_arm(ca, rank, world, device, "pipelined", barriers=20, steps=1, work_reps=0,
@@ -286,10 +323,30 @@ def worker(rank, world, args, q):
                     stt = ca.pull_spin_stats(reset=True)
                     with open(f"{args.spin_dir}/ar_spin_{arm}_{int(d_us)}_{rank}.json", "w") as f:
                         json.dump({"arm": arm, "delta_us": d_us, "rank": rank,
+                                   # wall = ms/step x steps. (An earlier version multiplied by
+                                   # `declined`, which is 0, so the bound check compared against a
+                                   # 0.000 s wall and fired on every run -- a gate that fails
+                                   # because its own arithmetic is wrong is still a gate that
+                                   # tells you nothing.)
+                                   "wall_ms": r[1] * args.steps,
                                    "stats": stt}, f)
                 if rank == 0:
                     q.put(((arm, d_us), r[:4]))
                 dist.barrier()
+        # Clock-sag check by re-measurement: price the same unit matmul again at the end and report
+        # both. If the end value is materially larger, everything measured in between happened at
+        # sagged clocks and the numbers are suspect -- stated as measured state, not as a threshold.
+        try:
+            def _unit_end():
+                for _ in range(64):
+                    torch.matmul(warm_a, warm_b, out=warm_c)
+            unit_end = time_block(_unit_end, device) / 64.0
+            if rank == 0:
+                log(f"unit work: calibration={unit:.1f} us  end-of-run={unit_end:.1f} us  "
+                    f"ratio={unit_end / unit if unit else float('nan'):.2f} "
+                    f"(>1.15 means clocks sagged during the run; treat absolute levels as suspect)")
+        except Exception as e:  # noqa: BLE001 -- diagnostic only; never fail the bench for it
+            log(f"unit work re-measure skipped: {type(e).__name__}: {e}")
         ok = True
     except BaseException as e:  # noqa: BLE001 -- a silent child is worse than a loud one
         import traceback
@@ -319,6 +376,9 @@ def main() -> int:
     ap.add_argument("--max-seconds", type=float, default=300.0)
     ap.add_argument("--arms", default="work_only,pipelined,equal_work,jitter")
     ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--warm-seconds", type=float, default=2.0,
+                    help="sustained per-rank load before any measurement, to pin clocks (MI50 sags "
+                         "to 350 MHz when idle and microbenchmarks idle constantly)")
     ap.add_argument("--spin-dir", default="/tmp", help="where per-rank spin JSON lands")
     ap.add_argument("--check-spin", action="store_true",
                     help="enable the device-side AR spin counter and require it to track the "
@@ -432,15 +492,23 @@ def main() -> int:
             spin_us = spin_ns / 1e3 / n
             work_us = work_ns / 1e3 / n
             tot = spin_ns + work_ns
+            # IDLE-FIELD GATE. Between two collectives this harness enqueues exactly the calibrated
+            # unit work (~work_us), so the device-side inter-collective gap should come back near
+            # that number. It is the same trick as the injected delta: gate the new field against a
+            # quantity the harness itself controls, instead of trusting a plausible-looking mean.
             spin_at.setdefault(d, []).append(spin_us)
+
             print(f"{arm:>11} {d:>9.0f} {rank:>5} {n:>12d} {spin_us:>10.1f} {work_us:>10.1f} "
                   f"{(spin_ns / tot if tot else float('nan')):>11.3f}")
         ks = sorted(spin_at)
         if len(ks) >= 2 and ks[-1] > ks[0]:
-            mean = lambda xs: sum(xs) / len(xs)
-            print(f"\n  mean spin us/collective by injected delta: "
-                  + ", ".join(f"{k:.0f}us->{mean(v):.1f}us" for k, v in sorted(spin_at.items())))
-            d_spin = mean(spin_at[ks[-1]]) - mean(spin_at[ks[0]])
+            med = lambda xs: sorted(xs)[len(xs) // 2]
+            print("\n  median spin us/collective by injected delta: "
+                  + ", ".join(f"{k:.0f}us->{med(v):.1f}us" for k, v in sorted(spin_at.items())))
+            # Median, not mean: a single rank whose first barrier absorbed settle skew used to be
+            # able to move this number by an order of magnitude, which is a gate defect, not a
+            # property of the machine.
+            d_spin = med(spin_at[ks[-1]]) - med(spin_at[ks[0]])
             d_inj = ks[-1] - ks[0]
             print(f"\n  injected delta {d_inj:.0f} us -> reported spin rose by {d_spin:.1f} us "
                   f"per collective ({d_spin / d_inj:.2f}x of the injected delay)")

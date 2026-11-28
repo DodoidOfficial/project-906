@@ -56,6 +56,14 @@ _PSTAT_NAMES = (
     "blocks", "payload_bytes",
     "a_collectives", "b_collectives", "c_collectives",
 )
+# gap_sum_ns / gap_max_ns / gap_count / last_exit were added to this layout and then REMOVED, on
+# both sides of the binding: the intervals overlapped (a stale exit stamp paired with a later
+# entry), gap_count came back ~20 against ~380 collectives, and the idle sum EXCEEDED the pass
+# wall time -- which is exactly what the gate's bound check proved. Inter-collective idle inside a
+# decode step is a real open question (~50 ms of a ~73 ms step has neither kernel work nor measured
+# spin in it), but any replacement must be checkable against wall time before it reports anything.
+# Read FINDINGS-ar-spin-counter.md before re-adding an idle field.
+
 _PSTAT_FIELDS = len(_PSTAT_NAMES)
 
 
