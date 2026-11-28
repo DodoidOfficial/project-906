@@ -754,7 +754,6 @@ class CustomAllreduce:
         self.mnnvl_multimem_rs_local_ptr = buffer.data_ptr() + signal_size
         self.mnnvl_multimem_rs_multicast_ptr = handle.multicast_ptr + signal_size
 
-    @contextmanager
     def pull_spin_stats(self, *, reset: bool = False) -> dict[str, int] | None:
         """Device-side timing inside the pull all-reduce, accumulated since the last reset,
         in nanoseconds. None when the counter was not enabled.
@@ -818,6 +817,7 @@ class CustomAllreduce:
         line += f" | spin_share={spin / total:.3f}" if total else " | total time zero"
         print(line, flush=True)
 
+    @contextmanager
     def capture(self):
         """The main responsibility of this context manager is the
         `register_graph_buffers` call at the end of the context.

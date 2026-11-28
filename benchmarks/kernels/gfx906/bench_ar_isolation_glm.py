@@ -34,6 +34,7 @@ joined, not abandoned. Run only when the box is otherwise idle.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -220,6 +221,10 @@ def worker(rank, world, args, q):
         # cpu:gloo,cuda:nccl world group: a Python object pickle has no NCCL tensor path, and the call
         # stalls with no CPU or GPU load on any rank -- which is exactly what this harness did for
         # ten minutes. A dedicated gloo group is the standard idiom and is verifiably CPU-routed.
+        if args.check_spin:
+            # Set BEFORE CustomAllreduce is built: the counter's device pointer is baked
+            # into the captured launch, so enabling it later measures nothing forever.
+            os.environ["VLLM_GFX906_AR_SPIN_STATS"] = "1"
         obj_group = dist.new_group(backend="gloo")
         from vllm.distributed.device_communicators.custom_all_reduce import CustomAllreduce
         ca = CustomAllreduce(group=dist.group.WORLD, device=rank)
@@ -259,7 +264,18 @@ def worker(rank, world, args, q):
                                                  r[4]["barriers"], r[4]["steps"]), group=obj_group)
                     if rank == 0:
                         q.put(((arm, d_us), got))
-                elif rank == 0:
+                if args.check_spin:
+                    # Per-rank JSON, not the mp.Queue: an early attempt queued the stats
+                    # alongside the timings and died in pickle with "can't pickle function
+                    # CustomAllreduce.pull_spin_stats", which killed rank 0 and left the
+                    # other seven blocked in a gloo collective with connection-closed
+                    # errors that looked like the fault. Stats are per-rank by nature --
+                    # there is nothing to gather -- so they never enter a pickle at all.
+                    stt = ca.pull_spin_stats(reset=True)
+                    with open(f"{args.spin_dir}/ar_spin_{arm}_{int(d_us)}_{rank}.json", "w") as f:
+                        json.dump({"arm": arm, "delta_us": d_us, "rank": rank,
+                                   "stats": stt}, f)
+                if rank == 0:
                     q.put(((arm, d_us), r[:4]))
                 dist.barrier()
         ok = True
@@ -291,6 +307,11 @@ def main() -> int:
     ap.add_argument("--max-seconds", type=float, default=300.0)
     ap.add_argument("--arms", default="work_only,pipelined,equal_work,jitter")
     ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--spin-dir", default="/tmp", help="where per-rank spin JSON lands")
+    ap.add_argument("--check-spin", action="store_true",
+                    help="enable the device-side AR spin counter and require it to track the "
+                         "INJECTED delta: the injected delay is the one ground truth this harness "
+                         "owns, so it gates the instrument instead of trusting it")
     ap.add_argument("--measure", action="store_true",
                     help="per-rank busy time + cross-rank arrival spread (perturbs pipelining; "
                          "separate pass from the timing arms)")
@@ -340,6 +361,55 @@ def main() -> int:
     want = len(a.arm_list) * len(a.delta_us)
     print(f"[ar-isolation] arms completed {n_seen} of {want} "
           f"({'complete' if n_seen == want else 'INCOMPLETE -- table is partial'})")
+
+    if a.check_spin:
+        import glob
+        recs = []
+        for fn in sorted(glob.glob(os.path.join(a.spin_dir, "ar_spin_*.json"))):
+            with open(fn) as f:
+                recs.append(json.load(f))
+        print(f"\n{'arm':>11} {'injected':>9} {'rank':>5} {'collectives':>12} "
+              f"{'spin us/c':>10} {'work us/c':>10} {'spin share':>11}")
+        spin_at = {}
+        for rec in recs:
+            st = rec.get("stats")
+            arm, d, rank = rec["arm"], rec["delta_us"], rec["rank"]
+            if st is None:
+                print(f"{arm:>11} {d:>9.0f} {rank:>5}   NO STATS OBJECT -- counter never "
+                      "attached. Gate FAILS; this is not a zero wait.")
+                return 97
+            n = st["a_launches"] + st["b_launches"] + st["c_launches"]
+            if n == 0:
+                print(f"{arm:>11} {d:>9.0f} {rank:>5}   ZERO COLLECTIVES RECORDED -- gate "
+                      "FAILS: an empty counter must never be read as 'no wait'")
+                return 97
+            spin_ns = st["a_peerwait"] + st["b_peerwait"] + st["c_peerwait"]
+            work_ns = (st["a_prep"] + st["a_reduce"] + st["b_gather"] + st["c_prep"]
+                       + st["c_reduce"])
+            spin_us = spin_ns / 1e3 / n
+            work_us = work_ns / 1e3 / n
+            tot = spin_ns + work_ns
+            spin_at.setdefault(d, []).append(spin_us)
+            print(f"{arm:>11} {d:>9.0f} {rank:>5} {n:>12d} {spin_us:>10.1f} {work_us:>10.1f} "
+                  f"{(spin_ns / tot if tot else float('nan')):>11.3f}")
+        ks = sorted(spin_at)
+        if len(ks) >= 2 and ks[-1] > ks[0]:
+            mean = lambda xs: sum(xs) / len(xs)
+            print(f"\n  mean spin us/collective by injected delta: "
+                  + ", ".join(f"{k:.0f}us->{mean(v):.1f}us" for k, v in sorted(spin_at.items())))
+            d_spin = mean(spin_at[ks[-1]]) - mean(spin_at[ks[0]])
+            d_inj = ks[-1] - ks[0]
+            print(f"\n  injected delta {d_inj:.0f} us -> reported spin rose by {d_spin:.1f} us "
+                  f"per collective ({d_spin / d_inj:.2f}x of the injected delay)")
+            print("  Gate: the reported rise must be a substantial fraction of the delay I chose.")
+            print("  A counter reporting ~0 is broken; one reading the clock wrong shows up here as a")
+            print("  slope error (cycles-vs-nanoseconds would be off by ~1.7x, not by 1000x).")
+            if not (0.25 <= d_spin / d_inj <= 1.6):
+                print("  GATE FAIL: spin does not track the injected spread. Do not use this "
+                      "instrument in a window.")
+                return 97
+            print("  GATE PASS")
+        return 0
 
     if a.measure:
         print(f"\n{'arm':>11} {'delta':>6} {'busy ms r-min/r-max':>20} {'step ms':>9} "

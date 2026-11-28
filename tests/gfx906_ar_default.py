@@ -174,3 +174,30 @@ if fails:
     print(f"AR-DEFAULT GATE: FAIL ({fails})")
     raise SystemExit(1)
 print("AR-DEFAULT GATE: PASS")
+
+
+def test_gfx906_ar_class_shape_after_spin_counter_insertion():
+    """An anchor-based insertion once silently moved ``@contextmanager`` off ``capture``
+    and onto the method inserted above it -- which turned ``pull_spin_stats()`` into a
+    context manager AND broke every ``with ca.capture():`` in the tree. Nothing in the
+    unit tests called capture() as a context manager, so only a live 8-rank run would
+    have noticed. Assert the class shape directly; do not rely on the anchor being right.
+    """
+    from vllm.distributed.device_communicators.custom_all_reduce import CustomAllreduce
+
+    assert hasattr(CustomAllreduce.capture, "__wrapped__"), (
+        "CustomAllreduce.capture is no longer @contextmanager-wrapped; graph capture "
+        "callers use it as 'with ca.capture():' and would raise AttributeError/TypeError."
+    )
+    assert not hasattr(CustomAllreduce.pull_spin_stats, "__wrapped__"), (
+        "pull_spin_stats is contextmanager-wrapped, i.e. it returns a CM instead of the "
+        "stats dict -- the exact defect this test exists to catch."
+    )
+    import inspect
+
+    assert "reset" in inspect.signature(CustomAllreduce.pull_spin_stats).parameters
+    mod = inspect.getmodule(CustomAllreduce)
+    names = mod._PSTAT_NAMES
+    assert len(names) == 13, names
+    for f in ("a_peerwait", "b_peerwait", "c_peerwait"):
+        assert f in names, f
