@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# run_gates.sh -- run every gfx906 offline gate and report one verdict.
+#
+# WHY THIS EXISTS. `pytest tests/gfx906_*.py` does not work and cannot be made to
+# work: several of these files are SCRIPT gates -- they execute at import and end in
+# sys.exit()/raise SystemExit(), which under pytest is a SystemExit raised during
+# collection, i.e. INTERNALERROR with no summary at all. The failure is silent in the
+# worst way: the run looks like it happened, and every gate in the directory -- the
+# green ones included -- reported nothing. That is how a suite of ~100 gates got
+# replaced by an eyeballed subset.
+#
+# So: try pytest on each file (the right harness for the test-style gates, and it
+# gives per-assertion failures), and when the measured result is "pytest could not
+# run this" re-run it as a script. Classification is by OUTPUT CONTENT, never by exit
+# status -- a gate that exits 0 having measured nothing is not a pass.
+#
+# Never run here, and listed rather than silently skipped:
+#   gfx906_custom_ar_pull.py  -- mp.spawn across all 8 GPUs. It steals the resident
+#                               llama-server (which is tensor-split across every
+#                               device) and a wedged child outlives its parent. Run it
+#                               by hand with --max-seconds and --hang-guard.
+#   gfx906_pcie_bw.py          -- saturates DMA links; needs a quiet box and a bound.
+set -uo pipefail
+
+REPO=${REPO:-/home/user/vllm-gfx906-mobydick}
+PY="$REPO/.venv/bin/python"
+PER_GATE_TIMEOUT=${PER_GATE_TIMEOUT:-420}
+EXCLUDE="gfx906_custom_ar_pull.py gfx906_pcie_bw.py"
+
+cd "$REPO" || { echo "no repo at $REPO"; exit 2; }
+[ -x "$PY" ] || { echo "no venv at $PY (source ~/vllm-native-env.sh elsewhere)"; exit 2; }
+
+pass=0; fail=0; notrun=0
+: > /tmp/run_gates.fails
+
+if [ "$#" -gt 0 ]; then
+  # Named subset, so a red gate can be re-read without paying for the whole suite.
+  FILES=$(for a in "$@"; do b=$(basename "$a"); [ -f "tests/$b" ] && echo "tests/$b"; done | sort)
+else
+  FILES=$(ls tests/gfx906_*.py tests/test_gfx906_*.py 2>/dev/null | sort)
+fi
+for f in $FILES; do
+  base=$(basename "$f")
+  case " $EXCLUDE " in *" $base "*)
+      printf '%-42s %s\n' "$base" "EXCLUDED (needs a quiet box / all 8 GPUs -- run by hand)"
+      notrun=$((notrun + 1)); continue ;;
+  esac
+
+  out=$(timeout "$PER_GATE_TIMEOUT" "$PY" -m pytest "$f" --noconftest -q 2>&1)
+  rc=$?
+  # rc=5 is "no tests collected": the file is a script gate, which is neither a
+  # failure nor a pass -- it means pytest is the wrong harness, so ask the script.
+  if [ "$rc" = "5" ] || printf '%s' "$out" | grep -q "INTERNALERROR\|mainloop: caught unexpected SystemExit"; then
+    # Script gate: pytest cannot collect it without aborting its own run.
+    out=$(timeout "$PER_GATE_TIMEOUT" "$PY" "$f" 2>&1)
+    rc=$?
+    how=script
+    if printf '%s' "$out" | grep -qiE "GATE: PASS|ALL CHECKS PASSED|: PASS\$"; then
+      verdict=PASS; pass=$((pass + 1))
+    elif printf '%s' "$out" | grep -qiE "GATE: FAIL|FAIL \(|Traceback|Error"; then
+      verdict=FAIL; fail=$((fail + 1)); printf '%s\n---\n' "$out" >> /tmp/run_gates.fails
+    else
+      # Ran, produced no recognisable verdict: that is NOT MEASURED, not a pass.
+      verdict="NOT MEASURED (no verdict line)"; notrun=$((notrun + 1))
+      printf '%s\n---\n' "$out" >> /tmp/run_gates.fails
+    fi
+  else
+    how=pytest
+    # Content, not exit status -- but match the SUMMARY line, not any line: "5 passed"
+    # plus a teardown error still prints "1 error", and a run that collected nothing
+    # says nothing. The old pattern matched the word "error" anywhere in the file's own
+    # text, which is how a green gate got reported as not-measured.
+    if printf '%s' "$out" | grep -qE "[0-9]+ (failed|error)"; then
+      verdict=FAIL; fail=$((fail + 1)); printf '%s\n---\n' "$out" >> /tmp/run_gates.fails
+    elif printf '%s' "$out" | grep -qE "[0-9]+ passed"; then
+      verdict=PASS; pass=$((pass + 1))
+    else
+      verdict="NOT MEASURED (rc=$rc, no summary)"; notrun=$((notrun + 1))
+      printf '%s\n---\n' "$out" >> /tmp/run_gates.fails
+    fi
+  fi
+  n=$(printf '%s' "$out" | grep -oE "[0-9]+ passed" | tail -1)
+  printf '%-42s %-14s %s %s\n' "$base" "$verdict" "($how)" "${n:-}"
+done
+
+echo
+echo "gates: $pass pass, $fail fail, $notrun not-measured/excluded"
+if [ "$fail" -gt 0 ]; then
+  echo "FAILURES captured in /tmp/run_gates.fails -- read them; a red gate is a finding,"
+  echo "not something to re-run until it goes green."
+  exit 1
+fi
+if [ "$notrun" -gt 0 ]; then
+  echo "Some gates produced no verdict. That is a hole in the evidence, not a pass:"
+  echo "see /tmp/run_gates.fails."
+  exit 0
+fi
+exit 0

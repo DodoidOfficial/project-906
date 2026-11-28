@@ -107,12 +107,29 @@ def _metadata(num_prefills: int):
     )
 
 
-def test_flag_is_off_by_default(monkeypatch):
-    """Off by default: a new decode path earns its default by winning a serving
-    A/B, not by being correct in a unit test."""
+def test_flag_default_is_on_and_the_seam_still_reverses_it(monkeypatch):
+    """This flag EARNED its default, and this test used to assert the opposite.
+
+    It ships ON after the sparse-MLA + MTP promotion (32k served pass, sparse decode
+    with captured graphs and the fused draft loop, 147.91 -> 41.67 ms TPOT), so
+    "off by default" had been false for a while and the assertion had been red for just
+    as long -- invisible because `pytest tests/gfx906_*.py` aborts with an
+    INTERNALERROR on the script-style gates in this directory and reports nothing at
+    all.
+
+    What still needs guarding is not the default but the REVERSIBILITY: an arm must be
+    able to set the flag back to 0 and get the old behaviour, because that is what
+    makes the promotion re-testable. Asserting the default alone would let the flag
+    become load-bearing and unmeasurable at the same time.
+    """
     monkeypatch.delenv(FLAG, raising=False)
+    assert envs.VLLM_GFX906_SPARSE_FUSED_DRAFT is True, \
+        f"{FLAG} ships on; changing that is a promotion decision, not a test edit"
+    assert _make_builder(monkeypatch).supports_draft_decode_metadata_update is True
+    monkeypatch.setenv(FLAG, "0")
     assert envs.VLLM_GFX906_SPARSE_FUSED_DRAFT is False
-    assert _make_builder(monkeypatch).supports_draft_decode_metadata_update is False
+    assert _make_builder(monkeypatch).supports_draft_decode_metadata_update is False, \
+        "the ablation seam must still be able to turn the promoted path off"
 
 
 def test_flag_follows_env_and_guards_dcp(monkeypatch):

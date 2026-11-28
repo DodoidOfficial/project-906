@@ -208,6 +208,61 @@ def unknown() -> list[str]:
 _HC_LIVE: dict = {"path": None, "checked": 0.0, "value": None, "seen": set()}
 
 
+
+_MHC_PRE_LIVE: dict = {"path": None, "checked": 0.0, "value": None, "seen": set()}
+
+
+def mhc_pre_op_live(ttl: float = 0.5) -> str | None:
+    """Test-only live `mhc_pre` op-mode override, so ONE boot can A/B the layouts.
+
+    `VLLM_GFX906_MHC_PRE_OP_FILE` names a small file (put it in /dev/shm) holding one
+    of `tcontig`, `reduce`, or an empty line for the default transposed-view GEMM. It
+    is polled at most every `ttl` seconds, which lets a scoring driver walk one boot
+    through every pre op instead of paying a ~10 minute weight load per variant --
+    boot cost, not scoring cost, is what makes these A/Bs expensive.
+
+    Same guarantee as `hc_iters_live`: a captured CUDA graph replays without executing
+    Python, so this can only ever reach EAGER execution. That is fine for numerics and
+    meaningless for timing, and a driver that uses it must boot --enforce-eager.
+
+    A missing, half-written or unrecognised control file returns the previous value, so
+    a torn write cannot silently switch the numerics of a scoring pass. Unset in
+    production, where this costs one env lookup.
+    """
+    path = os.environ.get("VLLM_GFX906_MHC_PRE_OP_FILE", "")
+    if not path:
+        return None
+    st = _MHC_PRE_LIVE
+    now = time.monotonic()
+    if st["path"] == path and now - st["checked"] < ttl:
+        return st["value"]
+    st["path"], st["checked"] = path, now
+    try:
+        with open(path) as f:
+            raw = f.read().strip()
+    except OSError:
+        return st["value"]
+    val = raw if raw in ("", "tcontig", "reduce") else None
+    if val is None:
+        return st["value"]
+    if val != st["value"]:
+        st["value"] = val
+        # Same audit trail as the iteration seam: a mode that cannot be seen in the
+        # server log is a mode that has to be taken on faith. Printed to stderr, not
+        # the vllm logger -- this module is imported before logging is configured,
+        # and `logger` does not even exist here (a NameError in this line made the
+        # seam silently inert until a test asserted on the mode, not the flag).
+        if val not in st["seen"]:
+            st["seen"].add(val)
+            print(
+                f"[gfx906-mhc-pre] live mHC pre op -> {val!r} "
+                f"(VLLM_GFX906_MHC_PRE_OP_FILE={path!r}): NUMERICS CHANGED, "
+                f"affects eager/scoring paths only",
+                file=sys.stderr,
+                flush=True,
+            )
+    return val
+
 def hc_iters_live(ttl: float = 0.5) -> int | None:
     """Test-only live Sinkhorn-iteration override, so one boot can sweep them all.
 

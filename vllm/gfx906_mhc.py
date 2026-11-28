@@ -72,8 +72,43 @@ _warned_cap = False
 _kmajor_cache: dict[int, tuple[int, int, torch.Size, torch.Tensor]] = {}
 
 
+_LIVE_SEAM: object = None  # lazily resolved; False means "no seam in this build"
+
+
+def _live_mode() -> str | None:
+    """A live override from /dev/shm, if one is configured. None means "no opinion".
+
+    Exists so ONE eager boot can score every pre-op variant against one weight load
+    (boot cost is what makes an mHC A/B expensive; scoring three fixed texts takes
+    seconds). Like the Sinkhorn-iteration seam in `gfx906_ablate`, it cannot reach a
+    captured CUDA graph -- graphs replay without executing Python -- so it can move
+    numerics but never a graphed timing number. See `gfx906_ablate.mhc_pre_op_live`.
+    """
+    global _LIVE_SEAM
+    if _LIVE_SEAM is None:
+        try:
+            from vllm.gfx906_ablate import mhc_pre_op_live as _f
+            _LIVE_SEAM = _f
+        except Exception:  # pragma: no cover - trimmed build / import cycle
+            _LIVE_SEAM = False
+    if _LIVE_SEAM is False:
+        return None
+    try:
+        v = _LIVE_SEAM()
+    except Exception:  # pragma: no cover - a broken seam must not change numerics
+        return None
+    return v if v in _MODES else None
+
+
 def pre_op_mode() -> str:
-    """Selected variant, or "" for the reference path (fully inert)."""
+    """Selected variant, or "" for the reference path (fully inert).
+
+    A live control file wins over the static env var; with no control file the two
+    are indistinguishable from the old behaviour.
+    """
+    live = _live_mode()
+    if live is not None:
+        return live
     mode = os.environ.get("VLLM_GFX906_MHC_PRE_OP", "").strip().lower()
     if mode not in _MODES:
         raise ValueError(
@@ -168,8 +203,16 @@ def pre_mixes(x: torch.Tensor, fn: torch.Tensor,
 
 
 def describe() -> str:
+    """One line saying WHICH pre-op path is live, safe to paste as evidence.
+
+    Names the mode explicitly: the old string described the tcontig path without
+    ever containing the word "tcontig", so a reader of a server log had to already
+    know the mapping to learn anything from it. With a live control file in play the
+    mode can differ from VLLM_GFX906_MHC_PRE_OP, so this is also the only line that
+    reports what is actually running.
+    """
     mode = pre_op_mode()
-    return {
+    return f"mhc_pre_op={mode or '<default: reference GEMM>'} :: " + {
         "": "reference matmul(x, fn.t()) -- 240 us/call on MI50",
         "tcontig": "weight cached (K,M) contiguous -- 51 us/call, 4.7x",
         "reduce": ("elementwise multiply + reduction -- 25 us/call, 9.7x, DECODE SHAPES "

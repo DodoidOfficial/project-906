@@ -172,7 +172,12 @@ os.environ.pop("VLLM_CUSTOM_ALLREDUCE_ALGO", None)
 print()
 if fails:
     print(f"AR-DEFAULT GATE: FAIL ({fails})")
-    raise SystemExit(1)
+    if __name__ == "__main__":
+        raise SystemExit(1)
+    # A red gate must FAIL the run, not abort it: SystemExit during collection
+    # is an INTERNALERROR that swallows every other gate's result, so a real
+    # failure here used to look like "the suite would not run".
+    raise AssertionError("AR-DEFAULT gate failed: {fails}")
 print("AR-DEFAULT GATE: PASS")
 
 
