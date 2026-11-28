@@ -102,6 +102,32 @@ PROJ_TARGET_PROGRAMS = 96
 PROJ_MAX_SPLIT = 32
 
 
+_PROJ_ATTESTED: set = set()
+
+
+def _attest_proj(kind: str, split: int) -> None:
+    """Print once per distinct configuration which projection actually ran.
+
+    Window 20261128-0534 could only attest the fused kernel indirectly -- an
+    environment variable in the arm and a span that moved in the right direction -- and
+    "indirect but coherent" is not the standard this repo holds evidence to. The
+    promotion gate now rests on this path, so the server log has to say which of the
+    two projections served the tokens. Both directions are attested on purpose: if only
+    the new path announced itself, a missing line would be ambiguous between "old path"
+    and "log truncated".
+    """
+    key = (kind, split)
+    if key in _PROJ_ATTESTED:
+        return
+    _PROJ_ATTESTED.add(key)
+    import sys
+    print(f"[gfx906-mhc-pre] projection ACTIVE: {kind} "
+          f"(SPLIT={split}, BLOCK_K={PROJ_BLOCK_K}, "
+          f"VLLM_GFX906_MHC_PRE_TRITON_PROJ="
+          f"{os.environ.get('VLLM_GFX906_MHC_PRE_TRITON_PROJ', '<unset>')})",
+          file=sys.stderr, flush=True)
+
+
 def _proj_split(num_tokens: int, k: int) -> int:
     """How many programs the projection should run as.
 
@@ -329,6 +355,7 @@ def mhc_pre_native_triton(
         # Projection fused into Triton: no torch matmul, and no fp32 copy of the
         # residual, because this kernel and both downstream ones cast on load.
         split = _proj_split(num_tokens, hc_hidden)
+        _attest_proj("fused-split-K", split)
         if hc_hidden % split or hc_hidden % PROJ_BLOCK_K:
             raise RuntimeError(
                 f"mHC pre projection cannot split K={hc_hidden} by {split} or block "
@@ -348,6 +375,7 @@ def mhc_pre_native_triton(
         # The GEMM stays on the existing path so VLLM_GFX906_MHC_PRE_OP still applies.
         x = res2d.to(torch.float32)
         mixes = gfx906_mhc.pre_mixes(x, fn)
+        _attest_proj(f"torch-GEMM({gfx906_mhc.pre_op_mode()})", 1)
 
     pre = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=dev)
     post = torch.empty(num_tokens, hc_mult, dtype=torch.float32, device=dev)

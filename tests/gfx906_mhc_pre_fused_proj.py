@@ -173,5 +173,27 @@ def test_rejects_shapes_the_kernel_cannot_stream():
         "the (MIXP, BLOCK_K) tile must stay inside a sane register budget"
 
 
+def test_projection_attests_which_path_actually_ran(capsys):
+    """Window 20261128-0534 could only attest the kernel indirectly: an env var on the
+    arm and a span that moved the right way. The promotion gate now rests on this path,
+    so the server log has to name which projection served the tokens -- and BOTH
+    directions must announce themselves, or a missing line is ambiguous between "old
+    path" and "log truncated"."""
+    m = _mod()
+    m._PROJ_ATTESTED.clear()
+    residual, fn, scale, base = _inputs(3, torch.float16, seed=31)
+    _run(True, residual, fn, scale, base)
+    _run(True, residual, fn, scale, base)
+    err = capsys.readouterr().err
+    assert err.count("projection ACTIVE: fused-split-K") == 1, (
+        "must attest exactly once per configuration: " + err[-400:])
+    assert f"SPLIT={m._proj_split(3, K)}" in err, err[-300:]
+    assert f"BLOCK_K={m.PROJ_BLOCK_K}" in err, err[-300:]
+    _run(False, residual, fn, scale, base)
+    err2 = capsys.readouterr().err
+    assert "projection ACTIVE: torch-GEMM" in err2, err2[-300:]
+    assert "fused-split-K" not in err2, "the off path must not re-attest the new one"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "--noconftest", "-q"]))
