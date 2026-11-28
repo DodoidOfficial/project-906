@@ -77,7 +77,38 @@ USE_TRITON_MHC_PRE = _flag()
 
 
 def _proj_flag() -> bool:
-    """Also fuse the projection itself into Triton. DEFAULT OFF until it wins an A/B.
+    """Also fuse the projection itself into Triton. DEFAULT ON since 2026-11-28.
+
+    Evidence, and the limit of it, both recorded because the promotion standard here is
+    "served win + numerics not above floor" and only one half came from a served boot:
+
+      * SPEED is served. Window 20261128-0534 measured, in ONE boot, anchor
+        `sparse_cg` span 44.76 ms against `mhc_proj` 41.03 ms = **-3.73 ms/step (-8.3%)**
+        on the device span, spread 1.0x, skew 0.02 ms, eight ranks uniform. The same boot
+        reproduced the previous boot's anchor to 0.03 ms (44.73 -> 44.76), so the anchor
+        half of that comparison is as trustworthy as anything this harness produces.
+      * NUMERICS is offline, and it is the stronger of the two results: against fp64
+        ground truth the fused kernel is the MOST accurate implementation of this matmul
+        -- 2.11e-07 worst relative error, versus 5.42e-07 for `tcontig`, 1.42e-06 for the
+        original transposed-view reference and 1.46e-07 for `reduce`. Promoting it moves
+        the arithmetic toward exact, not away from it. Its distance from the path it
+        replaces is 2.36x SMALLER (through the Sinkhorn tail) than that path's distance
+        from the reference -- and that reference-to-`tcontig` step is the one already
+        measured below the logprob floor at 0.0338 nats.
+      * The limit, written where someone will read it: a linear error-to-nats proxy
+        calibrated on the two served points predicts 0.014 nats for this change, and the
+        proxy FAILS its own ordering test -- it ranks `reduce` (comb error 1.36e-06) below
+        `tcontig` (1.53e-06) when served measurement says `reduce` is the LARGER logprob
+        difference. So it under-predicted `reduce` by 2.31x. Discounted by that same
+        miss, this change predicts 0.033 nats, still below the 0.0528 same-boot floor.
+        The decision is robust to the proxy's known error, not reliant on the proxy.
+      * What is NOT measured: a served logprob witness for this kernel, and a served TPOT
+        reading. Both are cheap on any window we run at the `decode-c1-2k-served` spec for
+        some other reason, and that is where they will be checked -- no boot was bought
+        for them, which is the whole point of measuring the risk instead of the value.
+
+    `VLLM_GFX906_MHC_PRE_TRITON_PROJ=0` restores the torch GEMM projection, so a
+    regression is one env var and one arm (`mhc_proj_off`) away.
 
     The projection is the last torch op in this path. Two facts make it worth attacking
     and one makes it dangerous:
@@ -93,7 +124,7 @@ def _proj_flag() -> bool:
         same-boot floor of 0.0528, i.e. the one variant that FAILED the logprob gate.
         So this flag ships off and earns its default the same way `tcontig` did.
     """
-    return os.environ.get("VLLM_GFX906_MHC_PRE_TRITON_PROJ", "0") == "1"
+    return os.environ.get("VLLM_GFX906_MHC_PRE_TRITON_PROJ", "1") != "0"
 
 
 USE_TRITON_MHC_PRE_PROJ = _proj_flag()

@@ -115,21 +115,83 @@ def test_fused_projection_against_the_current_production_path(T):
     assert worst["layer"] < 2e-2, f"layer_input moved more than expected: {worst}"
 
 
+def test_promoted_default_and_the_explicit_opt_out(monkeypatch):
+    """Default is the fused kernel; an explicit `=0` is the only way back to the GEMM.
+
+    Same convention as VLLM_GFX906_MHC_PRE_OP: unset means promoted, explicit zero means
+    the historical path, so every pre-promotion window stays reproducible and a
+    regression is one env var away rather than one bisect.
+    """
+    import importlib
+    m = _mod()
+    assert m.USE_TRITON_MHC_PRE_PROJ is True, (
+        "promoted 2026-11-28: served span -3.73 ms in one boot, and the most accurate"
+        " of the four implementations against fp64")
+    monkeypatch.setenv("VLLM_GFX906_MHC_PRE_TRITON_PROJ", "0")
+    assert importlib.reload(m).USE_TRITON_MHC_PRE_PROJ is False, \
+        "=0 must restore the torch GEMM projection for an A/B"
+    monkeypatch.delenv("VLLM_GFX906_MHC_PRE_TRITON_PROJ")
+    assert importlib.reload(m).USE_TRITON_MHC_PRE_PROJ is True
+    importlib.reload(m)   # leave the module in the promoted state for later tests
+
+
 def test_flag_off_is_inert_and_no_kernel_is_touched(monkeypatch):
     m = _mod()
-    assert m.USE_TRITON_MHC_PRE_PROJ is False, \
-        "the flag ships OFF: this kernel is unbudgeted numerics until a window clears it"
+    m.USE_TRITON_MHC_PRE_PROJ = False
     residual, fn, scale, base = _inputs(2, torch.float16)
     calls = {"n": 0}
     real = m._pre_mixes_kernel
 
-    def spy(*a, **k):
-        calls["n"] += 1
-        return real(*a, **k)
+    class Spy:
+        """The kernel is launched as `kernel[grid](...)`, so the spy has to be
+        subscriptable or the test fails for the wrong reason."""
 
-    monkeypatch.setattr(m, "_pre_mixes_kernel", spy)
+        def __getitem__(self, grid):
+            def run(*a, **k):
+                calls["n"] += 1
+                return real[grid](*a, **k)
+            return run
+
+    monkeypatch.setattr(m, "_pre_mixes_kernel", Spy())
     _run(False, residual, fn, scale, base)
     assert calls["n"] == 0, "with the flag off the fused projection must not launch"
+    _run(True, residual, fn, scale, base)
+    assert calls["n"] == 1, "and with it on, exactly one launch"
+
+
+def test_projection_error_is_not_worse_than_the_path_it_replaces():
+    """The promotion argument, as a gate rather than a commit message.
+
+    Against fp64 ground truth the fused kernel measured 2.11e-07 worst relative error
+    versus 5.42e-07 for the tcontig GEMM it replaces (measured in
+    benchmarks/kernels/gfx906/mhc_proj_numerics_rank.py). A gate that re-checks the
+    ORDER on fresh random draws is cheap and it is the claim the promotion actually rests
+    on; the absolute numbers will drift with the draw, so this asserts no more than
+    "within a factor of two of the path it replaced", which is where the risk sits.
+    """
+    m = _mod()
+    worst_fused = worst_tc = 0.0
+    for seed in range(4):
+        g = torch.Generator(device="cuda").manual_seed(500 + seed)
+        res = (torch.randn(3, K, generator=g, device="cuda",
+                           dtype=torch.float16) * 0.5)
+        x = res.float()
+        fn = (torch.randn(MIX, K, generator=g, device="cuda",
+                          dtype=torch.float32) * 0.02)
+        exact = x.double() @ fn.double().t()
+        scale = exact.abs().max().clamp_min(1e-12)
+        tc = x @ fn.t().contiguous()               # the tcontig operand: (K,M) C-contiguous
+        out = torch.zeros(3, MIX, dtype=torch.float32, device="cuda")
+        split = m._proj_split(3, K)
+        m._pre_mixes_kernel[(3, split)](
+            res, fn, out, res.stride(0), fn.stride(0), out.stride(0),
+            K=K, MIX=MIX, MIXP=m.triton.next_power_of_2(MIX),
+            BLOCK_K=m.PROJ_BLOCK_K, SPLIT=split, num_warps=8)
+        worst_tc = max(worst_tc, ((tc.double() - exact).abs().max() / scale).item())
+        worst_fused = max(worst_fused, ((out.double() - exact).abs().max() / scale).item())
+    assert worst_fused < worst_tc * 2.0, (
+        f"fused {worst_fused:.3e} vs tcontig {worst_tc:.3e}: the promoted path must not "
+        "be materially less accurate than the GEMM it replaced")
 
 
 def test_fused_projection_survives_graph_capture():
