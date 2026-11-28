@@ -99,6 +99,12 @@ def reps_for(target_us: float, unit_us: float) -> int:
     return int(round(target_us / unit_us))
 
 
+def busy_so_far(evs):
+    """Elapsed device work recorded so far. Non-blocking by design: a progress line that itself
+    synchronises would change the thing being measured."""
+    return sum(a.elapsed_time(b) for a, b in evs if b.query())
+
+
 def run_arm(ca, rank, world, device, arm, *, barriers, steps, work_reps, hidden, delta_reps,
             max_seconds, log, measure=False):
     """Return (us_per_collective, ms_per_step, accepted, declined)."""
@@ -174,6 +180,12 @@ def run_arm(ca, rank, world, device, arm, *, barriers, steps, work_reps, hidden,
             if measure:
                 torch.cuda.synchronize()
                 arrivals.append(time.perf_counter())
+                # Progress INSIDE the loop. Two runs of this harness stalled with no load on any rank
+                # and no output, which is undiagnosable: the barrier loop is exactly where a
+                # collective-sequence mismatch shows up, so it must say where it is, not just that it
+                # finished.
+                if i % 25 == 0:
+                    log(f"  barrier {i}/{barriers} busy={busy_so_far(evs):.2f}ms")
             collective()
         torch.cuda.synchronize()
         dist.barrier()
