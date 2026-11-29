@@ -96,6 +96,11 @@ if [ "$ONE_MODE" = 0 ] && ! "$PY" -c "import torch" >/dev/null 2>&1; then
 fi
 
 pass=0; fail=0; notrun=0; cached=0; NOTRUN_NAMES=""
+# An exclusion is a DECISION and a no-verdict gate is a DEFECT. They used to share one
+# counter, which inflated "not-measured" with the two GPU-heavy gates we skip on purpose and
+# worse, left them unnamed -- so a real gate that never prints a verdict hid inside the
+# same number. Count them separately and name both groups.
+excl=0; EXCL_NAMES=""
 FAILF=${GATE_FAIL_FILE:-/tmp/run_gates.fails}
 TIMES=${GATE_TIMES_FILE:-/tmp/run_gates.times}
 : > "$FAILF"
@@ -232,7 +237,7 @@ if [ "$ONE_MODE" = 0 ] && [ "${PARALLEL:-0}" -gt 0 ] 2>/dev/null; then
     base=$(basename "$f")
     case " $EXCLUDE " in *" $base "*)
         printf '%-42s %s\n' "$base" "EXCLUDED (needs a quiet box / all 8 GPUs -- run by hand)"
-        notrun=$((notrun + 1)); continue ;;
+        excl=$((excl + 1)); EXCL_NAMES="$EXCL_NAMES $base"; continue ;;
     esac
     if [ "$USE_CACHE" = 1 ] && [ "$FORCE" = 0 ] && [ "$FP" != unknown ] \
        && [ "$(cache get "$base")" = "PASS" ]; then
@@ -272,7 +277,7 @@ for f in $FILES; do
   T0=$(date +%s%N)
   case " $EXCLUDE " in *" $base "*)
       printf '%-42s %s\n' "$base" "EXCLUDED (needs a quiet box / all 8 GPUs -- run by hand)"
-      notrun=$((notrun + 1)); continue ;;
+      excl=$((excl + 1)); EXCL_NAMES="$EXCL_NAMES $base"; continue ;;
   esac
 
   out=$(timeout "$PER_GATE_TIMEOUT" "$PY" -m pytest "$f" --noconftest -q 2>&1)
@@ -363,7 +368,7 @@ echo
 # A cached sweep used to read "gates: 0 pass, 0 fail, ... 44 cached-skip", which looks like nothing
 # passed when it means nothing was re-run. Count them together and label the split, so the line
 # says how much was measured now and how much is inherited from a PASS at this fingerprint.
-echo "gates: $((pass + cached)) pass ($pass measured now, $cached inherited from a PASS at this fingerprint), $fail fail, $notrun not-measured/excluded"
+echo "gates: $((pass + cached)) pass ($pass measured now, $cached inherited from a PASS at this fingerprint), $fail fail, $notrun produced no verdict, $excl excluded by design"
 echo "wall: ${WALL}s${PROBE_NOTE}   code fingerprint: $FP"
 if [ -s "$TIMES" ]; then
   echo "slowest: $(sort -rn "$TIMES" | head -3 | awk '{printf "%s=%ss ", $2, $1}')"
@@ -372,17 +377,24 @@ if [ "$cached" -gt 0 ]; then
   echo "Skips are valid for CODE at this fingerprint only. Anything outside the tree (a venv,"
   echo "ROCM_PATH, an env default) needs --force."
 fi
-if [ "$fail" -gt 0 ]; then
-  echo "FAILURES captured in /tmp/run_gates.fails -- read them; a red gate is a finding,"
-  echo "not something to re-run until it goes green."
-  exit 1
-fi
+# Report every category BEFORE the failure exit: a red gate must not suppress the no-verdict
+# names, because the suppression is what let a silent gate survive two sweeps.
 if [ "$notrun" -gt 0 ]; then
-  # Named, always. "3 not-measured/excluded" reads like the two known GPU-heavy exclusions and that is
-  # exactly how a gate that never reports a verdict survives two sweeps unnoticed.
-  [ -n "$NOTRUN_NAMES" ] && echo "no verdict from:$(printf '%s' "$NOTRUN_NAMES" | tr ' ' '\n' | grep -v '^$' | tr '\n' ' ')"
-  echo "Some gates produced no verdict. That is a hole in the evidence, not a pass:"
-  echo "see $FAILF."
-  exit 0
+  # Named, always. A single shared count with the exclusions is how a gate that never reports
+  # a verdict survives two sweeps unnoticed.
+  echo "no verdict from:$(printf '%s' "$NOTRUN_NAMES" | tr ' ' '\n' | grep -v '^$' | tr '\n' ' ')"
+  echo "Those gates ran and said nothing verdict-shaped. That is a hole in the evidence, not a"
+  echo "pass: a gate cannot be counted as protection until it prints GATE: PASS or"
+  echo "GATE: FAIL (n checks)."
+  [ -s "$FAILF" ] && echo "captured output: $FAILF"
+fi
+if [ "$excl" -gt 0 ]; then
+  # Not a hole -- a choice, named. These need all 8 GPUs and are run by hand on a quiet box.
+  echo "excluded by design:$(printf '%s' "$EXCL_NAMES" | tr ' ' '\n' | grep -v '^$' | tr '\n' ' ')"
+fi
+if [ "$fail" -gt 0 ]; then
+  echo "FAILURES captured in $FAILF -- read them; a red gate is a finding, not something to"
+  echo "re-run until it goes green."
+  exit 1
 fi
 exit 0

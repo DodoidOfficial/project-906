@@ -61,6 +61,13 @@ def make_fake_repo(root: Path) -> Path:
         "print('did some work, declared no verdict')\nraise SystemExit(0)\n")
     (repo / "tests" / "gfx906_delta_fail.py").write_text(
         "print('GATE: FAIL (1 checks)')\nprint('  - the thing that is broken')\nraise SystemExit(1)\n")
+    # Named like one of the runner's two real GPU-heavy exclusions. It must be skipped BY NAME
+    # and counted separately: if it ever runs, the pass count moves and the exclusion checks
+    # below fail. That is the point -- the real two take all 8 GPUs and would steal a serving
+    # model, and they used to be folded into the same count as gates that produced no verdict,
+    # which is where a silent gate hides.
+    (repo / "tests" / "gfx906_pcie_bw.py").write_text(
+        "print('GATE: PASS - must never run inside this gate')\nraise SystemExit(0)\n")
 
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
     subprocess.run(["git", "-c", "user.email=g@g", "-c", "user.name=g", "add", "-A"],
@@ -86,10 +93,10 @@ def run_runner(repo: Path, *args: str, cache: Path, resdir: Path | None = None) 
             verdicts[m.group(1)] = m.group(2).strip()
     summary = {"rc": r.returncode, "verdicts": verdicts, "out": out}
     m = re.search(r"gates: (\d+) pass \((\d+) measured now, (\d+) inherited[^)]*\), "
-                  r"(\d+) fail, (\d+) not-measured/excluded", out)
+                  r"(\d+) fail, (\d+) produced no verdict, (\d+) excluded by design", out)
     if m:
         summary.update(pass_=int(m.group(2)), fail=int(m.group(4)),
-                       notrun=int(m.group(5)), cached=int(m.group(3)))
+                       notrun=int(m.group(5)), excl=int(m.group(6)), cached=int(m.group(3)))
         check(int(m.group(1)) == int(m.group(2)) + int(m.group(3)),
               "the summary's pass total equals measured-now plus inherited, never one or the other")
     return summary
@@ -119,11 +126,33 @@ def main() -> int:
         check(v.get("gfx906_delta_fail.py", "").startswith("FAIL"),
               f"a failing gate fails: {v.get('gfx906_delta_fail.py')!r}")
         check(serial.get("notrun") == 1 and serial.get("fail") == 1 and serial.get("pass_") == 2,
-              f"counts match the four gates: {serial.get('pass_')} pass / {serial.get('fail')} fail / "
-              f"{serial.get('notrun')} not-measured")
+              f"counts match the four gates it runs (a fifth is excluded): "
+              f"{serial.get('pass_')} pass / {serial.get('fail')} fail / "
+              f"{serial.get('notrun')} no-verdict / {serial.get('excl')} excluded")
         # The honesty fix: a gate with no verdict must be named, not folded into a count.
-        check("gfx906_gamma_silent.py" in serial["out"].split("no verdict from:")[-1],
-              "the gate that gave no verdict is NAMED on the summary, not hidden in a count")
+        # An exclusion is a decision, not a defect: it must be NAMED, counted separately, and
+        # never run (the two real ones take all 8 GPUs and would steal a serving model).
+        check(serial.get("excl") == 1,
+              f"the GPU-heavy gate is counted as an exclusion, not as a no-verdict gate "
+              f"(excl={serial.get('excl')}, notrun={serial.get('notrun')})")
+        # Both name-checks read THE LINE, not the log. `out.split(prefix)[-1]` returns the whole
+        # output when the prefix is absent, so the check below passed for months on a runner that
+        # printed nothing: the old fail branch exited before the names, and this repo's fixture
+        # always has a red gate. A membership test that is satisfied by absence is not a test.
+        def named(out: str, prefix: str) -> str:
+            return next((ln for ln in out.splitlines() if ln.startswith(prefix)), "")
+
+        nv = named(serial["out"], "no verdict from:")
+        ex = named(serial["out"], "excluded by design:")
+        check(nv != "",
+              "a sweep that had a no-verdict gate PRINTS the names even beside a red gate "
+              "(the old runner exited on failure first, so this line never existed)")
+        check("gfx906_gamma_silent.py" in nv,
+              f"the gate that gave no verdict is NAMED on that line: {nv!r}")
+        check(ex != "" and "gfx906_pcie_bw.py" in ex,
+              f"the exclusion is named on its own line, not folded into a count: {ex!r}")
+        check("gfx906_pcie_bw.py" not in nv,
+              "an excluded gate is never also reported as producing no verdict")
 
         par = run_runner(repo, "--parallel", "4", cache=cache)
         check(par.get("verdicts", {}) == v,
