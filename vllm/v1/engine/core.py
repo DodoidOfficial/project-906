@@ -761,11 +761,21 @@ class EngineCore:
         model_executed = False
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
-            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-            with self.log_error_detail(scheduler_output):
-                exec_future = self.model_executor.execute_model(
-                    scheduler_output, non_block=True
+            # Same region names as step(), because the split is only readable if the two
+            # step paths report the same rows. This is the path that actually runs on this
+            # box: async scheduling is ON by default here (window 20261128-1834 reported
+            # `async_sched=True step_fn=step_with_batch_queue`), so step() -- and every
+            # region I first put inside it -- never executed. Coverage told us: the first
+            # pass attributed 99.9% of the step to `step_fn` with no children at all.
+            with gfx906_host_timer.region("schedule"):
+                scheduler_output = self.scheduler.schedule(
+                    self._should_throttle_prefills()
                 )
+            with gfx906_host_timer.region("exec_submit"):
+                with self.log_error_detail(scheduler_output):
+                    exec_future = self.model_executor.execute_model(
+                        scheduler_output, non_block=True
+                    )
             if not self.is_mm_encoder_only:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
 
@@ -776,12 +786,13 @@ class EngineCore:
                 if not scheduler_output.pending_structured_output_tokens:
                     # We aren't waiting for any tokens, get any grammar output
                     # and sample immediately.
-                    grammar_output = self.scheduler.get_grammar_bitmask(
-                        scheduler_output
-                    )
-                    future = self.model_executor.sample_tokens(
-                        grammar_output, non_block=True
-                    )
+                    with gfx906_host_timer.region("sample_submit"):
+                        grammar_output = self.scheduler.get_grammar_bitmask(
+                            scheduler_output
+                        )
+                        future = self.model_executor.sample_tokens(
+                            grammar_output, non_block=True
+                        )
                 else:
                     # We need to defer sampling until we have processed the model output
                     # from the prior step.
@@ -805,11 +816,17 @@ class EngineCore:
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
-        with (
-            self.capture_iteration_details(scheduler_output) as iteration_details,
-            self.log_error_detail(scheduler_output),
-        ):
-            model_output = future.result()
+        # Named wait_model to match step(): this is the child that is NOT host work. In the
+        # batch-queue path it is where the host waits for a batch that was submitted a step
+        # earlier, so "step EXCLUDING wait_model" is the number that should be compared with
+        # the wall-minus-span gap, and this envelope is what makes that subtraction mean
+        # something rather than being a difference of two unrelated medians.
+        with gfx906_host_timer.region("wait_model"):
+            with (
+                self.capture_iteration_details(scheduler_output) as iteration_details,
+                self.log_error_detail(scheduler_output),
+            ):
+                model_output = future.result()
             if model_output is None:
                 # None from sample_tokens() implies that the original execute_model()
                 # call failed - raise that exception.
@@ -818,12 +835,18 @@ class EngineCore:
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
-        self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
-        self._attach_iteration_details(engine_core_outputs, iteration_details)
-        self._attach_weight_version(engine_core_outputs)
+        with gfx906_host_timer.region("aborts"):
+            self._process_aborts_queue()
+        # The other candidate for the speculative host cost: rejection bookkeeping over the
+        # k+1 verify rows, per step, on the host. If this row is where the 7 ms hides, the
+        # fix is in the scheduler's output path, not in the model.
+        with gfx906_host_timer.region("update_from_output"):
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
+        with gfx906_host_timer.region("attach_details"):
+            self._attach_iteration_details(engine_core_outputs, iteration_details)
+            self._attach_weight_version(engine_core_outputs)
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -832,14 +855,20 @@ class EngineCore:
             # When draft tokens are used with structured output, validate them
             # before computing the grammar bitmask for the deferred request.
             if self.check_for_draft_tokens:
-                draft_token_ids = self.model_executor.take_draft_token_ids()
+                # Only reached with structured outputs pending, so it is absent in our
+                # windows -- which is why the envelope around it is left unnamed: naming a
+                # region that never runs would put a confident 0.000 ms row in a table and
+                # invite someone to explain a zero.
+                with gfx906_host_timer.region("draft_take_rpc"):
+                    draft_token_ids = self.model_executor.take_draft_token_ids()
                 if draft_token_ids is not None:
-                    # Update the draft token ids in the scheduler output to
-                    # filter out the invalid spec tokens, which will be padded
-                    # with -1 and skipped by the grammar bitmask computation.
-                    self.scheduler.update_draft_token_ids_in_output(
-                        draft_token_ids, deferred_scheduler_output
-                    )
+                    with gfx906_host_timer.region("draft_update"):
+                        # Update the draft token ids in the scheduler output to
+                        # filter out the invalid spec tokens, which will be padded
+                        # with -1 and skipped by the grammar bitmask computation.
+                        self.scheduler.update_draft_token_ids_in_output(
+                            draft_token_ids, deferred_scheduler_output
+                        )
             # We now have the tokens needed to compute the bitmask for the
             # deferred request. Get the bitmask and call sample tokens.
             grammar_output = self.scheduler.get_grammar_bitmask(

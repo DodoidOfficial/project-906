@@ -114,8 +114,12 @@ for f in $FILES; do
   else
     ran=$(printf '%s' "$out" | grep -oE '[0-9]+ passed' | tail -1 | awk '{print $1}')
   fi
-  if [ -n "$ran" ] && [ "$declared" -gt 0 ] 2>/dev/null && [ "$ran" -lt "$declared" ]; then
-    if [ "$verdict" = "PASS" ]; then pass=$((pass - 1)); fi
+  # Only ever applied to a gate that would otherwise be reported PASS. The first version
+  # ran unconditionally and rewrote "1 failed, 14 passed" into "declared 15 tests, ran 14",
+  # which buried a real assertion failure under a bookkeeping message -- strictly worse than
+  # no guard, because the reader goes looking for a skipped test instead of a broken one.
+  if [ "$verdict" = "PASS" ] && [ -n "$ran" ] && [ "$declared" -gt 0 ] 2>/dev/null && [ "$ran" -lt "$declared" ]; then
+    pass=$((pass - 1))
     verdict="FAIL (declared $declared tests, ran $ran)"
     fail=$((fail + 1))
     printf 'declared=%s ran=%s file=%s\n---\n%s\n' "$declared" "$ran" "$f" "$out" \

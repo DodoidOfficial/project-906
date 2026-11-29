@@ -65,6 +65,15 @@ def off():
     m.reset()
 
 
+def _spin(ms: float) -> None:
+    """Busy-wait N milliseconds. time.sleep() is too coarse to separate a 0.2 ms region
+    from a 0.6 ms one on this box, and a test that cannot tell those apart cannot tell a
+    real 7 ms host cost from a 2 ms one either."""
+    t0 = time.perf_counter()
+    while (time.perf_counter() - t0) * 1e3 < ms:
+        pass
+
+
 # ------------------------------------------------------------------- disabled path
 def test_disabled_returns_a_shared_noop_and_never_reads_the_clock():
     off()
@@ -134,13 +143,28 @@ def test_nesting_stray_and_unclosed_are_counted_separately():
             pass
         assert m.stats()["counters"].get("outside_step") == 1, m.stats()["counters"]
         m.reset()
-        # nested: two regions open at once -> attributed would double count
+        # deep nesting: step_fn(0) -> wait_model(1) is the intended shape, so only runaway
+        # recursion is an anomaly. Counting ordinary children as anomalies made the first
+        # version of this instrument describe its own useful case as a bug.
         m.step_begin()
-        with m.region("outer"):
-            with m.region("inner"):
-                pass
+        with m.region("l0"):
+            with m.region("l1"):
+                with m.region("l2"):
+                    pass
         m.step_end()
-        assert m.stats()["counters"].get("nested") == 1, m.stats()["counters"]
+        assert not m.stats()["counters"].get("deep_nesting"), m.stats()["counters"]
+        m.reset()
+        m.step_begin()
+        nest = m.region("l0")
+        nest.__enter__()
+        deep = [m.region(f"l{i}") for i in range(1, m._NEST_MAX + 1)]
+        for r in deep:
+            r.__enter__()
+        for r in reversed(deep):
+            r.__exit__()
+        nest.__exit__()
+        m.step_end()
+        assert m.stats()["counters"].get("deep_nesting", 0) >= 1, m.stats()["counters"]
         m.reset()
         # unclosed: a step opened twice
         m.step_begin()
@@ -178,6 +202,107 @@ def test_capture_pass_records_nothing():
         assert st["counters"].get("capture_skips") == 5, st["counters"]
     finally:
         m.capturing = orig
+        off()
+
+
+def test_children_are_measured_but_never_summed_with_their_parent():
+    """The bound that killed the retired gap estimator, enforced structurally.
+
+    `step_fn` is an envelope: `wait_model` and `schedule` are inside it and their
+    milliseconds are the same milliseconds. Summing parent and children is how an
+    instrument reports more work than the wall contained, so `attributed` takes depth-0
+    regions only and children are reported separately as `nested (child) ms`.
+    """
+    on()
+    try:
+        for _ in range(3):
+            m.step_begin()
+            with m.region("step_fn"):
+                with m.region("wait_model"):
+                    _spin(0.6)
+                with m.region("schedule"):
+                    _spin(0.2)
+            m.step_end()
+        st = m.stats()
+        parent = st["regions"]["step_fn"]["med_ms"]
+        kids = st["regions"]["wait_model"]["med_ms"] + st["regions"]["schedule"]["med_ms"]
+        assert kids > 0.3, f"children were not recorded: {st['regions']}"
+        assert kids > parent * 0.5, "children should be most of an envelope that only waits"
+        # attributed = parent (+ any sibling), never parent + children.
+        assert st["attrib_med_ms"] <= parent * 1.35, (
+            f"attributed {st['attrib_med_ms']:.3f} exceeded the envelope {parent:.3f}: "
+            "children are being summed with their parent")
+        assert st["children_med_ms"] >= kids * 0.5, st["children_med_ms"]
+        assert not st["counters"].get("over_attribution"), st["counters"]
+        assert st["region_depths"]["step_fn"] == 0
+        assert st["region_depths"]["wait_model"] == 1, st["region_depths"]
+    finally:
+        off()
+
+
+def test_self_cost_is_measured_not_claimed():
+    """The first window printed 'instrument cost: med nan us (n=0)': the probe existed and
+    nothing called it, so the report stated an overhead it had never observed."""
+    on()
+    orig_every = m._EVERY
+    m._EVERY = 5
+    try:
+        assert len(m._costs) == 0
+        for _ in range(6):
+            m.step_begin()
+            with m.region("step_fn"):
+                pass
+            m.step_end()
+        assert len(m._costs) >= 1, "the self-cost probe never ran"
+        assert m.stats()["self_cost_med_us"] > 0, m.stats()
+    finally:
+        m._EVERY = orig_every
+        off()
+
+
+def test_wall_clock_cadence_reports_even_when_the_step_cadence_does_not():
+    """The k=0 leg of 20261128-1834 lost its at-exit report entirely (the engine died
+    without atexit). A wall-clock cadence caps how stale the last surviving block can be."""
+    on()
+    orig_every, orig_secs = m._EVERY, m._REPORT_SECS
+    m._EVERY, m._REPORT_SECS = 10 ** 9, 0.0
+    try:
+        for _ in range(3):
+            m.step_begin()
+            with m.region("step_fn"):
+                pass
+            m.step_end()
+        assert m._reported >= 3, f"wall-clock cadence never fired: {m._reported}"
+    finally:
+        m._EVERY, m._REPORT_SECS = orig_every, orig_secs
+        off()
+
+
+def test_report_marks_children_so_two_columns_cannot_be_added():
+    orig_min = m._MIN
+    on()
+    try:
+        for _ in range(3):
+            m.step_begin()
+            with m.region("step_fn"):
+                with m.region("wait_model"):
+                    pass
+            m.step_end()
+        m._MIN = 1                       # three samples, so the report will print at all
+        log = FakeLog()
+        m.report("test", logger=log)
+        txt = log.text()
+        assert "child region wait_model" in txt, txt
+        assert "      region step_fn" in txt, txt
+        assert "nested (child) ms" in txt, txt
+        assert "already inside the top-level regions" in txt, txt
+    finally:
+        # Restore the sample floor. Leaving _MIN=1 behind made the NEXT test in the file --
+        # the one that asserts the instrument REFUSES to print an aggregate on four samples
+        # -- satisfy its own precondition and fail its assertion. A test that mutates module
+        # config without restoring it does not just test itself: it rewrites the world for
+        # everybody downstream, and the failure lands on an innocent neighbour.
+        m._MIN = orig_min
         off()
 
 
@@ -248,6 +373,25 @@ def test_reset_clears_counters_labels_and_samples():
 
 
 # --------------------------------------------------------------------------- wiring
+def test_the_batch_queue_path_is_instrumented_because_that_is_the_path_that_runs():
+    """Window 20261128-1834 reported `step_fn=step_with_batch_queue async_sched=True`:
+    async scheduling is ON by default here, so the regions I first wrote inside `step()`
+    never executed and the report said 99.9% step_fn with no children. The instrument's
+    coverage line caught it; this gate stops it silently coming back."""
+    src = CORE.read_text()
+    body = src.split("def step_with_batch_queue", 1)
+    assert len(body) == 2, "step_with_batch_queue not found in the engine core"
+    seg = body[1].split("def _process_aborts_queue", 1)[0]
+    for name in ("schedule", "exec_submit", "sample_submit", "wait_model",
+                 "aborts", "update_from_output", "attach_details"):
+        assert f'gfx906_host_timer.region("{name}")' in seg, (
+            f"batch-queue step path is missing region {name!r}")
+    # wait_model must be the envelope around the blocking wait, or the EXCLUDING figure
+    # subtracts something that is not the wait.
+    blk = seg.split('region("wait_model")', 1)[1][:400]
+    assert "future.result()" in blk, blk
+
+
 def test_engine_loop_actually_calls_the_timer():
     """A timer nothing calls measures nothing. Asserted on code, not on prose."""
     src = CORE.read_text()
