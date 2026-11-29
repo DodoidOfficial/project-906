@@ -26,7 +26,18 @@ case "$CLASS" in
   *) echo "unknown class $CLASS"; exit 2 ;;
 esac
 
-OUT=$NATIVE/capture_probe/cls_$CLASS
+# Optional dispatch regime, so a captured graph can be A/B'd against the same tiny model:
+#   VLLM_GFX906_GEMVM_KC_NOSPLIT=1 ~/vllm-native/run_class_probe.sh kda_moe
+# Forwarded EXPLICITLY and re-exported after `source ~/vllm-native-env.sh` rather than left to
+# inheritance -- that script exports its own environment, and `capture_probe.py` spawns the serve,
+# so a var that merely survives the shell is not a var you have proven reached the engine. The
+# output directory is suffixed so the baseline run is never overwritten: an A/B where the second
+# arm clobbers the first arm's artefacts is not an A/B.
+NOSPLIT=${VLLM_GFX906_GEMVM_KC_NOSPLIT:-}
+SFX=""
+if [ "$NOSPLIT" = "1" ]; then SFX="_nosplit"; fi
+
+OUT=$NATIVE/capture_probe/cls_$CLASS$SFX
 rm -rf "$OUT"; mkdir -p "$OUT/tiny"
 $PY "$GEN" "$OUT/tiny" --real /llm/vllm/GLM-5.3-Flash-W4A16-MTP --real-mla-dims --quant --mtp \
    --layers 1 --experts 8 --real-hidden > "$OUT/gen.log" 2>&1 || { echo "gen failed"; tail -5 "$OUT/gen.log"; exit 1; }
@@ -43,6 +54,8 @@ json.dump(c, open(path, "w"), indent=1)
 print("patched:", lt, mlp)
 PY
 
+if [ "$NOSPLIT" = "1" ]; then export VLLM_GFX906_GEMVM_KC_NOSPLIT=1; fi
+echo "=== regime: VLLM_GFX906_GEMVM_KC_NOSPLIT=${NOSPLIT:-<unset>} -> $OUT ==="
 $PY "$REPO/tools/gfx906_fence/capture_probe.py" --real-hidden --tp 1 --layers 1 --experts 8 \
    --gpu-blocks 256 --gmu 0.10 --min-free-ram-gib 12 --min-free-gib 3 --requests 1 \
    --deadline 900 --min-nodes 4 --out "$OUT" > "$OUT/probe.log" 2>&1
