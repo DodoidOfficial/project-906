@@ -60,26 +60,123 @@ CLASS_RULES = [
 # a census divided an 81-node graph by `--layers 4` and published 20 nodes/layer, when the graph holds exactly
 # one KV write and one MoE align -- one layer-pass -- and the number was 81. The model's own per-layer kernels
 # are the only honest divisor, because every layer emits them exactly once.
+# A graph's layer-pass count has to be MEASURED from kernels whose per-layer emission count is an architecture
+# fact -- and this list got that wrong twice. The second error is why every row now carries a layer SUBSET as
+# well as a count: `concat_and_cache` is emitted by layers that keep a paged KV cache, which on this
+# architecture is the SPARSE-ATTENTION layers only. A KDA (linear-attention) layer updates a conv/recurrent
+# state and emits no KV write, so the target's decode graph -- 3 KDA layers + 1 MLA layer -- shows exactly ONE
+# kv write and was read as ONE layer-pass, dividing nothing where it should have divided by 4. MoE align is
+# subset-scoped the same way: dense-MLP layers emit none.
+#
+# The three mHC kernels are the only FRACTION-FREE markers, because hyper-connections wrap BOTH the attention
+# and the MLP block: every layer of the model emits exactly 2 of each regardless of layer-type mix, so their
+# count divided by 2 is the number of layers the graph covers with no config and no assumption. They are the
+# primary divisor. Subset markers cross-check it, and bound graphs that carry no mHC at all (the drafter's).
 LAYER_MARKERS = [
-    ("kv_write", r"concat_and_cache|concat_and_cache_mla"),      # every attention layer, exactly once
-    ("moe_align", r"align_block_size"),                          # every MoE layer (dense layers: none)
-    ("sort_topk", r"MergeSortTopK|topk_per_row|[Tt]opK.*[Ss]ort"),
+    #  label           pattern                        per layer  subset  config key for subset size
+    ("mhc_mix",        r"_mix_sink",                    2, "all", None),
+    ("mhc_layer",      r"_layer_in",                    2, "all", None),
+    ("mhc_pre",        r"_pre_mixes",                   2, "all", None),
+    ("kda_recurrent",  r"fused_recurrent",              1, "kda", "n_kda"),
+    ("kda_conv",       r"causal_conv1d",                1, "kda", "n_kda"),
+    ("mla_logits",     r"_mqa_logits",                  1, "mla", "n_mla"),
+    ("mla_attn",       r"qsa_sparse_paged_gqa",         1, "mla", "n_mla"),
+    ("kv_write",       r"concat_and_cache",             1, "mla", "n_mla"),
+    ("moe_align",      r"align_block_size",             1, "moe", "n_moe"),
 ]
+_MARKER = {m[0]: (m[1], m[2], m[3], m[4]) for m in LAYER_MARKERS}
 
 
-def layer_passes(nodes: list, resolve) -> tuple[int, dict]:
-    """(layer-passes this graph covers, per-marker counts) from kernels that appear once per layer."""
+def model_shape(config_path) -> dict:
+    """Layer counts per subset, from the checkpoint's own config, so subset markers can be cross-checked.
+
+    Reads either a flat config or a `text_config` wrapper. Returns {} when the file is missing or says
+    nothing usable, which the caller must treat as 'subset cross-check unavailable', not as zero.
+    """
+    try:
+        import json
+        cfg = json.loads(Path(config_path).read_text())
+    except Exception:                                            # noqa: BLE001
+        return {}
+    cfg = cfg.get("text_config") or cfg
+    lt = cfg.get("layer_types") or []
+    ml = cfg.get("mlp_layer_types") or []
+    n = cfg.get("num_hidden_layers")
+    if not n and lt:
+        n = len(lt)
+    return {
+        "n_layers": int(n or 0),
+        "n_kda": sum(1 for x in lt if x == "linear_attention"),
+        "n_mla": sum(1 for x in lt if "sparse" in str(x) or x == "attention"),
+        "n_moe": sum(1 for x in ml if x == "sparse"),
+        "n_draft": int(cfg.get("num_nextn_predict_layers") or 0),
+    }
+
+
+def layer_passes(nodes: list, resolve, cfg: dict | None = None) -> tuple[int, dict, list]:
+    """(layers this graph covers, per-marker counts, notes explaining the divisor).
+
+    Returns 0 layers when no honest divisor is derivable; callers must then withhold per-layer figures rather
+    than fall back to a flag.
+    """
     counts: dict[str, int] = {}
     for _c, name in nodes:
         nm, _conf = resolve(name)
         key = nm or name
-        for label, pat in LAYER_MARKERS:
+        for label, pat, _per, _sub, _ck in LAYER_MARKERS:
             if re.search(pat, key):
                 counts[label] = counts.get(label, 0) + _c
-    # KV write is the primary marker: it is emitted by attention, which EVERY layer has. MoE align counts only
-    # MoE layers, so on a model with dense-layer replacement it undercounts by design.
-    n = counts.get("kv_write") or counts.get("sort_topk") or counts.get("moe_align") or 0
-    return n, counts
+
+    notes: list[str] = []
+    # Fraction-free markers first: 2 per layer, every layer, no config needed.
+    free: dict[str, float] = {}
+    for label, (_pat, per, sub, _ck) in _MARKER.items():
+        if sub == "all" and counts.get(label):
+            free[label] = counts[label] / per
+    if free:
+        lo, hi = min(free.values()), max(free.values())
+        if hi - lo > 0.5:
+            return 0, counts, [f"REFUSED: the mHC markers disagree about coverage "
+                               f"{ {k: round(v, 2) for k, v in free.items()} }; a divisor from disagreeing "
+                               f"markers is a guess, so per-layer figures are withheld"]
+        layers = int(round(sum(free.values()) / len(free)))
+        basis = ", ".join(f"{counts[k]} {k}/{_MARKER[k][1]}/layer={v:g}" for k, v in free.items())
+        notes.append(f"measured from mHC pairs ({basis} layers); hyper-connections run on every layer, "
+                     f"so this needs no config")
+        # Subset markers cannot divide a mixed graph, but they can falsify the mHC answer.
+        for label, (_pat, per, sub, ck) in _MARKER.items():
+            if sub == "all" or not counts.get(label):
+                continue
+            covered = counts[label] / per
+            total = (cfg or {}).get(ck) or 0
+            if not total:
+                notes.append(f"{label}={counts[label]} ({covered:g} {sub} layers) -- subset size unknown, "
+                             f"pass/no-pass not checkable without --config")
+            elif covered == total:
+                notes.append(f"{label}={counts[label]} covers {covered:g}/{total} {sub} layers: agrees")
+            elif covered < total:
+                notes.append(f"{label}={counts[label]} covers only {covered:g}/{total} {sub} layers -- this "
+                             f"graph is a SLICE, not one pass over the configured model")
+            else:
+                notes.append(f"{label}={counts[label]} covers {covered:g} {sub} layers, more than the "
+                             f"configured {total}: {covered / total:g} passes in one graph")
+        return layers, counts, notes
+
+    # No mHC in this graph (the drafter runs no hyper-connections). Subset markers give a LOWER BOUND on
+    # coverage, because layer types the graph does not contain emit no marker to count.
+    covered: dict[str, float] = {}
+    for label, (_pat, per, sub, _ck) in _MARKER.items():
+        if sub != "all" and counts.get(label):
+            covered[label] = counts[label] / per
+    if not covered:
+        return 0, counts, ["no per-layer marker in this graph -- divisor unknown"]
+    if (cfg or {}).get("n_draft") == 1 and all(v == 1 for v in covered.values()):
+        return 1, counts, ["INFERRED, not measured: exactly one of each subset marker and the drafter model "
+                           "is num_nextn_predict_layers=1. No marker proves a single-layer graph is single-layer."]
+    top = max(covered, key=lambda k: covered[k])
+    lb = int(round(covered[top]))
+    return lb, counts, [f"LOWER BOUND {lb}: the graph provably covers {covered[top]:g} {top} layers "
+                        f"({top}={counts[top]}); layer types it may also contain emit no marker this tool sees"]
 
 
 def resolve_name(raw: str, resolved: dict, symtbl: dict) -> tuple[str, str]:
@@ -220,7 +317,12 @@ def main() -> int:
     ap.add_argument("trace", help="a hip-trace file, or a directory of them")
     ap.add_argument("--top", type=int, default=25, help="how many resolved kernels to print per class")
     ap.add_argument("--layers", type=int, default=4,
-                    help="model layers in the probe, to turn per-graph counts into per-layer ones")
+                    help="cross-check only: what the probe's config SAYS about layer count. The divisor comes "
+                         "from the graph's own markers; a disagreeing flag is reported, never obeyed.")
+    ap.add_argument("--config", default="",
+                    help="checkpoint config.json (or the probe's tiny config). Enables the subset "
+                         "cross-check that tells a whole-model pass from a slice; without it, subset markers "
+                         "report coverage but cannot check it.")
     ap.add_argument("--json", default="", help="also write machine-readable output here")
     ap.add_argument("--selftest", action="store_true",
                     help="prove the resolver resolves a symbol it knows, before trusting any answer")
@@ -276,6 +378,18 @@ def main() -> int:
             print(f"  SELFTEST FAILED ({bad} of {ok + bad}): resolution is not identity on known symbols")
             return 1
         print(f"  SELFTEST passed: {ok}/{ok + bad} resolve to themselves at their own st_value")
+
+    cfg = model_shape(args.config) if args.config else {}
+    if args.config:
+        if cfg.get("n_layers"):
+            print(f"  config {args.config}: {cfg['n_layers']} layers = {cfg['n_kda']} KDA + {cfg['n_mla']} MLA, "
+                  f"{cfg['n_moe']} MoE, drafter layers {cfg['n_draft']}")
+        else:
+            print(f"  config {args.config}: unreadable or layer-free -- subset cross-checks will report "
+                  f"coverage but cannot check it")
+    elif args.layers:
+        print(f"  NOTE: no --config given, so subset markers cannot tell a whole-model pass from a slice. "
+              f"The mHC-pair divisor still works without it.")
 
     resolved: dict[str, tuple[int, str, str, str]] = {}
     tally = Counter()
@@ -346,9 +460,10 @@ def main() -> int:
             declared = int(g.get("kernel_nodes", 0) or 0)
             acc["graphs"] += 1
             acc["nodes"] += declared
-            lp, mk = layer_passes(g["nodes"], lambda nm: st_resolve(nm, resolved, symtbl))
+            lp, mk, nt = layer_passes(g["nodes"], lambda nm: st_resolve(nm, resolved, symtbl), cfg)
             g["layer_passes"] = lp
             g["markers"] = mk
+            g["layer_notes"] = nt
             passes_seen.setdefault(ph, set()).add(lp)
             s = sum(c for c, _ in g["nodes"])
             if s and declared and s != declared:
@@ -362,11 +477,14 @@ def main() -> int:
             lp_set = passes_seen.get(ph, {0})
             lp = max(lp_set) if lp_set else 0
             div = lp if lp else 1
-            note = (f"covers {lp} layer-pass{'es' if lp != 1 else ''} (measured from KV/MoE markers)"
-                    if lp else "NO per-layer marker found -- divisor unknown, per-layer figures withheld")
+            note = (f"covers {lp} layer-pass{'es' if lp != 1 else ''}"
+                    if lp else "NO honest divisor derivable -- per-layer figures withheld")
             if lp and lp != args.layers:
-                note += f"  [FLAG SAYS --layers {args.layers}; the graph disagrees, so the graph wins]"
+                note += (f"  [--layers says the TARGET model has {args.layers} layers; this graph covers "
+                         f"{lp}, so it is not one whole target pass]")
             print(f"\n  {ph}: {acc['graphs']} graphs, {per_graph:.0f} kernel nodes/graph; this graph {note}")
+            for nline in sorted({n for g in graphs if g.get("phase") == ph for n in g.get("layer_notes", [])}):
+                print(f"      divisor: {nline}")
             if not lp:
                 print("      (per-class totals only; no honest per-layer divisor available)")
             for cls, c in acc["cls"].most_common():
@@ -385,8 +503,11 @@ def main() -> int:
             agg[ph][1] += int(g.get("kernel_nodes", 0))
             agg[ph][2] += int(g.get("distinct_kernels", 0))
         for ph, (c, kn, dk) in agg.items():
-            print(f"  {ph:16s} graphs={c} kernel_nodes/graph={kn / max(1, c):.0f} "
-                  f"-> per layer={kn / max(1, c) / args.layers:.2f}")
+            lp = max(passes_seen.get(ph, {0}) or {0})
+            div = lp if lp else 0
+            print(f"  {ph:16s} graphs={c} kernel_nodes/graph={kn / max(1, c):.0f}"
+                  + (f" -> {kn / max(1, c) / div:.2f}/layer-pass (measured divisor {lp})" if div
+                     else " -> per-layer NOT MEASURED (no honest divisor)"))
         nodes_total = sum(int(g.get("kernel_nodes", 0)) for g in graphs)
         print(f"  sum(kernel_nodes) over {len(graphs)} graphs = {nodes_total}")
         print(f"  histogram launches (max per name) = {total_launches}")

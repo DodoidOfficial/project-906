@@ -774,13 +774,15 @@ def main() -> int:
         comp: dict = {}
         for tf in sorted(_glob.glob(str(trace_glob))):
             _libs, _k, gs, _m, symt = _st.parse_trace(open(tf, errors="replace").read())
+            mcfg = _st.model_shape(model_dir / "config.json")
             for g in gs:
-                lp, _mk = _st.layer_passes(g["nodes"], lambda nm: _st.resolve_name(nm, {}, symt))
+                lp, _mk, _nt = _st.layer_passes(g["nodes"], lambda nm: _st.resolve_name(nm, {}, symt), mcfg)
                 key = (g.get("phase", "?"), lp)
                 comp[key] = comp.get(key, 0) + 1
         if comp:
-            print("\n[probe] captured-graph composition (layer-passes MEASURED from KV/MoE markers, not "
-                  "from --layers):", flush=True)
+            print("\n[probe] captured-graph composition (layer-passes MEASURED from the graph's own markers "
+                  "-- mHC pairs first, since every layer emits 2; KV writes count only sparse-attention "
+                  "layers, so they are NOT a per-layer marker on a KDA model):", flush=True)
             for (ph, lp), n in sorted(comp.items()):
                 print(f"    phase={ph:16s} layer_passes={lp}  graphs={n}", flush=True)
             composition_ok = sum(n for (ph, _l), n in comp.items()

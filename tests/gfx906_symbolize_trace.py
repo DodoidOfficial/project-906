@@ -42,9 +42,12 @@ def main() -> int:
         print("SKIP: nm not installed")
         return 0
 
-    r = subprocess.run([sys.executable, str(TOOL), str(TRACE), "--layers", "4", "--top", "0",
-                        "--selftest", "--json", OUT],
-                       capture_output=True, text=True, timeout=1800)
+    tiny_cfg = TRACE.parent.parent / "tiny" / "config.json"
+    cmd = [sys.executable, str(TOOL), str(TRACE), "--layers", "4", "--top", "0",
+           "--selftest", "--json", OUT]
+    if tiny_cfg.exists():
+        cmd += ["--config", str(tiny_cfg)]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
     out = r.stdout + r.stderr
     report = out
     check(r.returncode == 0, f"resolver runs and its self-test passes (rc={r.returncode})")
@@ -86,12 +89,26 @@ def main() -> int:
               f"all {len(mods)} module-handle nodes carry names from the trace's own records")
         graphs = d.get("graphs", [])
         check(bool(graphs), "graph records survive into the json")
-        # The divisor is the number this census exists to get right, and it was wrong by 4x once by being
-        # taken from a flag. Every graph in this trace holds exactly ONE KV write and ONE MoE align, so the
-        # tool must report 1 layer-pass and refuse to agree with --layers 4.
-        lps = {g.get("layer_passes") for g in graphs}
-        check(lps == {1}, f"layer-passes are measured from markers as 1 for every graph here: {lps}")
-        check("the graph wins" in report,
+        # The divisor is the number this census exists to get right, and it has now been wrong in BOTH
+        # directions: once by trusting `--layers 4` for a drafter graph, and once by trusting ONE KV write as
+        # one layer on a graph whose other three layers are KDA and write no KV cache at all. So the two
+        # components in this trace must come out differently, from their own markers:
+        #   unmarked 276-node graph = the target = 3 KDA + 1 MLA layers = 4 layer-passes
+        #   labelled spec_decode    = the MTP drafter = 1 layer
+        by_phase: dict[str, set] = {}
+        for g in graphs:
+            by_phase.setdefault(g.get("phase", "?"), set()).add(g.get("layer_passes"))
+        check(by_phase.get("?") == {4},
+              f"the unmarked graph is measured at 4 layer-passes (mHC pairs 8/2, cross-checked by 3/3 KDA "
+              f"and 1/1 MLA and 1/1 MoE markers): got {by_phase.get('?')}")
+        check(by_phase.get("spec_decode") == {1},
+              f"the drafter graph stays at 1 layer-pass: got {by_phase.get('spec_decode')}")
+        check("agrees" in report,
+              "subset markers actively cross-check the mHC divisor rather than sitting unused")
+        check("INFERRED, not measured" in report,
+              "the drafter's single layer is labelled inferred, because no marker can prove a single-layer "
+              "graph is single-layer")
+        check("is not one whole target pass" in report,
               "the tool reports the disagreement with --layers instead of obeying the flag")
         # The per-graph kernel block must account for the graph's own declared node count. If attribution
         # slipped by one line, the census would be silently mis-assigned between phases.
@@ -99,6 +116,62 @@ def main() -> int:
                    if int(g.get("kernel_nodes", 0) or 0) == sum(c for c, _ in g.get("nodes", [])))
         check(graphs and good >= max(1, int(0.6 * len(graphs))),
               f"per-graph kernel blocks sum to their declared node counts ({good}/{len(graphs)})")
+
+    # Unit level: the attribution RULE, on synthetic graphs, so both historic failure modes are reproducible
+    # without a captured artifact on disk.
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("symbolize_trace", TOOL)
+    st = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(st)
+
+    def ident(nm: str) -> tuple[str, str]:
+        return nm, "exact"
+
+    def graph(names: list[str]) -> list[tuple[int, str]]:
+        return [(1, n) for n in names]
+
+    tiny = {"n_layers": 4, "n_kda": 3, "n_mla": 1, "n_moe": 1, "n_draft": 1}
+    target = (["_mix_sink"] * 8 + ["_layer_in"] * 8 + ["_pre_mixes"] * 8
+              + ["fused_recurrent_gated_delta_rule_fwd"] * 3 + ["_causal_conv1d_update"] * 3
+              + ["_mqa_logits_paged_tiled", "_qsa_sparse_paged_gqa_splitk", "concat_and_cache_mla",
+                 "moe_align_block_size"])
+    n, _mk, nt = st.layer_passes(graph(target), ident, tiny)
+    check(n == 4, f"a 3-KDA + 1-MLA target graph resolves to 4 layer-passes, not 1: got {n}")
+
+    # The exact mistake the previous rule made: KV writes are emitted only by sparse-attention layers, so a
+    # graph whose other layers are KDA shows ONE write and read as one layer.
+    no_mhc = [x for x in target if "_mix_sink" not in x and "_layer_in" not in x and "_pre_mixes" not in x]
+    n2, _mk2, nt2 = st.layer_passes(graph(no_mhc), ident, tiny)
+    check(n2 == 3 and "LOWER BOUND" in " ".join(nt2),
+          f"without mHC the tool reports a LOWER BOUND of 3 KDA layers and says so, rather than reading "
+          f"one KV write as one layer: got {n2} / {nt2}")
+
+    bad = ["_mix_sink"] * 8 + ["_layer_in"] * 2
+    n3, _mk3, nt3 = st.layer_passes(graph(bad), ident, tiny)
+    check(n3 == 0 and "REFUSED" in " ".join(nt3),
+          f"disagreeing mHC markers refuse a divisor instead of averaging into a guess: got {n3}")
+
+    n4, _mk4, nt4 = st.layer_passes(graph(["gemm_kernel", "memcpy"]), ident, tiny)
+    check(n4 == 0 and nt4, "a graph with no per-layer marker reports no divisor and says why")
+
+    drafter = ["fused_recurrent_x", "concat_and_cache_mla", "moe_align_block_size"]
+    n5, _mk5, nt5 = st.layer_passes(graph(drafter), ident, tiny)
+    check(n5 == 1 and "INFERRED" in " ".join(nt5),
+          f"a singleton drafter graph is labelled INFERRED from num_nextn_predict_layers, never measured: "
+          f"got {n5}")
+
+    if tiny_cfg.exists():
+        s = st.model_shape(tiny_cfg)
+        check(s == tiny, f"tiny config parses into the per-step multipliers: {s}")
+    real_cfg = Path("/llm/vllm/GLM-5.3-Flash-W4A16-MTP/config.json")
+    if real_cfg.exists():
+        s = st.model_shape(real_cfg)
+        check(s == {"n_layers": 45, "n_kda": 34, "n_mla": 11, "n_moe": 42, "n_draft": 1},
+              f"served checkpoint gives the multipliers the bill multiplies by (45 layers = 34 KDA + 11 MLA, "
+              f"42 MoE, 1 drafter): got {s}")
+    else:
+        print("  NOTE  served checkpoint config is not on this box, so the per-step multipliers went "
+              "unchecked here")
 
     print()
     if fails:
