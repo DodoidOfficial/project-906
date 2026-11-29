@@ -100,6 +100,16 @@ def main() -> int:
     ap.add_argument("--drafter-passes", type=int, default=2, help="MTP draft passes per step (k=2 -> 2)")
     ap.add_argument("--ar-per-step", type=int, default=96, help="collectives per step, launched OUTSIDE the "
                     "captured graphs (the real-hidden run shows no AR node inside any target graph)")
+    ap.add_argument("--subtract-trace", default="",
+                    help="a SECOND trace dir whose graphs are this one's plus one extra layer of another "
+                         "class. Kernel NAMES are additive across layers, so per-name counts of the second "
+                         "graph minus the first give the extra layer's population without segmenting "
+                         "anything. Graphs pair by capture order (the bucket sequence is stable across "
+                         "probe runs -- the drafter's 12 graphs came out identical in every probe dir).")
+    ap.add_argument("--subtract-config", default="")
+    ap.add_argument("--inherit-share", type=float, default=75.0,
+                    help="the unbilled share inherited for classes with no one-layer graph (measured 75%% on "
+                         "KDA+MoE, 84%% on the drafter). Subtraction replaces this assumption with a count.")
     ap.add_argument("--python", default=str(REPO / ".venv" / "bin" / "python"))
     args = ap.parse_args()
 
@@ -143,6 +153,121 @@ def main() -> int:
               f"list is not in execution order, so per-CLASS counts need a one-layer model of that class "
               f"(~/vllm-native/run_class_probe.sh kda_moe). No bench run was spent to find this out.")
         return 2
+
+    def collect(trace_dir: str, cfg_path: str, expect: int = 1):
+        """Per-graph name-counters for `args.phase`, paired by capture order, plus their node totals.
+
+        `expect` is how many layer-passes the graphs in this directory must cover. Subtraction needs a
+        MATCHED pair -- a 1-layer graph and a 2-layer graph of the same class -- and requiring lp == 1 on
+        both sides (which this did) refuses the mode's own use case, because the larger graph of the pair
+        is never the 1-layer one.
+        """
+        lb: dict = {}
+        sy: dict = {}
+        gs: list = []
+        for f in sorted(Path(trace_dir).glob("trace_*.txt")):
+            l, _k, g, _m, s = st.parse_trace(f.read_text(errors="replace"))
+            lb.update(l)
+            sy.update(s)
+            gs += g
+        cg = st.model_shape(cfg_path) if cfg_path else {}
+
+        def nmo(key: str) -> str:
+            if key.startswith("module:"):
+                return sy.get(key[7:], key)
+            m = re.match(r"lib:([^+]+)\+0x([0-9a-f]+)$", key)
+            if not m:
+                return key
+            return st.resolve(lb, m.group(1), int(m.group(2), 16), tables)[0] or key
+
+        out = []
+        for g in gs:
+            if g.get("phase", "?") != args.phase:
+                continue
+            lp, _mk, _nt = st.layer_passes(g["nodes"], lambda nm: st.resolve_name(nm, {}, sy), cg)
+            if lp != expect:
+                continue
+            c: collections.Counter = collections.Counter()
+            for cnt, key in g["nodes"]:
+                c[nmo(key)] += cnt
+            out.append((lp, c))
+        return out
+
+    def price_of(counter: collections.Counter, prices: dict, med: float):
+        """(unbilled nodes, all nodes, weighted us, named nodes, worst per-name detail)."""
+        un = tot = usum = named = 0.0
+        rows = []
+        for nm, cnt in counter.items():
+            if any(b.lower() in nm.lower() for b in BILLED):
+                continue
+            op = next((o for frag, o in PRICE_BY if frag in nm), None)
+            us = prices.get(op) if op else None
+            if us is None:
+                us = med
+            else:
+                named += cnt
+            un += cnt
+            usum += cnt * us
+            rows.append((cnt, nm, op or "median(fallback)", us))
+            tot += cnt
+        return un, tot, usum, named, rows
+
+    if args.subtract_trace:
+        base = collect(args.trace_dir, args.config, 1)
+        over = collect(args.subtract_trace, args.subtract_config or args.config, 2)
+        if not base or not over:
+            print("  NOT MEASURED: subtraction needs a matched pair -- a 1-layer graph in the first dir "
+                  f"({len(base)} found) and a 2-layer graph of the SAME class in the second "
+                  f"({len(over)} found). Subtracting an MLA layer's graph from a KDA layer's graph, or "
+                  "comparing graphs of different capture buckets, measures nothing.")
+            return 2
+        if len(base) != len(over):
+            print(f"  NOT MEASURED: cannot pair captures -- {len(base)} graphs in the base, "
+                  f"{len(over)} in the subtrahend. Pairing by index across different capture counts is "
+                  f"exactly the silent bucket mismatch this guard exists to stop.")
+            return 2
+        prices, med = bench_prices(args.python)
+        print("=== per-name subtraction: the extra layer's population, no segmentation needed ===")
+        print(f"  base {args.trace_dir}\n  over {args.subtract_trace}")
+        deltas = []
+        all_neg = []
+        for (i, (_lp, b)), (_lp2, o) in zip(list(enumerate(base)), over):
+            d = collections.Counter(o)
+            for k, v in b.items():
+                d[k] -= v
+            neg = {k: v for k, v in d.items() if v < 0}
+            # Bucket mismatch shows up as NEGATIVE per-name counts: the same layer costs 85 in one graph and
+            # 87 in another, so a name can appear more often in the base than in the larger graph. The NET is
+            # robust to that; a per-name row is not, so negatives are reported, not quietly clipped.
+            all_neg += [(i, k, v) for k, v in neg.items()]
+            deltas.append(d)
+        net = collections.Counter()
+        for d in deltas:
+            net += d
+        for k in list(net):
+            net[k] /= len(deltas)
+        un, tot, usum, named, rows = price_of(net, prices, med)
+        nneg = len(all_neg)
+        worst = min((v for _i, _k, v in all_neg), default=0)
+        print(f"\n  paired graphs: {len(deltas)}; net extra layer = {sum(net.values()):.1f} nodes, "
+              f"of which {un:.1f} unbilled ({100.0 * un / max(1.0, sum(net.values())):.0f}%)")
+        print(f"  no-negative-diff guard: {nneg} negative per-name entries across all pairs, worst {worst} "
+              f"(negative counts are bucket mismatch, NOT a kernel that runs backwards)")
+        if nneg:
+            print("    " + "; ".join(f"{k.split('<')[0][:30]}{v:+d}" for _i, k, v in all_neg[:6]))
+            print("    -> trust the NET and the weighted price; do NOT quote a per-name row whose own value "
+                  "came from a name listed above.")
+        print(f"  composition-weighted: {usum / 1000.0:.3f} ms for the extra layer "
+              f"({usum / max(1.0, un):.3f} us per unbilled node), {named:.0f}/{un:.0f} named by a measured op")
+        print("  top names in the extra layer:")
+        for cnt, nm, op, us in sorted(rows, key=lambda r: -r[0])[:10]:
+            print(f"    {re.sub('<.*', '', nm)[:52]:52s} {cnt:6.1f} {op:>16s} {us:7.3f}")
+        inherit = sum(net.values()) * (args.inherit_share / 100.0)
+        print(f"\n  inherited share was {args.inherit_share:.0f}% -> {inherit:.1f} nodes/layer; measured is "
+              f"{un:.1f} ({100.0 * un / max(1.0, sum(net.values())):.0f}%). Over {args.layers_target} layers of "
+              f"this class that is {(un - inherit) * args.layers_target * (usum / max(1.0, un)) / 1000.0:+.2f} ms "
+              f"on the step -- which is the number the inheritance assumption was worth.")
+        return 0
 
     prices, med = bench_prices(args.python)
     print("=== unbilled node bill, priced by name composition ===")
