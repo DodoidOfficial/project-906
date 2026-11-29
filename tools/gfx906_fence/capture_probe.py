@@ -758,12 +758,56 @@ def main() -> int:
         print(f"[probe] llama-server health after run: {h} (must be 200)", flush=True)
         return 1
 
+    # Composition gate. `--min-nodes` asks "did ANY graph get big enough", which a drafter-only capture
+    # satisfies: in the 2026-11-29 run every captured graph held exactly one KV write and one MoE align --
+    # one layer-pass, the MTP drafter's -- while the target's graph, which on that config would carry four
+    # KV writes and two MoE aligns, was never recorded. A probe that reports PASS on that has inventoried
+    # the wrong component, and the per-layer node census built on it was 4x off. The divisor and the
+    # attribution now come from the graphs themselves, not from a flag or from "capture finished" logging.
+    composition_ok = None
+    try:
+        import glob as _glob
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location("symbolize_trace",
+                                             REPO / "tools/gfx906_fence/symbolize_trace.py")
+        _st = _ilu.module_from_spec(_spec); _spec.loader.exec_module(_st)
+        comp: dict = {}
+        for tf in sorted(_glob.glob(str(trace_glob))):
+            _libs, _k, gs, _m, symt = _st.parse_trace(open(tf, errors="replace").read())
+            for g in gs:
+                lp, _mk = _st.layer_passes(g["nodes"], lambda nm: _st.resolve_name(nm, {}, symt))
+                key = (g.get("phase", "?"), lp)
+                comp[key] = comp.get(key, 0) + 1
+        if comp:
+            print("\n[probe] captured-graph composition (layer-passes MEASURED from KV/MoE markers, not "
+                  "from --layers):", flush=True)
+            for (ph, lp), n in sorted(comp.items()):
+                print(f"    phase={ph:16s} layer_passes={lp}  graphs={n}", flush=True)
+            composition_ok = sum(n for (ph, _l), n in comp.items()
+                                 if ph == "target_capture") > 0
+            if not composition_ok:
+                print("[probe] NO captured graph is attributed to `target_capture`. This run inventoried "
+                      "the drafter's layer, not the model being served: any per-layer node figure from it "
+                      "describes the wrong component. Fix the capture (or the mark) before quoting it.",
+                      flush=True)
+    except Exception as _exc:                                    # noqa: BLE001
+        print(f"[probe] composition check did not run ({type(_exc).__name__}: {_exc}) -- reporting that "
+              "rather than assuming the served model was captured", flush=True)
+        composition_ok = None
+
     print("\n[probe] bill of materials (counts are NODES, not time):", flush=True)
     subprocess.run([str(PY), str(REPO / "tools/gfx906_fence/join_inventory.py"), trace_glob,
                     "--top", str(args.top), "--aggregate"], check=False)
     h = health()
     print(f"\n[probe] llama-server health after run: {h} (must be 200)", flush=True)
-    print("CAPTURE-PROBE: PASS" if h == 200 else
+    if composition_ok is False:
+        print("CAPTURE-PROBE: FAIL(capture) -- graphs were captured, but none of them is the served "
+              "model's decode pass. Treat every node figure above as about the drafter.", flush=True)
+        return 1
+    if composition_ok is None:
+        print("CAPTURE-PROBE: PASS(capture), composition NOT MEASURED -- do not attribute these graphs "
+              "to target or drafter without re-running the check", flush=True)
+    print("CAPTURE-PROBE: PASS" if (h == 200 and composition_ok is not False) else
           "CAPTURE-PROBE: PASS(capture) BUT llama-server health lost -- restore before anything "
           "else", flush=True)
     return 0 if h == 200 else 1

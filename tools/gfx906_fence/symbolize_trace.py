@@ -56,6 +56,32 @@ CLASS_RULES = [
 ]
 
 
+# Per-layer-pass markers. A divisor that comes from a command-line flag is an assumption, and this one was:
+# a census divided an 81-node graph by `--layers 4` and published 20 nodes/layer, when the graph holds exactly
+# one KV write and one MoE align -- one layer-pass -- and the number was 81. The model's own per-layer kernels
+# are the only honest divisor, because every layer emits them exactly once.
+LAYER_MARKERS = [
+    ("kv_write", r"concat_and_cache|concat_and_cache_mla"),      # every attention layer, exactly once
+    ("moe_align", r"align_block_size"),                          # every MoE layer (dense layers: none)
+    ("sort_topk", r"MergeSortTopK|topk_per_row|[Tt]opK.*[Ss]ort"),
+]
+
+
+def layer_passes(nodes: list, resolve) -> tuple[int, dict]:
+    """(layer-passes this graph covers, per-marker counts) from kernels that appear once per layer."""
+    counts: dict[str, int] = {}
+    for _c, name in nodes:
+        nm, _conf = resolve(name)
+        key = nm or name
+        for label, pat in LAYER_MARKERS:
+            if re.search(pat, key):
+                counts[label] = counts.get(label, 0) + _c
+    # KV write is the primary marker: it is emitted by attention, which EVERY layer has. MoE align counts only
+    # MoE layers, so on a model with dense-layer replacement it undercounts by design.
+    n = counts.get("kv_write") or counts.get("sort_topk") or counts.get("moe_align") or 0
+    return n, counts
+
+
 def resolve_name(raw: str, resolved: dict, symtbl: dict) -> tuple[str, str]:
     """(name, confidence) for a raw kernel label. Library offsets come from `resolved`,
     module handles from the trace's own hipModuleGetFunction records."""
@@ -286,6 +312,8 @@ def main() -> int:
     print(f"    -> named with confidence: {named_now} of {total_launches} launches; "
           f"still unknown: {hard}")
 
+    st_resolve = resolve_name          # the census names nodes through the same rules as the histogram
+
     # Per-class launch census, named and unresolved kept apart so a gap is visible as a gap.
     by_class: dict[str, Counter] = defaultdict(Counter)
     for name, n in hist.items():
@@ -311,12 +339,17 @@ def main() -> int:
     if graphs:
         print("\n=== per-graph class census (nodes attributed to the graph line they follow) ===")
         by_phase: dict[str, dict] = {}
+        passes_seen: dict[str, set] = {}
         for g in graphs:
             ph = g.get("phase", "?")
             acc = by_phase.setdefault(ph, {"graphs": 0, "nodes": 0, "cls": Counter(), "kern": Counter()})
             declared = int(g.get("kernel_nodes", 0) or 0)
             acc["graphs"] += 1
             acc["nodes"] += declared
+            lp, mk = layer_passes(g["nodes"], lambda nm: st_resolve(nm, resolved, symtbl))
+            g["layer_passes"] = lp
+            g["markers"] = mk
+            passes_seen.setdefault(ph, set()).add(lp)
             s = sum(c for c, _ in g["nodes"])
             if s and declared and s != declared:
                 print(f"  NOTE: a {ph} graph declares {declared} kernel nodes but its block sums to {s}")
@@ -326,11 +359,21 @@ def main() -> int:
                 acc["kern"][(nm if nm else name)] += c
         for ph, acc in sorted(by_phase.items(), key=lambda kv: -kv[1]["nodes"]):
             per_graph = acc["nodes"] / max(1, acc["graphs"])
-            print(f"\n  {ph}: {acc['graphs']} graphs, {per_graph:.0f} kernel nodes/graph "
-                  f"-> {per_graph / args.layers:.2f} per layer over {args.layers} probe layers")
+            lp_set = passes_seen.get(ph, {0})
+            lp = max(lp_set) if lp_set else 0
+            div = lp if lp else 1
+            note = (f"covers {lp} layer-pass{'es' if lp != 1 else ''} (measured from KV/MoE markers)"
+                    if lp else "NO per-layer marker found -- divisor unknown, per-layer figures withheld")
+            if lp and lp != args.layers:
+                note += f"  [FLAG SAYS --layers {args.layers}; the graph disagrees, so the graph wins]"
+            print(f"\n  {ph}: {acc['graphs']} graphs, {per_graph:.0f} kernel nodes/graph; this graph {note}")
+            if not lp:
+                print("      (per-class totals only; no honest per-layer divisor available)")
             for cls, c in acc["cls"].most_common():
-                print(f"      {cls:12s} {c / max(1, acc['graphs']):5.1f}/graph  "
-                      f"{c / max(1, acc['graphs']) / args.layers:5.2f}/layer")
+                per = c / max(1, acc["graphs"])
+                line = f"      {cls:12s} {per:5.1f}/graph"
+                line += f"  {per / div:5.2f}/layer-pass" if lp else ""
+                print(line)
             print("      top kernels: " + ", ".join(
                 f"{nm.split('<')[0][:38]}×{c}" for nm, c in acc["kern"].most_common(5)))
 

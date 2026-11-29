@@ -46,6 +46,7 @@ def main() -> int:
                         "--selftest", "--json", OUT],
                        capture_output=True, text=True, timeout=1800)
     out = r.stdout + r.stderr
+    report = out
     check(r.returncode == 0, f"resolver runs and its self-test passes (rc={r.returncode})")
     if "SELFTEST FAILED" in out:
         check(False, "resolver self-test must not fail: resolution is not identity on known symbols")
@@ -85,6 +86,13 @@ def main() -> int:
               f"all {len(mods)} module-handle nodes carry names from the trace's own records")
         graphs = d.get("graphs", [])
         check(bool(graphs), "graph records survive into the json")
+        # The divisor is the number this census exists to get right, and it was wrong by 4x once by being
+        # taken from a flag. Every graph in this trace holds exactly ONE KV write and ONE MoE align, so the
+        # tool must report 1 layer-pass and refuse to agree with --layers 4.
+        lps = {g.get("layer_passes") for g in graphs}
+        check(lps == {1}, f"layer-passes are measured from markers as 1 for every graph here: {lps}")
+        check("the graph wins" in report,
+              "the tool reports the disagreement with --layers instead of obeying the flag")
         # The per-graph kernel block must account for the graph's own declared node count. If attribution
         # slipped by one line, the census would be silently mis-assigned between phases.
         good = sum(1 for g in graphs
