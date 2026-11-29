@@ -371,6 +371,18 @@ def report(reason: str = "final", logger: Any = None) -> dict[str, Any]:
                     f"figure to compare against the wall-minus-span gap")
     logger.info(f"[host-timer]   instrument cost: empty region med "
                 f"{st['self_cost_med_us']:.2f} us (n={len(_costs)})")
+    # The served step split (VLLM_GFX906_STEP_SPLIT=1) is printed HERE, in this block, on purpose:
+    # a bubble claim (device idle between target and drafter) and a step attribution that came from
+    # two different boots are not one argument. So the two instruments are read from the same log
+    # in the same leg, and a leg that enabled one but not the other is visible as such. Enable both
+    # flags together; the split has no report path of its own.
+    try:
+        from vllm import gfx906_step_split
+
+        for _ln in gfx906_step_split.report_lines():
+            logger.info(f"[host-timer]   {_ln}")
+    except Exception as _ex:                                   # pragma: no cover
+        logger.info(f"[host-timer]   step split: NOT MEASURED ({type(_ex).__name__})")
     # Anomalies, printed always (including the good news): a silent anomaly counter is how
     # the retired gap instrument stayed believed for a window.
     bad = {k: v for k, v in st["counters"].items() if v}

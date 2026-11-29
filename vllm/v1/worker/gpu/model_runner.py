@@ -151,6 +151,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
+from vllm import gfx906_step_split  # gfx906: served step-split instrument (off unless flagged)
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
@@ -2293,6 +2294,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        # gfx906 mark 1/3: the target has sampled. Everything from here until the drafter starts is
+        # post-sample bookkeeping, drafter hidden-state prep and the hand-off between two captured
+        # graphs. Timed on the host AND by events on the stream, because the two together are the
+        # only way to tell a bubble (device idle while the host works -- worth fusing away) from
+        # pace-keeping (host slow, device busy -- worth nothing). No-op unless
+        # VLLM_GFX906_STEP_SPLIT=1, and it never blocks: samples too young are deferred.
+        gfx906_step_split.mark("sample_done")
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2391,6 +2399,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
+            # gfx906 mark 2/3: drafter starts.
+            gfx906_step_split.mark("draft_start")
             with use_workspace_lane(self._draft_workspace_lane):
                 draft_tokens = self.speculator.propose(
                     input_batch,
@@ -2408,6 +2418,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            # gfx906 mark 3/3: drafter done.
+            gfx906_step_split.mark("draft_end")
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
