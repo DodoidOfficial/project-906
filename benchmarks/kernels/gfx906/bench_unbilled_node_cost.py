@@ -57,6 +57,11 @@ OPS: dict[str, dict] = {
     "rsqrt_small":  dict(desc="rsqrt on [3,1] fp32 (RMSNorm denominator)", kernels=1),
     "silu":         dict(desc="silu on [3,512] fp16 (shared-expert width)", kernels=1),
     "clamp":        dict(desc="clamp on [3,4096] fp16 (swiglu gate bound)", kernels=1),
+    # zero_() scaffolding: the trace's own name census makes FillFunctor the fourth most common unbilled
+    # kernel (332 launches across 32 graphs), and it was the one row this bench could not price.
+    "fill_f16":     dict(desc="zero_ on [3,4096] fp16 (FillFunctor<Half> scaffolding)", kernels=1),
+    "fill_f32":     dict(desc="zero_ on [3,4,4096] fp32 (FillFunctor<float> accumulators)", kernels=1),
+    "fill_i64":     dict(desc="fill on [3] int64 (FillFunctor<long> index scaffolding)", kernels=1),
     "sigmoid_hc":   dict(desc="sigmoid on [3,4,4096] fp32 (mHC gate, hc_mult=4)", kernels=1),
     # The two composites are dependency-chained only. An "independent" form has to clone its inputs, which
     # adds kernels, and then the dep/indep ratio would be measuring the clones instead of the stalls.
@@ -105,6 +110,12 @@ def _make(kind: str, rows: int, hidden: int, hc: int, inter: int, dev, chain: st
             x = torch.randn(rows, inter, **f16); return lambda: torch.nn.functional.silu(x, inplace=True)
         if kind == "clamp":
             x = torch.randn(h, **f16); return lambda: x.clamp_(-65504.0, 65504.0)
+        if kind == "fill_f16":
+            x = torch.randn(h, **f16); return lambda: x.zero_()
+        if kind == "fill_f32":
+            x = torch.randn(rows, hc, hidden, device=dev, dtype=torch.float32); return lambda: x.zero_()
+        if kind == "fill_i64":
+            s = torch.zeros(rows, dtype=torch.int64, device=dev); return lambda: s.fill_(7)
         if kind == "sigmoid_hc":
             g = torch.randn(rows, hc, hidden, device=dev, dtype=torch.float32)
             return lambda: g.sigmoid_()
@@ -154,6 +165,15 @@ def _make(kind: str, rows: int, hidden: int, hc: int, inter: int, dev, chain: st
     if kind == "clamp":
         xs = [torch.randn(h, **f16) for _ in range(8)]; i = [0]
         return lambda: xs[i.__setitem__(0, (i[0] + 1) % 8) or i[0]].clamp_(-65504.0, 65504.0)
+    if kind == "fill_f16":
+        xs = [torch.randn(h, **f16) for _ in range(8)]; i = [0]
+        return lambda: xs[i.__setitem__(0, (i[0] + 1) % 8) or i[0]].zero_()
+    if kind == "fill_f32":
+        xs = [torch.randn(rows, hc, hidden, device=dev, dtype=torch.float32) for _ in range(4)]; i = [0]
+        return lambda: xs[i.__setitem__(0, (i[0] + 1) % 4) or i[0]].zero_()
+    if kind == "fill_i64":
+        ss = [torch.zeros(rows, dtype=torch.int64, device=dev) for _ in range(8)]; i = [0]
+        return lambda: ss[i.__setitem__(0, (i[0] + 1) % 8) or i[0]].fill_(7)
     if kind == "sigmoid_hc":
         gs = [torch.randn(rows, hc, hidden, device=dev, dtype=torch.float32) for _ in range(4)]; i = [0]
         return lambda: gs[i.__setitem__(0, (i[0] + 1) % 4) or i[0]].sigmoid_()

@@ -42,7 +42,12 @@ def main() -> int:
         print("SKIP: nm not installed")
         return 0
 
-    tiny_cfg = TRACE.parent.parent / "tiny" / "config.json"
+    # The config must be the one that PRODUCED the trace. The probe regenerates `tiny/config.json` in place
+    # whenever the requested dims differ, so a later --real-hidden run silently rewrites the provenance of an
+    # older artifact; the fixture is a copy pinned alongside the trace it explains.
+    tiny_cfg = REPO / "tests" / "fixtures" / "tiny_config_trace_925988.json"
+    if not tiny_cfg.exists():
+        tiny_cfg = TRACE.parent.parent / "tiny" / "config.json"
     cmd = [sys.executable, str(TOOL), str(TRACE), "--layers", "4", "--top", "0",
            "--selftest", "--json", OUT]
     if tiny_cfg.exists():
