@@ -14,6 +14,24 @@
 # run this" re-run it as a script. Classification is by OUTPUT CONTENT, never by exit
 # status -- a gate that exits 0 having measured nothing is not a pass.
 #
+# THE FAST PATH, USE IT. A full sweep costs minutes and is the wrong tool while you are fixing one
+# gate. Pass file names (or basenames) to run a subset:
+#
+#   tools/gfx906_fence/run_gates.sh tests/gfx906_window_spec.py   # one gate, seconds
+#   tools/gfx906_fence/run_gates.sh --cached                      # full sweep, skipping gates that last
+#                                                                 # PASSED on this exact code
+#   tools/gfx906_fence/run_gates.sh --list                        # what a sweep would cover
+#
+# `--cached` skips a gate only when the repository's CODE fingerprint is byte-identical to the one it
+# passed on: HEAD sha, plus the content of every modified or untracked non-doc file, plus the runtime
+# env script. Editing prose therefore costs nothing, and editing any code invalidates every skip -- the
+# cache never claims to know which gate a given file affects, because getting that guess wrong is how a
+# suite starts lying. It caches PASS only: a failure or a NOT MEASURED is always re-run. Use `--force`
+# after changing anything outside the tree (a venv, ROCM_PATH, an env default).
+#
+# Measured reason this exists: the sweep became the turn-closing ritual and then got re-run every time a
+# gate went red, which is the "one more boot to check" mistake moved to a smaller clock.
+#
 # Never run here, and listed rather than silently skipped:
 #   gfx906_custom_ar_pull.py  -- mp.spawn across all 8 GPUs. It steals the resident
 #                               llama-server (which is tensor-split across every
@@ -22,10 +40,34 @@
 #   gfx906_pcie_bw.py          -- saturates DMA links; needs a quiet box and a bound.
 set -uo pipefail
 
+# Wall clock starts BEFORE the environment probes, because those are minutes of real cost on a cold
+# shell and a runner that reports "wall: 0s" for a six-second run teaches its reader to distrust it.
+START_NS=$(date +%s%N)
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+
 REPO=${REPO:-/home/user/vllm-gfx906-mobydick}
-PY="$REPO/.venv/bin/python"
+# GATE_PY runs the gates with a specific interpreter. It exists for the runner's own gate
+# (tests/gfx906_gate_runner.py), which builds a throwaway repo to test the runner against -- and
+# a symlinked .venv/bin/python there is useless, because a venv resolves its site-packages from
+# the directory its interpreter sits in, so the fake repo gets "torch does not import" and every
+# verdict in the run means nothing.
+PY="${GATE_PY:-$REPO/.venv/bin/python}"
 PER_GATE_TIMEOUT=${PER_GATE_TIMEOUT:-420}
 EXCLUDE="gfx906_custom_ar_pull.py gfx906_pcie_bw.py"
+
+USE_CACHE=0; FORCE=0; LIST_ONLY=0; PARALLEL=0; ONE_MODE=0; SUBSET=()
+for a in "$@"; do
+  case "$a" in
+    --cached) USE_CACHE=1 ;;
+    --force)  FORCE=1; USE_CACHE=0 ;;
+    --list)   LIST_ONLY=1 ;;
+    --parallel) PARALLEL_NEXT=1 ;;
+    --one)    ONE_MODE=1 ;;
+    *) if [ "${PARALLEL_NEXT:-0}" = 1 ]; then PARALLEL="$a"; PARALLEL_NEXT=0;
+         else SUBSET+=("$a"); fi ;;
+  esac
+done
+set -- ${SUBSET[@]+"${SUBSET[@]}"}
 
 cd "$REPO" || { echo "no repo at $REPO"; exit 2; }
 [ -x "$PY" ] || { echo "no venv at $PY (source ~/vllm-native-env.sh elsewhere)"; exit 2; }
@@ -39,18 +81,90 @@ cd "$REPO" || { echo "no repo at $REPO"; exit 2; }
 # STILL fails report NOT MEASURED and refuse to produce verdicts, because an
 # environment error is not a code result and a red gate nobody can act on is worse
 # than no gate.
-if ! "$PY" -c "import torch" >/dev/null 2>&1; then
+if [ "$ONE_MODE" = 1 ]; then
+  # A child of a parallel dispatch: the parent already proved the environment, and paying the
+  # `import torch` probe per child would make parallelism slower than the serial sweep it replaces.
+  [ -f "$HOME/vllm-native-env.sh" ] && . "$HOME/vllm-native-env.sh"
+elif ! "$PY" -c "import torch" >/dev/null 2>&1; then
   [ -f "$HOME/vllm-native-env.sh" ] && . "$HOME/vllm-native-env.sh"
 fi
-if ! "$PY" -c "import torch" >/dev/null 2>&1; then
+if [ "$ONE_MODE" = 0 ] && ! "$PY" -c "import torch" >/dev/null 2>&1; then
   echo "NOT MEASURED: torch does not import here, so no gate result below would mean anything." >&2
   "$PY" -c "import torch" 2>&1 | tail -3 >&2
   echo "Fix the environment (source ~/vllm-native-env.sh) and re-run. Nothing here is a code result." >&2
   exit 3
 fi
 
-pass=0; fail=0; notrun=0
-: > /tmp/run_gates.fails
+pass=0; fail=0; notrun=0; cached=0; NOTRUN_NAMES=""
+FAILF=${GATE_FAIL_FILE:-/tmp/run_gates.fails}
+TIMES=${GATE_TIMES_FILE:-/tmp/run_gates.times}
+: > "$FAILF"
+: > "$TIMES"
+: > /tmp/run_gates.times
+
+# --- code fingerprint and cached skips -------------------------------------------------------------
+# The fingerprint deliberately knows NOTHING about which gate depends on which file. It answers one
+# question -- has any code changed since this gate last passed -- and any code change invalidates every
+# entry. Prose (.md/.txt) is excluded because it cannot change what a gate measures; the runtime env
+# script is included because it decides whether `import torch` works at all.
+CACHE=${GATES_CACHE:-$REPO/.git/gfx906-gates-cache.json}
+FP=unknown
+if [ -d "$REPO/.git" ]; then
+  FP=$("$PY" - <<'PY'
+import hashlib, os, subprocess
+h = hashlib.sha256()
+def run(*a):
+    try:
+        return subprocess.run(a, capture_output=True, text=True, cwd=os.getcwd()).stdout
+    except Exception:
+        return ""
+h.update(run("git", "rev-parse", "HEAD").encode())
+for line in sorted(run("git", "status", "--porcelain", "-uall").splitlines()):
+    p = line[3:].strip().strip('"')
+    if " -> " in p:
+        p = p.split(" -> ")[-1]
+    if p.endswith((".md", ".txt")):
+        continue
+    h.update(p.encode())
+    try:
+        with open(p, "rb") as f:
+            h.update(f.read())
+    except OSError:
+        h.update(b"<gone>")
+envsh = os.path.expanduser("~/vllm-native-env.sh")
+try:
+    h.update(open(envsh, "rb").read())
+except OSError:
+    h.update(b"<no-env-script>")
+print(h.hexdigest()[:16])
+PY
+) || FP=unknown
+fi
+
+cache() {   # cache get <gate> | cache put <gate>
+  # `get` needs an existing cache; `put` must be able to create one. Requiring the file for both meant
+  # the cache was never written, so --cached silently skipped nothing while the summary stayed tidy.
+  [ "$1" = put ] || [ -f "$CACHE" ] || return 0
+  "$PY" - "$CACHE" "$1" "$2" "$FP" <<'PY' 2>/dev/null
+import json, os, sys
+path, cmd, gate, fp = sys.argv[1:5]
+d = {}
+if os.path.exists(path):
+    try:
+        d = json.loads(open(path).read())
+    except Exception:
+        d = {}
+if cmd == "get":
+    e = d.get(gate)
+    print("PASS" if (e and e.get("fp") == fp and e.get("verdict") == "PASS") else "")
+elif cmd == "put":
+    d[gate] = {"fp": fp, "verdict": "PASS"}
+    try:
+        open(path, "w").write(json.dumps(d, indent=0, sort_keys=True))
+    except OSError:
+        pass
+PY
+}
 
 if [ "$#" -gt 0 ]; then
   # Named subset, so a red gate can be re-read without paying for the whole suite.
@@ -58,8 +172,79 @@ if [ "$#" -gt 0 ]; then
 else
   FILES=$(ls tests/gfx906_*.py tests/test_gfx906_*.py 2>/dev/null | sort)
 fi
+if [ "$ONE_MODE" = 1 ]; then
+  if [ "${#SUBSET[@]}" -ne 1 ]; then echo "--one needs exactly one gate file" >&2; exit 2; fi
+  b=$(basename "${SUBSET[0]}"); [ -f "tests/$b" ] || { echo "no tests/$b" >&2; exit 2; }
+  FILES="tests/$b"
+  # A child never touches the shared /tmp paths: it writes only inside its own result directory.
+  RES_DIR=${GATE_RES_DIR:?child mode needs GATE_RES_DIR from the parent}
+  FAILF="$RES_DIR/$b.fail"
+  TIMES="$RES_DIR/$b.times"
+  : > "$FAILF"
+else
+if [ "$LIST_ONLY" = 1 ]; then
+  echo "a full sweep would run:"; echo "$FILES" | sed 's/^/  /'
+  echo "code fingerprint: $FP"
+  exit 0
+fi
+
+fi
+
+SWEEP_T0=$START_NS
+if [ "$ONE_MODE" = 0 ] && [ "${PARALLEL:-0}" -gt 0 ] 2>/dev/null; then
+  # PARALLEL dispatch. Children are this same script in --one mode: they skip the environment probe and
+  # write ONE result file and ONE failure file each. Nothing shared, because N children interleaving
+  # stdout is unreadable and N children writing one cache JSON corrupts it. The parent aggregates in
+  # stable file order, so the report reads identically to a serial sweep -- that equivalence is the
+  # acceptance test for this mode, and it is checked by tests/gfx906_gate_runner.py.
+  # mktemp, not a fixed /tmp/run_gates.d. A fixed path is a live hazard: tests/gfx906_gate_runner.py is
+  # a gate that RUNS this script, inherits GATE_RES_DIR through xargs, and would `rm -rf` the OUTER
+  # sweep's result directory mid-run -- which is exactly how 18 gates came back "no result file" while
+  # every verdict still printed, tidy as you please.
+  RES_DIR=$(mktemp -d "${TMPDIR:-/tmp}/run_gates.XXXXXX")
+  DISP=""
+  for f in $FILES; do
+    base=$(basename "$f")
+    case " $EXCLUDE " in *" $base "*)
+        printf '%-42s %s\n' "$base" "EXCLUDED (needs a quiet box / all 8 GPUs -- run by hand)"
+        notrun=$((notrun + 1)); continue ;;
+    esac
+    if [ "$USE_CACHE" = 1 ] && [ "$FORCE" = 0 ] && [ "$FP" != unknown ] \
+       && [ "$(cache get "$base")" = "PASS" ]; then
+      printf '%-42s %s\n' "$base" "SKIP (cached PASS; code fingerprint unchanged)"
+      cached=$((cached + 1)); continue
+    fi
+    DISP="$DISP $f"
+  done
+  # shellcheck disable=SC2086
+  printf '%s\n' $DISP | xargs -P "$PARALLEL" -I{} \
+    env GATE_RES_DIR="$RES_DIR" GATE_TIMES_FILE="$TIMES" bash "$SELF" --one {}
+  for f in $DISP; do
+    base=$(basename "$f"); res="$RES_DIR/$base.res"
+    if [ ! -f "$res" ]; then
+      printf '%-42s %s\n' "$base" "NOT MEASURED (parallel child wrote no result file)"
+      notrun=$((notrun + 1)); NOTRUN_NAMES="$NOTRUN_NAMES $base"; continue
+    fi
+    IFS='|' read -r b2 verdict how n secs < "$res"
+    printf '%-42s %-14s %s %s\n' "$b2" "$verdict" "($how)" "$n"
+    printf '%s %s\n' "$secs" "$b2" >> "$TIMES"
+    case "$verdict" in
+      PASS) pass=$((pass + 1)); cache put "$b2" ;;
+      FAIL*) fail=$((fail + 1)); [ -s "$RES_DIR/$base.fail" ] && cat "$RES_DIR/$base.fail" >> "$FAILF" ;;
+      *) notrun=$((notrun + 1)); NOTRUN_NAMES="$NOTRUN_NAMES $base"
+         [ -s "$RES_DIR/$base.fail" ] && cat "$RES_DIR/$base.fail" >> "$FAILF" ;;
+    esac
+  done
+else
 for f in $FILES; do
   base=$(basename "$f")
+  if [ "$USE_CACHE" = 1 ] && [ "$FORCE" = 0 ] && [ "$FP" != unknown ] \
+     && [ "$(cache get "$base")" = "PASS" ]; then
+    printf '%-42s %s\n' "$base" "SKIP (cached PASS; code fingerprint unchanged)"
+    cached=$((cached + 1))
+    continue
+  fi
+  T0=$(date +%s%N)
   case " $EXCLUDE " in *" $base "*)
       printf '%-42s %s\n' "$base" "EXCLUDED (needs a quiet box / all 8 GPUs -- run by hand)"
       notrun=$((notrun + 1)); continue ;;
@@ -77,11 +262,12 @@ for f in $FILES; do
     if printf '%s' "$out" | grep -qiE "GATE: PASS|ALL CHECKS PASSED|ALL PASS\$|: PASS\$"; then
       verdict=PASS; pass=$((pass + 1))
     elif printf '%s' "$out" | grep -qiE "GATE: FAIL|FAIL \(|Traceback|Error"; then
-      verdict=FAIL; fail=$((fail + 1)); printf '%s\n---\n' "$out" >> /tmp/run_gates.fails
+      verdict=FAIL; fail=$((fail + 1)); printf '%s\n---\n' "$out" >> "$FAILF"
     else
       # Ran, produced no recognisable verdict: that is NOT MEASURED, not a pass.
       verdict="NOT MEASURED (no verdict line)"; notrun=$((notrun + 1))
-      printf '%s\n---\n' "$out" >> /tmp/run_gates.fails
+      NOTRUN_NAMES="$NOTRUN_NAMES $base"
+      printf '%s\n---\n' "$out" >> "$FAILF"
     fi
   else
     how=pytest
@@ -90,12 +276,13 @@ for f in $FILES; do
     # says nothing. The old pattern matched the word "error" anywhere in the file's own
     # text, which is how a green gate got reported as not-measured.
     if printf '%s' "$out" | grep -qE "[0-9]+ (failed|error)"; then
-      verdict=FAIL; fail=$((fail + 1)); printf '%s\n---\n' "$out" >> /tmp/run_gates.fails
+      verdict=FAIL; fail=$((fail + 1)); printf '%s\n---\n' "$out" >> "$FAILF"
     elif printf '%s' "$out" | grep -qE "[0-9]+ passed"; then
       verdict=PASS; pass=$((pass + 1))
     else
       verdict="NOT MEASURED (rc=$rc, no summary)"; notrun=$((notrun + 1))
-      printf '%s\n---\n' "$out" >> /tmp/run_gates.fails
+      NOTRUN_NAMES="$NOTRUN_NAMES $base"
+      printf '%s\n---\n' "$out" >> "$FAILF"
     fi
   fi
   n=$(printf '%s' "$out" | grep -oE "[0-9]+ passed" | tail -1)
@@ -123,21 +310,51 @@ for f in $FILES; do
     verdict="FAIL (declared $declared tests, ran $ran)"
     fail=$((fail + 1))
     printf 'declared=%s ran=%s file=%s\n---\n%s\n' "$declared" "$ran" "$f" "$out" \
-      >> /tmp/run_gates.fails
+      >> "$FAILF"
   fi
-  printf '%-42s %-14s %s %s\n' "$base" "$verdict" "($how)" "${n:-}"
+  # A child of a parallel dispatch keeps its verdict to its result file: printing here too would put
+  # every gate on the log twice, and a log with duplicates cannot be diffed against a serial sweep.
+  [ "$ONE_MODE" = 1 ] || printf '%-42s %-14s %s %s\n' "$base" "$verdict" "($how)" "${n:-}"
+  NOW_NS=$(date +%s%N)
+  SECS=$(awk -v a="$T0" -v b="$NOW_NS" 'BEGIN{printf "%.1f", (b-a)/1e9}')
+  [ "$ONE_MODE" = 1 ] || printf '%s %s\n' "$SECS" "$base" >> "$TIMES"
+  if [ $((NOW_NS - T0)) -ge 30000000000 ]; then
+    printf '    ^ %ss -- slow; name this file to re-run just this one\n' "$SECS"
+  fi
+  if [ "$verdict" = PASS ] && [ "$ONE_MODE" = 0 ]; then cache put "$base"; fi
+  if [ "$ONE_MODE" = 1 ]; then
+    # One line per gate for the parent to aggregate: interleaved stdout from N children is unreadable
+    # and a concurrent JSON cache write is a corrupt cache, so children only write their own file.
+    printf '%s|%s|%s|%s|%s\n' "$base" "$verdict" "$how" "${n:-}" "$SECS" \
+      > "$RES_DIR/$base.res"
+    exit 0
+  fi
 done
+fi
 
+WALL=$(awk -v a="$START_NS" -v b="$(date +%s%N)" 'BEGIN{printf "%.0f", (b-a)/1e9}')
+PROBE_NOTE=" (includes the environment probes)"
 echo
-echo "gates: $pass pass, $fail fail, $notrun not-measured/excluded"
+echo "gates: $pass pass, $fail fail, $notrun not-measured/excluded, $cached cached-skip"
+echo "wall: ${WALL}s${PROBE_NOTE}   code fingerprint: $FP"
+if [ -s "$TIMES" ]; then
+  echo "slowest: $(sort -rn "$TIMES" | head -3 | awk '{printf "%s=%ss ", $2, $1}')"
+fi
+if [ "$cached" -gt 0 ]; then
+  echo "Skips are valid for CODE at this fingerprint only. Anything outside the tree (a venv,"
+  echo "ROCM_PATH, an env default) needs --force."
+fi
 if [ "$fail" -gt 0 ]; then
   echo "FAILURES captured in /tmp/run_gates.fails -- read them; a red gate is a finding,"
   echo "not something to re-run until it goes green."
   exit 1
 fi
 if [ "$notrun" -gt 0 ]; then
+  # Named, always. "3 not-measured/excluded" reads like the two known GPU-heavy exclusions and that is
+  # exactly how a gate that never reports a verdict survives two sweeps unnoticed.
+  [ -n "$NOTRUN_NAMES" ] && echo "no verdict from:$(printf '%s' "$NOTRUN_NAMES" | tr ' ' '\n' | grep -v '^$' | tr '\n' ' ')"
   echo "Some gates produced no verdict. That is a hole in the evidence, not a pass:"
-  echo "see /tmp/run_gates.fails."
+  echo "see $FAILF."
   exit 0
 fi
 exit 0

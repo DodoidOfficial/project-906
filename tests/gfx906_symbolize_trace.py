@@ -94,11 +94,14 @@ def main() -> int:
 
     print()
     if fails:
-        print(f"FAIL ({len(fails)})")
+        # The runner classifies a SCRIPT gate by its verdict line. "FAIL (n)" is not in its vocabulary,
+        # and neither is my old "PASS: ..." -- so this gate sat at NOT MEASURED through two full sweeps
+        # while the summary line ("3 not-measured/excluded", with 2 real exclusions) looked innocent.
+        print(f"GATE: FAIL ({len(fails)} checks)")
         for f in fails:
             print(f"  - {f}")
         return 1
-    print("PASS: node census is named, confidence-checked, and attributed to the graph that declared it")
+    print("GATE: PASS - node census named, confidence-checked, attributed to the declaring graph")
     return 0
 
 
