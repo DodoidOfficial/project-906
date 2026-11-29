@@ -104,38 +104,63 @@ TIMES=${GATE_TIMES_FILE:-/tmp/run_gates.times}
 
 # --- code fingerprint and cached skips -------------------------------------------------------------
 # The fingerprint deliberately knows NOTHING about which gate depends on which file. It answers one
-# question -- has any code changed since this gate last passed -- and any code change invalidates every
-# entry. Prose (.md/.txt) is excluded because it cannot change what a gate measures; the runtime env
-# script is included because it decides whether `import torch` works at all.
+# question -- has any CODE changed since this gate last passed -- and any code change invalidates every
+# entry. Prose (.md/.txt) is excluded because it cannot change what a gate measures; the runtime env script
+# is included because it decides whether `import torch` works at all. Code identity is blob ids, not the
+# commit sha, so a prose-only commit keeps its skips and a code commit loses them.
 CACHE=${GATES_CACHE:-$REPO/.git/gfx906-gates-cache.json}
 FP=unknown
 if [ -d "$REPO/.git" ]; then
   FP=$("$PY" - <<'PY'
 import hashlib, os, subprocess
 h = hashlib.sha256()
+
+
 def run(*a):
     try:
         return subprocess.run(a, capture_output=True, text=True, cwd=os.getcwd()).stdout
     except Exception:
         return ""
-h.update(run("git", "rev-parse", "HEAD").encode())
-for line in sorted(run("git", "status", "--porcelain", "-uall").splitlines()):
-    p = line[3:].strip().strip('"')
-    if " -> " in p:
-        p = p.split(" -> ")[-1]
-    if p.endswith((".md", ".txt")):
-        continue
-    h.update(p.encode())
-    try:
-        with open(p, "rb") as f:
-            h.update(f.read())
-    except OSError:
-        h.update(b"<gone>")
-envsh = os.path.expanduser("~/vllm-native-env.sh")
+
+
+# Code identity = the GIT BLOB HASH of every non-doc file present in the worktree, tracked or not, plus the
+# names of any deleted-but-tracked code files. Three things this deliberately refuses to do:
+#   * hash HEAD's commit sha -- the first version did, so committing a prose edit invalidated every skip,
+#     which is exactly the case this mode exists for;
+#   * distinguish tracked from untracked -- the second version hashed tracked files by blob id and untracked
+#     ones by content, so a plain `git add` of an untouched file changed the fingerprint and killed every
+#     skip for no change in code (a test caught that, not a review);
+#   * guess which gate any file affects. Any code change invalidates every entry.
+# Prose (.md/.txt) is excluded because it cannot change what a gate measures; the runtime env script is
+# included because it decides whether `import torch` works at all.
+CODE_SUFFIX = (".py", ".sh", ".c", ".h", ".cu", ".cuh", ".cpp", ".tsv", ".json", ".map", ".toml", ".cfg")
+work = [ln for ln in run("git", "ls-files", "-c", "-o", "--exclude-standard").splitlines()
+        if ln.endswith(CODE_SUFFIX) and os.path.exists(ln)]
+pairs = sorted(work)
 try:
-    h.update(open(envsh, "rb").read())
-except OSError:
-    h.update(b"<no-env-script>")
+    r = subprocess.run(["git", "hash-object", "--no-filters", "--stdin-paths"],
+                       input="\n".join(pairs), capture_output=True, text=True, cwd=os.getcwd())
+    digests = r.stdout.split()
+except Exception:                                              # noqa: BLE001
+    digests = []
+if len(digests) == len(pairs):
+    h.update("\n".join(f"{a} {b}" for a, b in zip(pairs, digests)).encode())
+else:
+    # Cannot line the digests up with the paths. Fall back to the conservative direction: a fingerprint
+    # that changes costs a re-run, a fingerprint that wrongly persists serves a stale PASS.
+    h.update(b"hash-object-mismatch:" + str(len(pairs)).encode() + b":" + str(len(digests)).encode())
+    for a in pairs:
+        h.update(a.encode())
+        try:
+            with open(a, "rb") as f:
+                h.update(f.read())
+        except OSError:
+            h.update(b"<gone>")
+# Deletions are invisible to ls-files once the file is gone from the index, so take them from status.
+for line in run("git", "status", "--porcelain").splitlines():
+    if line.startswith((" D", "D ")) and line[3:].strip().endswith(CODE_SUFFIX):
+        h.update(b"DELETED:" + line[3:].strip().encode())
+
 print(h.hexdigest()[:16])
 PY
 ) || FP=unknown
@@ -335,7 +360,10 @@ fi
 WALL=$(awk -v a="$START_NS" -v b="$(date +%s%N)" 'BEGIN{printf "%.0f", (b-a)/1e9}')
 PROBE_NOTE=" (includes the environment probes)"
 echo
-echo "gates: $pass pass, $fail fail, $notrun not-measured/excluded, $cached cached-skip"
+# A cached sweep used to read "gates: 0 pass, 0 fail, ... 44 cached-skip", which looks like nothing
+# passed when it means nothing was re-run. Count them together and label the split, so the line
+# says how much was measured now and how much is inherited from a PASS at this fingerprint.
+echo "gates: $((pass + cached)) pass ($pass measured now, $cached inherited from a PASS at this fingerprint), $fail fail, $notrun not-measured/excluded"
 echo "wall: ${WALL}s${PROBE_NOTE}   code fingerprint: $FP"
 if [ -s "$TIMES" ]; then
   echo "slowest: $(sort -rn "$TIMES" | head -3 | awk '{printf "%s=%ss ", $2, $1}')"

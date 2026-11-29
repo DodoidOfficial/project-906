@@ -85,10 +85,13 @@ def run_runner(repo: Path, *args: str, cache: Path, resdir: Path | None = None) 
         if m:
             verdicts[m.group(1)] = m.group(2).strip()
     summary = {"rc": r.returncode, "verdicts": verdicts, "out": out}
-    s = re.search(r"gates: (\d+) pass, (\d+) fail, (\d+) not-measured/excluded, (\d+) cached-skip", out)
-    if s:
-        summary.update(pass_=int(s.group(1)), fail=int(s.group(2)),
-                       notrun=int(s.group(3)), cached=int(s.group(4)))
+    m = re.search(r"gates: (\d+) pass \((\d+) measured now, (\d+) inherited[^)]*\), "
+                  r"(\d+) fail, (\d+) not-measured/excluded", out)
+    if m:
+        summary.update(pass_=int(m.group(2)), fail=int(m.group(4)),
+                       notrun=int(m.group(5)), cached=int(m.group(3)))
+        check(int(m.group(1)) == int(m.group(2)) + int(m.group(3)),
+              "the summary's pass total equals measured-now plus inherited, never one or the other")
     return summary
 
 
@@ -175,6 +178,27 @@ def main() -> int:
         prose = run_runner(repo, "--cached", "--parallel", "4", cache=cache)
         check(prose.get("cached") == 2,
               f"editing prose keeps the skips: cached={prose.get('cached')}")
+
+        # COMMIT-level behaviour, which is the whole point of the mode and was broken in the first version:
+        # the fingerprint hashed HEAD, so committing a prose edit invalidated every skip -- the case the mode
+        # exists for. Code identity must be blob ids, so a prose commit keeps its skips and a code commit
+        # loses them.
+        def commit(msg: str) -> None:
+            subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+            subprocess.run(["git", "-c", "user.email=g@g", "-c", "user.name=g", "commit", "-q",
+                            "-m", msg], cwd=repo, check=True)
+
+        (repo / "committed_note.md").write_text("# a prose commit\n")
+        commit("docs: prose only")
+        after_prose = run_runner(repo, "--cached", "--parallel", "4", cache=cache)
+        check(after_prose.get("cached") == 2,
+              f"a PROSE commit keeps the skips (HEAD is not the fingerprint): cached={after_prose.get('cached')}")
+
+        (repo / "module_code.py").write_text("ANSWER = 42\n")
+        commit("feat: a code change")
+        after_code = run_runner(repo, "--cached", "--parallel", "4", cache=cache)
+        check(after_code.get("cached") == 0,
+              f"a CODE commit invalidates every skip: cached={after_code.get('cached')}")
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
