@@ -256,7 +256,10 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
 
         # Paged kv_c as [num_blocks, block_size, 1, D] (MQA: one shared kv head).
         kv_paged = kv_c_and_k_pe_cache[..., :D].unsqueeze(2)
-        logical_indices = self.topk_indices_buffer[:Sq].to(torch.int32)
+        num_decode = attn_metadata.num_decode_tokens
+        logical_indices = self.topk_indices_buffer[
+            num_decode : num_decode + Sq
+        ].to(torch.int32)
 
         sdpa_o = qsa_sparse_paged_attention(
             ql_nope,
@@ -264,7 +267,7 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
             kv_paged,
             logical_indices,
             attn_metadata.block_table,
-            attn_metadata.req_id_per_token,
+            attn_metadata.req_id_per_token[num_decode : num_decode + Sq],
         )  # [Sq, N, D]
         attn_out = torch.einsum("snl,lnv->snv", sdpa_o, W_UV)  # [Sq, N, v_head_dim]
         output.copy_(attn_out.flatten(start_dim=-2))

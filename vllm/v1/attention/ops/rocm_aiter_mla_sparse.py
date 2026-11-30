@@ -988,6 +988,7 @@ def _mqa_logits_paged_tiled_kernel(
     D: tl.constexpr,
     BLOCK_NN: tl.constexpr,   # next_n rounded up to a power of 2
     BLOCK_MH: tl.constexpr,   # (next_n * H) rounded up to a power of 2
+    PRESHUFFLE: tl.constexpr,
 ):
     """logits[m, n] = sum_h w[m, h] * relu(dot(q[m, h], k[n]) * scale[n]), paged.
 
@@ -1027,8 +1028,16 @@ def _mqa_logits_paged_tiled_kernel(
     # then the 4-byte scale per token in the tail. Striding by BLOCK_SIZE*D -- the
     # value array alone -- walks off into the wrong page from tile 1 on.
     page_elems: tl.constexpr = BLOCK_SIZE * (D + 4)
-    kt = tl.load(kv_ptr + page * page_elems + tok[None, :] * D
-                 + offs_d[:, None]).to(tl.float16)
+    if PRESHUFFLE:
+        k_off = (
+            (tok[None, :] // 16) * (16 * D)
+            + (offs_d[:, None] // 16) * (16 * 16)
+            + (tok[None, :] % 16) * 16
+            + (offs_d[:, None] % 16)
+        )
+    else:
+        k_off = tok[None, :] * D + offs_d[:, None]
+    kt = tl.load(kv_ptr + page * page_elems + k_off).to(tl.float16)
     sc = tl.load(ks_ptr + page * (page_elems // 4) + scale_base + tok)
 
     mh = tl.arange(0, BLOCK_MH)
@@ -1064,6 +1073,7 @@ def fp8_paged_mqa_logits_tiled(
     context_lens: torch.Tensor,
     block_tables: torch.Tensor,
     max_model_len: int,
+    preshuffle: bool | None = None,
 ) -> torch.Tensor:
     """Paged sibling of `fp8_mqa_logits_tiled`, for the indexer's score scan.
 
@@ -1114,6 +1124,7 @@ def fp8_paged_mqa_logits_tiled(
 
     block_mh = triton.next_power_of_2(max(next_n * heads, 16))
     block_nn = triton.next_power_of_2(next_n)
+    use_preshuffle = (block_size > 1) if preshuffle is None else bool(preshuffle)
     grid = (batch, cdiv(max_model_len, block_size))
     _mqa_logits_paged_tiled_kernel[grid](
         q, kv_val, kv_scale, block_tables, weights, ctx, out,
@@ -1127,6 +1138,7 @@ def fp8_paged_mqa_logits_tiled(
         D=dim,
         BLOCK_NN=block_nn,
         BLOCK_MH=block_mh,
+        PRESHUFFLE=use_preshuffle,
     )
     return out
 
