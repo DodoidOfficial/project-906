@@ -33,15 +33,15 @@ os.environ.pop("VLLM_CUSTOM_ALLREDUCE_ALGO", None)
 os.environ["VLLM_GFX906_CUSTOM_AR"] = "1"
 car = reload_car()
 got = car.apply_gfx906_pull_default(True)
-check(got == "2stage_pull", f"unset algo must default to the shipping kernel, got {got!r}")
-check(os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] == "2stage_pull",
+check(got == "2stage_pull_fused", f"unset algo must default to the shipping kernel, got {got!r}")
+check(os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] == "2stage_pull_fused",
       "and it must actually land in the environment: the C++ side reads it per call")
 check(car.gfx906_pull_ar_selected(),
       "after defaulting, the pull path must be selected -- otherwise the default was "
       "written down and then ignored")
 
 # ---- 2. an explicit choice is never overwritten ----
-for want in ("1stage_pull", "1stage", "2stage", "2stage_pull"):
+for want in ("1stage_pull", "1stage", "2stage", "2stage_pull", "2stage_pull_fused"):
     os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = want
     car = reload_car()
     check(car.apply_gfx906_pull_default(True) is None,
@@ -150,7 +150,7 @@ if "gfx906" in _gcn:
           "with NO env set, a gfx906 box must get the custom path: the default is inert "
           "if anything resolves the algo after this call, and the run then silently "
           "disables custom all-reduce")
-    check(os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO") == "2stage_pull",
+    check(os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO") == "2stage_pull_fused",
           "and the call that grants the path is the call that names the kernel")
     # The generic kernels must stay unreachable even with the flag defaulted on.
     os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = "1stage"

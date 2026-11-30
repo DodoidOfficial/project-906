@@ -124,7 +124,7 @@ PULL_MAX_PAYLOAD_BYTES = 32 * 1024
 PULL_2SHOT_MAX_PAYLOAD_BYTES = 128 * 1024
 
 # Mirror of the C++ branch: which pull kernel the env selects.
-PULL_2SHOT_ALGOS = ("2stage_pull",)
+PULL_2SHOT_ALGOS = ("2stage_pull", "2stage_pull_fused")
 # ---------------------------------------------------------------------------
 # The two-shot ceiling as an arm, not a constant.
 #
@@ -181,10 +181,10 @@ def gfx906_2shot_ceiling_bytes() -> int:
 # docs/gfx906/FINDINGS-pcie-fence-gate.md. 1stage_pull reads every peer's full
 # payload; 2stage_pull reduces each rank's own chunk and then gathers, trading one
 # extra launch for (W-1)/W of the payload per phase instead of (W-1).
-PULL_ALGOS = ("1stage_pull", "pull", "2stage_pull")
+PULL_ALGOS = ("1stage_pull", "pull", "2stage_pull", "2stage_pull_fused")
 
 
-DEFAULT_PULL_ALGO = "2stage_pull"
+DEFAULT_PULL_ALGO = "2stage_pull_fused"
 
 
 def apply_gfx906_pull_default(enabled: bool) -> str | None:

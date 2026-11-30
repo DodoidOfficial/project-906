@@ -489,7 +489,7 @@ def main() -> int:
     ap.add_argument("--skew-every", type=int, default=64,
                     help="rank 0 falls behind every N iterations (0 disables)")
     ap.add_argument("--algo", default="2stage_pull",
-                    choices=("1stage_pull", "pull", "2stage_pull"),
+                    choices=("1stage_pull", "pull", "2stage_pull", "2stage_pull_fused"),
                     help="which pull kernel to gate/bench; the two-shot is a "
                          "separate launch pair and needs its own verdict")
     ap.add_argument("--world", type=int, default=W)

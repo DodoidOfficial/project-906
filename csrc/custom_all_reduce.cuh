@@ -342,6 +342,134 @@ __global__ void __launch_bounds__(512, 1)
   }
 }
 
+/*
+ * gfx906 fused, wavefront-striped, rotated-load two-shot pull all-reduce.
+ *
+ * Replaces the contiguous chunk = ceil(size / W) split and two-launch
+ * scatter+gather with:
+ *   1. Wavefront-striped ownership: owner = (threadIdx.x * ngpus) / blockDim.x,
+ *      so every block has all ngpus ranks active symmetrically (no idle blocks
+ *      and no 2x split-block asymmetry on ranks 2 & 5).
+ *   2. Single-kernel fusion: Phase B reads only indices produced by the same
+ *      block b in Phase A, so one launch suffices with per-block pull2_b_seq[b].
+ *   3. Rotated peer load order (p = (rank + k) % ngpus) into vals[ngpus]
+ *      before fp32 accumulation (in ascending rank order for bitwise identity).
+ */
+template <typename T, int ngpus>
+__global__ void __launch_bounds__(512, 1)
+    cross_device_reduce_2stage_pull_fused(RankData* _dp, RankSignals sg,
+                                          Signal* self_sg,
+                                          T* __restrict__ result, int rank,
+                                          int size, PullData pd,
+                                          PullStats* st) {
+  using P = typename packed_t<T>::P;
+  using A = typename packed_t<T>::A;
+  constexpr int64_t kRegionPacks = kPullSlotBytes / sizeof(P);
+  const RankData dp = *_dp;
+  const int b = blockIdx.x;
+  const int64_t stride = (int64_t)gridDim.x * blockDim.x;
+  const int64_t first = (int64_t)b * blockDim.x + threadIdx.x;
+  const uint32_t seq = self_sg->pull_ctr[b] + 1;
+  const int owner = (threadIdx.x * ngpus) / blockDim.x;
+  unsigned long long t0 = 0, t_run = 0;
+  if (st != nullptr && threadIdx.x == 0) t0 = pull_now_ns();
+
+  P* const a = reinterpret_cast<P*>(pd.ptrs[rank]) + (seq & 1) * kRegionPacks;
+  const P* input = reinterpret_cast<const P*>(dp.ptrs[rank]);
+  for (int64_t i = first; i < size; i += stride) a[i] = input[i];
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    pull_publish(&self_sg->pull2_a_seq[b], seq);
+  }
+  if (st != nullptr && threadIdx.x == 0) t_run = pull_now_ns();
+
+  if (threadIdx.x < ngpus && threadIdx.x != rank) {
+    const uint32_t* peer_seq = &sg.signals[threadIdx.x]->pull2_a_seq[b];
+    while (pull_poll(peer_seq) < seq) {
+    }
+  }
+  __syncthreads();
+  if (st != nullptr && threadIdx.x == 0) {
+    const unsigned long long t = pull_now_ns();
+    pull_stat_add(st, PSTAT_A_PREP, t_run - t0);
+    pull_stat_add(st, PSTAT_A_PEERWAIT, t - t_run);
+    t_run = t;
+  }
+
+  if (owner == rank) {
+    P* const bb = reinterpret_cast<P*>(pd.ptrs[rank]) +
+                  (2 + (seq & 1)) * kRegionPacks;
+    for (int64_t i = first; i < size; i += stride) {
+      P vals[ngpus];
+#pragma unroll
+      for (int k = 0; k < ngpus; k++) {
+        const int p = (rank + k) % ngpus;
+        const P* src = p == rank
+                           ? input
+                           : reinterpret_cast<const P*>(pd.ptrs[p]) +
+                                 (seq & 1) * kRegionPacks;
+        vals[p] = src[i];
+      }
+      A acc{};
+#pragma unroll
+      for (int p = 0; p < ngpus; p++) {
+        acc = packed_assign_add(acc, upcast<T, P::size>(vals[p]));
+      }
+      const P reduced = downcast<P>(acc);
+      bb[i] = reduced;
+      ((P*)result)[i] = reduced;
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    pull_publish(&self_sg->pull2_b_seq[b], seq);
+    if (st != nullptr) {
+      const unsigned long long t = pull_now_ns();
+      pull_stat_add(st, PSTAT_A_REDUCE, t - t_run);
+      pull_stat_add(st, PSTAT_A_LAUNCH, 1);
+      if (blockIdx.x == 0) pull_stat_add(st, PSTAT_A_COLLECTIVES, 1);
+      pull_stat_add(st, PSTAT_BLOCKS, 1);
+      pull_stat_add(st, PSTAT_PAYLOAD_BYTES,
+                      (unsigned long long)((int64_t)size * (int64_t)sizeof(P)));
+      t_run = t;
+    }
+  }
+
+  if (threadIdx.x < ngpus && threadIdx.x != rank) {
+    const uint32_t* peer_seq = &sg.signals[threadIdx.x]->pull2_b_seq[b];
+    while (pull_poll(peer_seq) < seq) {
+    }
+  }
+  __syncthreads();
+  if (st != nullptr && threadIdx.x == 0) {
+    const unsigned long long t = pull_now_ns();
+    pull_stat_add(st, PSTAT_B_PEERWAIT, t - t_run);
+    t_run = t;
+  }
+
+  if (owner != rank) {
+    const P* src = reinterpret_cast<const P*>(pd.ptrs[owner]) +
+                   (2 + (seq & 1)) * kRegionPacks;
+    for (int64_t i = first; i < size; i += stride) {
+      ((P*)result)[i] = src[i];
+    }
+  }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    if (st != nullptr) {
+      const unsigned long long t = pull_now_ns();
+      pull_stat_add(st, PSTAT_B_GATHER, t - t_run);
+      pull_stat_add(st, PSTAT_B_LAUNCH, 1);
+      if (blockIdx.x == 0) pull_stat_add(st, PSTAT_B_COLLECTIVES, 1);
+      pull_stat_add(st, PSTAT_PAYLOAD_BYTES,
+                      (unsigned long long)((int64_t)size * (int64_t)sizeof(P)));
+    }
+    self_sg->pull_ctr[b] = seq;
+  }
+}
+
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
     cross_device_reduce_2stage(RankData* _dp, RankSignals sg, Signal* self_sg,
@@ -624,6 +752,7 @@ class CustomAllreduce {
     bool force_2stage = false;
     bool force_pull = false;
     bool force_twoshot = false;
+    bool force_twoshot_fused = false;
     if (env_algo != nullptr) {
       if (std::strcmp(env_algo, "1stage") == 0 ||
           std::strcmp(env_algo, "oneshot") == 0) {
@@ -634,6 +763,8 @@ class CustomAllreduce {
       } else if (std::strcmp(env_algo, "1stage_pull") == 0 ||
                  std::strcmp(env_algo, "pull") == 0) {
         force_pull = true;
+      } else if (std::strcmp(env_algo, "2stage_pull_fused") == 0) {
+        force_twoshot_fused = true;
       } else if (std::strcmp(env_algo, "2stage_pull") == 0) {
         /* "twoshot" is deliberately NOT an alias here: it already names the
          * generic two-stage kernel above, which is the one whose push-shaped
@@ -643,7 +774,7 @@ class CustomAllreduce {
         throw std::runtime_error(
             "Invalid VLLM_CUSTOM_ALLREDUCE_ALGO: " + std::string(env_algo) +
             ". Valid values: 1stage, oneshot, 2stage, twoshot, 1stage_pull, "
-            "pull, 2stage_pull");
+            "pull, 2stage_pull, 2stage_pull_fused");
       }
     }
     // The pull kernel copies its slice into a fixed-capacity slot, so unlike the
@@ -651,7 +782,7 @@ class CustomAllreduce {
     // past the staging area into a peer's signals. Checked here, after the algo
     // is known, so it never constrains 1stage/2stage at sizes they already
     // handle up to max_size.
-    if ((force_pull || force_twoshot) &&
+    if ((force_pull || force_twoshot || force_twoshot_fused) &&
         static_cast<int64_t>(size) * static_cast<int64_t>(sizeof(T)) >
             static_cast<int64_t>(kPullSlotBytes)) {
       throw std::runtime_error(
@@ -661,7 +792,7 @@ class CustomAllreduce {
           " B staging slot. This payload must go to RCCL: unset "
           "VLLM_CUSTOM_ALLREDUCE_ALGO, or shrink the batch.");
     }
-    if ((force_pull || force_twoshot) && !pull_ready_) {
+    if ((force_pull || force_twoshot || force_twoshot_fused) && !pull_ready_) {
       // Without these the kernel would dereference null peer pointers, which is a
       // segfault in a kernel and a hang in a captured graph. Refuse here instead.
       throw std::runtime_error(
@@ -691,9 +822,15 @@ class CustomAllreduce {
                                                   stream>>>(                  \
         ptrs, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_);                \
   } while (0)
+#define KL2F(ngpus)                                                           \
+  cross_device_reduce_2stage_pull_fused<T, ngpus><<<blocks, threads, 0,       \
+                                                    stream>>>(                \
+      ptrs, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_)
 #define REDUCE_CASE(ngpus)                              \
   case ngpus: {                                         \
-    if (force_twoshot) {                                \
+    if (force_twoshot_fused) {                          \
+      KL2F(ngpus);                                      \
+    } else if (force_twoshot) {                         \
       KL2(ngpus);                                       \
     } else if (force_pull) {                            \
       /* First branch on purpose: on a PCIe-only mesh   \

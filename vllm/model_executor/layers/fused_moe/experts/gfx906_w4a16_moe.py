@@ -104,6 +104,48 @@ def _use_fused_align_m1(
     )
 
 
+_DIRECT_ARANGE_CACHE: dict[torch.device, torch.Tensor] = {}
+_DIRECT_NTP_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _direct_arange(device: torch.device) -> torch.Tensor:
+    t = _DIRECT_ARANGE_CACHE.get(device)
+    if t is None:
+        t = torch.arange(32, dtype=torch.int32, device=device)
+        _DIRECT_ARANGE_CACHE[device] = t
+    return t
+
+
+def _direct_ntp(device: torch.device, em: int) -> torch.Tensor:
+    key = (device, em)
+    t = _DIRECT_NTP_CACHE.get(key)
+    if t is None:
+        t = torch.tensor([em], dtype=torch.int32, device=device)
+        _DIRECT_NTP_CACHE[key] = t
+    return t
+
+
+def _use_direct_topk(
+    device: torch.device,
+    block_size_m: int,
+    em: int,
+    expert_map: torch.Tensor | None,
+) -> bool:
+    """Zero-align direct-topk routing for BM=1 decode (VLLM_GFX906_MOE_DIRECT_TOPK=1)."""
+    if (
+        os.environ.get("VLLM_GFX906_MOE_DIRECT_TOPK", "1") != "1"
+        or block_size_m != 1
+        or em > 32
+        or expert_map is not None
+    ):
+        return False
+    if torch.cuda.is_current_stream_capturing() and (
+        device not in _DIRECT_ARANGE_CACHE or (device, em) not in _DIRECT_NTP_CACHE
+    ):
+        return False
+    return True
+
+
 def _moe_align_block_size_fused_m1(
     topk_ids: torch.Tensor,
     num_experts: int,
@@ -300,6 +342,17 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         csrc/rocm/moe_q_gemm_gfx906.cu (case 1 / output_topk==0). Default-safe:
         any uncertainty returns False so the zero is kept (correct, slower).
         """
+        if (
+            os.environ.get("VLLM_GFX906_MOE_G1V3", "")[:1] in ("1", "2")
+            and block_size_m == 1
+            and K == 4096
+            and N % 64 == 0
+        ):
+            try:
+                groups = self.quant_config.w1_scale.size(1)
+            except (AttributeError, TypeError):
+                return False
+            return groups > 0 and (K // groups) % 32 == 0
         if os.environ.get("VLLM_GFX906_MOE_G1V2", "")[:1] == "0":
             return False
         if block_size_m != 1:
@@ -342,7 +395,7 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         csrc/rocm/moe_q_gemm_gfx906.cu; default-safe (False keeps the shipped
         chain).
         """
-        if os.environ.get("VLLM_GFX906_MOE_FUSED2", "")[:1] != "1":
+        if os.environ.get("VLLM_GFX906_MOE_FUSED2", "1")[:1] != "1":
             return False
         if activation != MoEActivation.SILU:
             return False
@@ -365,11 +418,17 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             return False
         g2_k = self.adjust_N_for_activation(N, activation)  # gemm2 contraction
         g2_n = K                                            # gemm2 output
-        if g2_k < 32 or g2_k > 256 or g2_k % 32 != 0:
-            return False
-        npt = 4 if os.environ.get("VLLM_GFX906_MOE_NPT", "")[:1] == "4" else 2
-        if g2_n % (64 * npt) != 0:
-            return False
+        if os.environ.get("VLLM_GFX906_MOE_FUSED2_V2", "")[:1] in ("1", "2"):
+            if g2_k < 32 or g2_k > 256 or g2_k % 32 != 0:
+                return False
+            if g2_n % 64 != 0:
+                return False
+        else:
+            if g2_k < 32 or g2_k > 256 or g2_k % 32 != 0:
+                return False
+            npt = 4 if os.environ.get("VLLM_GFX906_MOE_NPT", "")[:1] == "4" else 2
+            if g2_n % (64 * npt) != 0:
+                return False
         try:
             groups2 = self.quant_config.w2_scale.size(1)
         except (AttributeError, TypeError):
@@ -467,7 +526,15 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         block_size_m = _block_size_m_for(M, topk)
         em = M * topk
 
-        if _use_fused_align_m1(
+        if _use_direct_topk(topk_ids.device, block_size_m, em, expert_map):
+            sorted_token_ids = _direct_arange(topk_ids.device)[:em]
+            expert_ids = (
+                topk_ids.reshape(-1)
+                if topk_ids.dtype == torch.int32
+                else topk_ids.reshape(-1).to(torch.int32)
+            )
+            num_tokens_post_padded = _direct_ntp(topk_ids.device, em)
+        elif _use_fused_align_m1(
             topk_ids, block_size_m, global_num_experts, expert_map
         ):
             sorted_token_ids, expert_ids, num_tokens_post_padded = (

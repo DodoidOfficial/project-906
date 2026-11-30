@@ -80,10 +80,40 @@ DEV = "cuda"
 # launch, no output.zero_(), gemm1's buffer must not alias the output).
 ARMS = {
     "baseline": {},                                   # current defaults
+    "baseline_direct": {
+        "VLLM_GFX906_MOE_DIRECT_TOPK": "1",
+        "direct_topk": True,
+    },
     "g1v2_off": {"VLLM_GFX906_MOE_G1V2": "0"},        # legacy gemm1 + zero
     "g2v3": {"VLLM_GFX906_MOE_G2V3": "1"},            # v3 single-CTA gemm2
     "m1_off": {"VLLM_GFX906_MOE_M1": "0"},            # legacy gemm2 <1,4>
     "fused2": {"VLLM_GFX906_MOE_FUSED2": "1", "fused2": True},
+    "fused2_direct": {
+        "VLLM_GFX906_MOE_FUSED2": "1",
+        "VLLM_GFX906_MOE_DIRECT_TOPK": "1",
+        "fused2": True,
+        "direct_topk": True,
+    },
+    "g1v3_256": {"VLLM_GFX906_MOE_G1V3": "1"},
+    "g1v3_512": {"VLLM_GFX906_MOE_G1V3": "2"},
+    "f2v2_512": {
+        "VLLM_GFX906_MOE_FUSED2": "1",
+        "VLLM_GFX906_MOE_FUSED2_V2": "1",
+        "fused2": True,
+    },
+    "f2v2_256": {
+        "VLLM_GFX906_MOE_FUSED2": "1",
+        "VLLM_GFX906_MOE_FUSED2_V2": "2",
+        "fused2": True,
+    },
+    "g1v3_f2v2_direct": {
+        "VLLM_GFX906_MOE_G1V3": "1",
+        "VLLM_GFX906_MOE_FUSED2": "1",
+        "VLLM_GFX906_MOE_FUSED2_V2": "1",
+        "VLLM_GFX906_MOE_DIRECT_TOPK": "1",
+        "fused2": True,
+        "direct_topk": True,
+    },
 }
 
 _PATH_NAMES = {
@@ -94,6 +124,8 @@ _PATH_NAMES = {
     4: "v2 gemm1 (SLICE=512, direct-store)",
     5: "v3 gemm2 (single CTA / token)",
     6: "fused act+gemm2+topk reduce (path 6)",
+    7: "fused2 NPT=1 (BN=64)",
+    8: "g1v2 NPT=1 (BN=64)",
 }
 
 
@@ -227,18 +259,22 @@ def main() -> int:
             print(f"unknown arm {arm!r}; have {sorted(ARMS)}", file=sys.stderr)
             return 2
         for k, v in ARMS[arm].items():
-            if k == "fused2":
+            if k in ("fused2", "direct_topk"):
                 continue   # bench-side switch, not an env knob
             os.environ[k] = v
         for k in ("VLLM_GFX906_MOE_G1V2", "VLLM_GFX906_MOE_G2V3",
-                  "VLLM_GFX906_MOE_M1", "VLLM_GFX906_MOE_FUSED2"):
+                  "VLLM_GFX906_MOE_M1", "VLLM_GFX906_MOE_FUSED2",
+                  "VLLM_GFX906_MOE_G1V3", "VLLM_GFX906_MOE_FUSED2_V2",
+                  "VLLM_GFX906_MOE_DIRECT_TOPK"):
             if k not in ARMS[arm]:
                 os.environ.pop(k, None)
 
         f2 = bool(ARMS[arm].get("fused2"))
+        direct = bool(ARMS[arm].get("direct_topk"))
         print(f"== arm {arm}: "
-              f"{({k: v for k, v in ARMS[arm].items() if k != 'fused2'} or 'defaults (G1V2 on, G2V3 off, M1 on)')}"
-              f"{'  [act fused into gemm2: no act launch, no zero]' if f2 else ''}")
+              f"{({k: v for k, v in ARMS[arm].items() if k not in ('fused2', 'direct_topk')} or 'defaults (G1V2 on, G2V3 off, M1 on)')}"
+              f"{'  [act fused into gemm2: no act launch, no zero]' if f2 else ''}"
+              f"{'  [direct_topk: no align]' if direct else ''}")
         hdr = (f"{'M':>2} {'em':>3} {'bm':>3} | {'align':>7} {'gemm1':>8} "
                f"{'act':>7} {'gzero':>7} {'gemm2':>8} | {'chain':>8} "
                f"{'g1 GB/s':>8} {'g2 GB/s':>8} | {'x vs serv':>9}")
@@ -254,7 +290,12 @@ def main() -> int:
             act_out = torch.empty(em, K2, dtype=torch.float16, device=DEV)
             out = torch.empty(M, HIDDEN, dtype=torch.float16, device=DEV)
 
+            direct_arange = torch.arange(em, dtype=torch.int32, device=DEV)
+            direct_ntp = torch.tensor([em], dtype=torch.int32, device=DEV)
+
             def align():
+                if direct and bm == 1 and em <= 32:
+                    return direct_arange, topk_ids.reshape(-1), direct_ntp
                 return moe_align_block_size(topk_ids, bm, E, None)
 
             sorted_ids, expert_ids, ntp = align()
@@ -309,7 +350,7 @@ def main() -> int:
             g2()
             p2 = ops.take_moe_m1_dispatch_path()
 
-            t_align = _time(align, args.iters)
+            t_align = 0.0 if (direct and bm == 1 and em <= 32) else _time(align, args.iters)
             t_g1 = _time(g1, args.iters)
             t_act = 0.0 if f2 else _time(act, args.iters)
             t_zero = 0.0 if f2 else _time(zero2, args.iters)

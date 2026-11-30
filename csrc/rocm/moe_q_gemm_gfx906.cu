@@ -413,7 +413,7 @@ __global__ void __launch_bounds__(THREADS)
                                  const int expert_zeros_stride,
                                  const bool mul_topk_w, const int output_topk,
                                  const int zero_offset) {
-  static_assert(NPT == 2 || NPT == 4);
+  static_assert(NPT == 1 || NPT == 2 || NPT == 4);
   static_assert(SLICE % 32 == 0 && SLICE >= 32);
   constexpr int NWAVES = THREADS / 64;
   constexpr int BLOCK_COLS = 64 * NPT;
@@ -501,16 +501,18 @@ __global__ void __launch_bounds__(THREADS)
     }
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      if (NPT == 4) {
+      if constexpr (NPT == 4) {
         uint4 v = *(const uint4*)(b_ptr + j * size_n);
         b_w[j][0] = v.x;
         b_w[j][1] = v.y;
         b_w[j][2] = v.z;
         b_w[j][3] = v.w;
-      } else {
+      } else if constexpr (NPT == 2) {
         uint2 v = *(const uint2*)(b_ptr + j * size_n);
         b_w[j][0] = v.x;
         b_w[j][1] = v.y;
+      } else {
+        b_w[j][0] = *(const uint32_t*)(b_ptr + j * size_n);
       }
     }
     b_ptr += 4 * size_n;
@@ -556,24 +558,26 @@ __global__ void __launch_bounds__(THREADS)
   half* out = c + out_row * size_n + offset_n + tl * NPT;
   if (output_topk > 0) {
     // gemm2: x-blocks (one per expert slot) share the token row
-    if (NPT == 4) {
+    if constexpr (NPT == 4) {
       atomic_add_pk4_f16(out, __halves2half2(__float2half_rn(r[0]),
                                              __float2half_rn(r[1])),
                          __halves2half2(__float2half_rn(r[2]),
                                         __float2half_rn(r[3])));
-    } else {
+    } else if constexpr (NPT == 2) {
       atomic_add_pk2_f16(out, __halves2half2(__float2half_rn(r[0]),
                                              __float2half_rn(r[1])));
     }
   } else {
-    if (NPT == 4) {
+    if constexpr (NPT == 4) {
       *(half2*)out = __halves2half2(__float2half_rn(r[0]),
                                     __float2half_rn(r[1]));
       *(half2*)(out + 2) = __halves2half2(__float2half_rn(r[2]),
                                           __float2half_rn(r[3]));
-    } else {
+    } else if constexpr (NPT == 2) {
       *(half2*)out = __halves2half2(__float2half_rn(r[0]),
                                     __float2half_rn(r[1]));
+    } else {
+      out[0] = __float2half_rn(r[0]);
     }
   }
 }
@@ -596,6 +600,7 @@ void launch_moe_gemm_q4_v2(
           top_k, expert_weight_stride, expert_scales_stride,
           expert_zeros_stride, mul_topk_weight, output_topk, zero_offset);
 }
+
 
 // ---------------------------------------------------------------------------
 // M=1 gemm2 single-CTA-per-token (Change B, docs/gfx906/plan-moe-m1-zeros.md).
@@ -628,7 +633,7 @@ __global__ void __launch_bounds__(THREADS)
                                  const int expert_zeros_stride,
                                  const bool mul_topk_w, const int output_topk,
                                  const int zero_offset) {
-  static_assert(NPT == 2 || NPT == 4);
+  static_assert(NPT == 1 || NPT == 2 || NPT == 4);
   static_assert(SLICE % 32 == 0 && SLICE >= 64);
   constexpr int NWAVES = THREADS / 64;
   constexpr int BLOCK_COLS = 64 * NPT;
@@ -761,14 +766,16 @@ __global__ void __launch_bounds__(THREADS)
 
   if (w != 0) return;
   half* out = c + (int64_t)token * size_n + n;
-  if (NPT == 4) {
+  if constexpr (NPT == 4) {
     *(half2*)out = __halves2half2(__float2half_rn(total[0]),
                                   __float2half_rn(total[1]));
     *(half2*)(out + 2) = __halves2half2(__float2half_rn(total[2]),
                                         __float2half_rn(total[3]));
-  } else {
+  } else if constexpr (NPT == 2) {
     *(half2*)out = __halves2half2(__float2half_rn(total[0]),
                                   __float2half_rn(total[1]));
+  } else {
+    out[0] = __float2half_rn(total[0]);
   }
 }
 
@@ -821,7 +828,7 @@ __global__ void __launch_bounds__(THREADS)
                                      const int zero_offset,
                                      const float clamp_limit,  // <=0: no clamp
                                      const float alpha) {
-  static_assert(NPT == 2 || NPT == 4);
+  static_assert(NPT == 1 || NPT == 2 || NPT == 4);
   static_assert(KMAX % 32 == 0 && KMAX >= 32 && KMAX <= 512);
   constexpr int NWAVES = THREADS / 64;
   constexpr int BLOCK_COLS = 64 * NPT;
@@ -955,12 +962,14 @@ __global__ void __launch_bounds__(THREADS)
         uint32_t b_w[4][NPT];
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          if (NPT == 4) {
+          if constexpr (NPT == 4) {
             uint4 v = *(const uint4*)(b_ptr + j * size_n);
             b_w[j][0] = v.x; b_w[j][1] = v.y; b_w[j][2] = v.z; b_w[j][3] = v.w;
-          } else {
+          } else if constexpr (NPT == 2) {
             uint2 v = *(const uint2*)(b_ptr + j * size_n);
             b_w[j][0] = v.x; b_w[j][1] = v.y;
+          } else {
+            b_w[j][0] = *(const uint32_t*)(b_ptr + j * size_n);
           }
         }
         b_ptr += 4 * size_n;
@@ -996,14 +1005,16 @@ __global__ void __launch_bounds__(THREADS)
 
   if (w != 0) return;
   half* out = c + (int64_t)token * size_n + n;
-  if (NPT == 4) {
+  if constexpr (NPT == 4) {
     *(half2*)out = __halves2half2(__float2half_rn(total[0]),
                                   __float2half_rn(total[1]));
     *(half2*)(out + 2) = __halves2half2(__float2half_rn(total[2]),
                                         __float2half_rn(total[3]));
-  } else {
+  } else if constexpr (NPT == 2) {
     *(half2*)out = __halves2half2(__float2half_rn(total[0]),
                                   __float2half_rn(total[1]));
+  } else {
+    out[0] = __float2half_rn(total[0]);
   }
 }
 
@@ -1026,6 +1037,7 @@ void launch_moe_gemm_q4_fused2(
           expert_weight_stride, expert_scales_stride, expert_zeros_stride,
           mul_topk_weight, output_topk, zero_offset, act_limit, act_alpha);
 }
+
 
 template <int THREADS, int NPT, int SLICE>
 void launch_moe_gemm_q4_v3(
@@ -1118,6 +1130,32 @@ void dispatch_moe_gemm_q4(
     // un-zeroed output. So anything the kernel cannot satisfy is a hard error,
     // not a fallback. Numerics: same dequant/dot path as v2 gemm2; the top-k
     // reduce order differs from the CAS path (~1 fp16 ulp, as in Change A/B).
+    const char* f2v2_env = getenv("VLLM_GFX906_MOE_FUSED2_V2");
+    if (f2v2_env != nullptr && (f2v2_env[0] == '1' || f2v2_env[0] == '2')) {
+      TORCH_CHECK(size_k <= 256 && size_k % 32 == 0 && size_k >= 32 &&
+                      size_n % 64 == 0 && output_topk > 0 &&
+                      block_size_m == 1 && size_m <= 32 &&
+                      (size_m % output_topk) == 0 && groups > 0 &&
+                      (size_k / groups) % 32 == 0,
+                  "moe_gptq_gemm_gfx906: fused2 NPT=1 shape mismatch");
+      moe_m1_dispatch_path.store(7);   // path 7: fused2 NPT=1 (BN=64)
+      if (f2v2_env[0] == '1') {
+        launch_moe_gemm_q4_fused2<512, 1, 256>(
+            a, c, b_q_weight, b_scales, b_qzeros, topk_weights, sorted_token_ids,
+            expert_ids, num_tokens_post_padded, size_m / output_topk, size_m,
+            size_n, size_k, groups, expert_weight_stride, expert_scales_stride,
+            expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+            act_limit, act_alpha, stream);
+      } else {
+        launch_moe_gemm_q4_fused2<256, 1, 256>(
+            a, c, b_q_weight, b_scales, b_qzeros, topk_weights, sorted_token_ids,
+            expert_ids, num_tokens_post_padded, size_m / output_topk, size_m,
+            size_n, size_k, groups, expert_weight_stride, expert_scales_stride,
+            expert_zeros_stride, mul_topk_weight, output_topk, zero_offset,
+            act_limit, act_alpha, stream);
+      }
+      return;
+    }
     const char* npt_env = getenv("VLLM_GFX906_MOE_NPT");
     const int npt2 = (npt_env != nullptr && npt_env[0] == '4') ? 4 : 2;
     TORCH_CHECK(size_k <= 256 && size_k % 32 == 0 && size_k >= 32 &&
@@ -1246,6 +1284,30 @@ void dispatch_moe_gemm_q4(
   switch (block_size_m) {
     case 1:
       if (output_topk == 0) {
+        const char* g1v3_env = getenv("VLLM_GFX906_MOE_G1V3");
+        const bool g1_v3_shape_ok =
+            size_k == 4096 && size_n % 64 == 0 && groups > 0 &&
+            (size_k / groups) % 32 == 0;
+        if (g1v3_env != nullptr &&
+            (g1v3_env[0] == '1' || g1v3_env[0] == '2') && g1_v3_shape_ok) {
+          moe_m1_dispatch_path.store(8);      // path 8: g1v2 NPT=1 (BN=64)
+          if (g1v3_env[0] == '1') {
+            launch_moe_gemm_q4_v2<256, 1, 1024>(
+                a, c, b_q_weight, b_scales, b_qzeros, topk_weights,
+                sorted_token_ids, expert_ids, num_tokens_post_padded,
+                num_token_blocks, size_m, size_n, size_k, groups, top_k,
+                expert_weight_stride, expert_scales_stride, expert_zeros_stride,
+                mul_topk_weight, output_topk, zero_offset, stream);
+          } else {
+            launch_moe_gemm_q4_v2<512, 1, 512>(
+                a, c, b_q_weight, b_scales, b_qzeros, topk_weights,
+                sorted_token_ids, expert_ids, num_tokens_post_padded,
+                num_token_blocks, size_m, size_n, size_k, groups, top_k,
+                expert_weight_stride, expert_scales_stride, expert_zeros_stride,
+                mul_topk_weight, output_topk, zero_offset, stream);
+          }
+          return;
+        }
         // Change A (docs/gfx906/plan-moe-m1-zeros.md): gemm1 v2 direct-store
         // for size_k==4096 (SLICE=512). The v2 kernel reduces K within the CTA
         // via LDS and DIRECT-stores (no K-split atomics), so w1_out need not be
