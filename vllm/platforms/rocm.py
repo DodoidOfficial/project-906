@@ -1807,6 +1807,8 @@ class RocmPlatform(Platform):
             and not on_rdna4()
         ):
             rms_norm = ["aiter"] + default
+        elif os.environ.get("VLLM_GFX906_RMSNORM_VLLMC", "1") == "1":
+            rms_norm = ["vllm_c", "native"]
         else:
             rms_norm = default
 

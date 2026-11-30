@@ -44,21 +44,32 @@ Default OFF. With the flag unset, `mark()` returns immediately and no CUDA event
 """
 from __future__ import annotations
 
+import atexit
 import os
 import statistics
+import sys
 import time
 
 _ENV = "VLLM_GFX906_STEP_SPLIT"
 _LAG_ENV = "VLLM_GFX906_STEP_SPLIT_LAG"
 _RING_ENV = "VLLM_GFX906_STEP_SPLIT_RING"
+_EVERY_ENV = "VLLM_GFX906_STEP_SPLIT_EVERY"
+_REPORT_SECS_ENV = "VLLM_GFX906_STEP_SPLIT_SECS"
 
-#: marks, in order, per step. Two windows: what happens after the target's sample and before the
-#: drafter starts (bookkeeping + hidden-state prep + the hand-off), and the drafter itself.
-MARKS = ("sample_done", "draft_start", "draft_end")
-WINDOWS = (("sample_done", "draft_start", "verify_turn"),
-           ("draft_start", "draft_end", "drafter"))
+#: marks, in order, per step. Four windows: target sampling (lm_head + logits all_gather +
+#: sampler), what happens after the target's sample and before the drafter starts (bookkeeping +
+#: hidden-state prep + the hand-off), drafter pass 0 (prefill), drafter pass 1 (decode), and total drafter.
+MARKS = ("sample_start", "sample_done", "draft_start", "draft_prefill_end", "draft_end")
+WINDOWS = (
+    ("sample_start", "sample_done", "sample"),
+    ("sample_done", "draft_start", "verify_turn"),
+    ("draft_start", "draft_prefill_end", "draft_p0"),
+    ("draft_prefill_end", "draft_end", "draft_p1"),
+    ("draft_start", "draft_end", "drafter"),
+)
 
 _enabled: bool | None = None
+_atexit_registered: bool = False
 
 
 def enabled() -> bool:
@@ -84,6 +95,10 @@ class _Split:
         self._factory = event_factory
         self.ring_size = int(os.environ.get(_RING_ENV, "64"))
         self.lag = max(2, int(os.environ.get(_LAG_ENV, "8")))
+        self.every = int(os.environ.get(_EVERY_ENV, "200"))
+        self.report_secs = float(os.environ.get(_REPORT_SECS_ENV, "30"))
+        self._last_report = time.perf_counter()
+        self._emit_fn = None
         self.ring: list[_Slot | None] = [None] * max(4, self.ring_size)
         self.n = 0
         self.resolved: list[dict] = []
@@ -101,6 +116,8 @@ class _Split:
         try:
             if self._factory is None:
                 import torch
+                if torch.cuda.is_current_stream_capturing():
+                    return
                 self._factory = lambda: torch.cuda.Event(enable_timing=True)
             idx = self.n % len(self.ring)
             slot = self.ring[idx]
@@ -120,6 +137,7 @@ class _Split:
             if name == MARKS[-1]:
                 self.n += 1
                 self._resolve_ready()
+                self.maybe_report()
         except Exception:
             # A timing instrument must never be the reason a step fails.
             self.no_device += 1
@@ -208,13 +226,52 @@ class _Split:
             "it is this window that absorbs it is what these two columns are for.")
         return out
 
+    def maybe_report(self, reason: str | None = None) -> bool:
+        """Emit periodic or at-exit report from the process that actually calls mark()."""
+        if reason is None:
+            by_steps = self.every > 0 and self.n > 0 and (self.n % self.every == 0)
+            by_time = (
+                self.report_secs > 0
+                and self.n > 0
+                and (time.perf_counter() - self._last_report >= self.report_secs)
+            )
+            if not (by_steps or by_time):
+                return False
+            reason = (
+                f"every {self.every} steps"
+                if by_steps
+                else f"every {self.report_secs:.0f}s"
+            )
+        if self.marks_seen == 0:
+            return False
+        self._last_report = time.perf_counter()
+        lines = [f"[step-split] report={reason} pid={os.getpid()} steps={self.n}"]
+        lines.extend(f"[step-split]   {ln}" for ln in self.report())
+        if self._emit_fn is not None:
+            for line in lines:
+                self._emit_fn(line)
+        else:
+            try:
+                from vllm.logger import init_logger
+                log = init_logger("vllm.gfx906_step_split")
+                for line in lines:
+                    log.info(line)
+            except Exception:
+                for line in lines:
+                    print(line, file=sys.stderr)
+        return True
+
 
 _STATE = _Split()
 
 
 def mark(name: str) -> None:
     """Called from the model runner. No-op unless VLLM_GFX906_STEP_SPLIT=1."""
+    global _atexit_registered
     if enabled():
+        if not _atexit_registered:
+            _atexit_registered = True
+            atexit.register(lambda: _STATE.maybe_report("at exit"))
         _STATE.mark(name)
 
 

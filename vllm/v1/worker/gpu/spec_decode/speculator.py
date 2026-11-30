@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
+import os
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -135,8 +136,20 @@ class DraftModelSpeculator(BaseSpeculator):
         self.vocab_size = self.draft_model_config.get_vocab_size()
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel
+        local_argmax_env = os.environ.get("VLLM_GFX906_MTP_LOCAL_ARGMAX")
+        self._auto_local_argmax = (
+            not self.speculative_config.use_local_argmax_reduction
+            and local_argmax_env is None
+            and self.speculative_config.draft_sample_method == "greedy"
+            and not self.speculative_config.enable_adaptive_verification
+        )
         self.use_local_argmax_reduction = (
             self.speculative_config.use_local_argmax_reduction
+            or (
+                local_argmax_env == "1"
+                if local_argmax_env is not None
+                else self._auto_local_argmax
+            )
         )
 
         # DP configuration
@@ -226,6 +239,11 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        if self._auto_local_argmax and (
+            self.use_acceptance_estimator
+            or not hasattr(self.model, "get_top_tokens")
+        ):
+            self.use_local_argmax_reduction = False
         self._validate_local_argmax_reduction()
 
         all_attn_layers = get_layers_from_vllm_config(

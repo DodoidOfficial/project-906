@@ -34,6 +34,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 MOD = REPO / "vllm" / "gfx906_step_split.py"
 RUNNER = REPO / "vllm" / "v1" / "worker" / "gpu" / "model_runner.py"
+SPECULATOR = REPO / "vllm" / "v1" / "worker" / "gpu" / "spec_decode" / "target_dependent_ar" / "speculator.py"
 
 fails: list[str] = []
 
@@ -126,11 +127,17 @@ def gpu_smoke(m) -> None:
     torch.cuda.synchronize()
     t0 = time.perf_counter()
     for _ in range(120):
+        st.mark("sample_start")
+        for _ in range(2):
+            x @ x
         st.mark("sample_done")
         for _ in range(6):
             x @ x
         st.mark("draft_start")
-        for _ in range(4):
+        for _ in range(2):
+            x @ x
+        st.mark("draft_prefill_end")
+        for _ in range(2):
             x @ x
         st.mark("draft_end")
     wall = (time.perf_counter() - t0) * 1000.0 / 120.0
@@ -145,11 +152,11 @@ def gpu_smoke(m) -> None:
     # the resolution path works on a real stream; the instrument itself never syncs.
     torch.cuda.synchronize()
     for _ in range(40):
-        st.mark("sample_done"); st.mark("draft_start"); st.mark("draft_end")
+        st.mark("sample_start"); st.mark("sample_done"); st.mark("draft_start"); st.mark("draft_prefill_end"); st.mark("draft_end")
     rep = "\n".join(st.report())
     check(wall > 0, f"the loop kept running with the instrument on: {wall:.2f} ms/step")
     check(len(st.resolved) > 0, f"real events resolve without blocking (n={len(st.resolved)})")
-    check(all(r["drafter_dev_ms"] >= 0 and r["verify_turn_dev_ms"] >= 0 for r in st.resolved),
+    check(all(r["sample_dev_ms"] >= 0 and r["draft_p0_dev_ms"] >= 0 and r["draft_p1_dev_ms"] >= 0 and r["drafter_dev_ms"] >= 0 and r["verify_turn_dev_ms"] >= 0 for r in st.resolved),
           "device intervals are non-negative and ordered")
     check(st.no_device == 0, f"no errors on the real device path (errors={st.no_device})")
     check("host/dev" in rep and "n=" in rep,
@@ -168,7 +175,7 @@ def main() -> int:
     m._enabled = None
     before = FakeEvent.created
     for _ in range(200):
-        m.mark("sample_done"), m.mark("draft_start"), m.mark("draft_end")
+        m.mark("sample_start"), m.mark("sample_done"), m.mark("draft_start"), m.mark("draft_prefill_end"), m.mark("draft_end")
     check(FakeEvent.created == before, "with the flag unset, mark() creates no CUDA events")
     check(m.report_lines() == [], "with the flag unset, the instrument reports nothing at all")
 
@@ -187,19 +194,23 @@ def main() -> int:
     # --- 3. it runs, resolves, and never blocks --------------------------------------
     for step in range(12):
         advance(1)
+        st.mark("sample_start")
+        advance(1)
         st.mark("sample_done")
         advance(3)
         st.mark("draft_start")
-        advance(2)
+        advance(1)
+        st.mark("draft_prefill_end")
+        advance(1)
         st.mark("draft_end")
         time.sleep(0)
     advance(100)
     for _ in range(3):
-        st.mark("sample_done"); advance(3); st.mark("draft_start"); advance(2); st.mark("draft_end")
+        st.mark("sample_start"); advance(1); st.mark("sample_done"); advance(3); st.mark("draft_start"); advance(1); st.mark("draft_prefill_end"); advance(1); st.mark("draft_end")
     rep = "\n".join(st.report())
     check("resolved=" in rep and "resolved=0," not in rep,
           f"steps resolve without any synchronize() being called: {[l for l in st.report() if 'step_split:' in l][:1]}")
-    check("verify_turn" in rep and "drafter" in rep, "both windows are reported")
+    check("sample" in rep and "verify_turn" in rep and "draft_p0" in rep and "draft_p1" in rep and "drafter" in rep, "all windows are reported")
     check("host/dev" in rep, "the ratio between host time and stream time is printed")
     check("NOT pacing" in rep,
           "a host-dominated window is read as host-not-pacing, which is what this fixture is")
@@ -219,7 +230,7 @@ def main() -> int:
     st2 = make_state(m, ring=8, lag=2, pending=10 ** 9)
     for _ in range(6):
         advance(3)
-        st2.mark("sample_done"); st2.mark("draft_start"); st2.mark("draft_end")
+        st2.mark("sample_start"); st2.mark("sample_done"); st2.mark("draft_start"); st2.mark("draft_prefill_end"); st2.mark("draft_end")
     txt = "\n".join(st2.report())
     check(st2.deferred > 0, f"pending samples are counted as deferred (n={st2.deferred})")
     check(st2.resolved == [], f"and are not resolved by force (n={len(st2.resolved)})")
@@ -231,7 +242,7 @@ def main() -> int:
     st3 = make_state(m, ring=4, lag=2, pending=10 ** 9)
     for _ in range(40):
         advance(1)
-        st3.mark("sample_done"); st3.mark("draft_start"); st3.mark("draft_end")
+        st3.mark("sample_start"); st3.mark("sample_done"); st3.mark("draft_start"); st3.mark("draft_prefill_end"); st3.mark("draft_end")
     rep3 = "\n".join(st3.report())
     check(st3.dropped > 0,
           f"wrap-around losses are counted, not silently overwritten (dropped={st3.dropped})")
@@ -251,12 +262,18 @@ def main() -> int:
             time.perf_counter = lambda: clock["t"]
             try:
                 for _ in range(8):
+                    st4.mark("sample_start")
+                    clock["t"] += per_mark_ms / 1000.0
+                    advance(2)
                     st4.mark("sample_done")
                     clock["t"] += per_mark_ms / 1000.0
                     advance(3)
                     st4.mark("draft_start")
                     clock["t"] += per_mark_ms / 1000.0
-                    advance(2)
+                    advance(1)
+                    st4.mark("draft_prefill_end")
+                    clock["t"] += per_mark_ms / 1000.0
+                    advance(1)
                     st4.mark("draft_end")
                     clock["t"] += per_mark_ms / 1000.0
             finally:
@@ -280,8 +297,8 @@ def main() -> int:
         for i, line in enumerate(src.split("\n"), 1):
             if "gfx906_step_split.mark(" in line:
                 holders[i] = next((f for s, e, f in spans if s <= i <= e), "<module>")
-        check(len(holders) == 3,
-              f"the runner carries all three marks (found {len(holders)}: {sorted(holders)})")
+        check(len(holders) == 4,
+              f"the runner carries all four marks (found {len(holders)}: {sorted(holders)})")
         wrong = {i: f for i, f in holders.items() if f != "sample_tokens"}
         check(not wrong,
               f"every mark sits in sample_tokens, the served step -- not a dummy run ({wrong})")
@@ -289,6 +306,42 @@ def main() -> int:
               "no mark is wired to _dummy_run, which is the trap the upstream collector fell into")
     else:
         check(False, f"runner missing at {RUNNER}")
+
+    if SPECULATOR.exists():
+        spec_src = SPECULATOR.read_text()
+        check('gfx906_step_split.mark("draft_prefill_end")' in spec_src,
+              "speculator.py carries draft_prefill_end mark")
+    else:
+        check(False, f"speculator missing at {SPECULATOR}")
+
+    # --- 8. worker-side periodic & at-exit reporting --------------------------------
+    st5 = make_state(m, ring=8, lag=2)
+    st5.every = 5
+    st5.report_secs = 0
+    emitted: list[str] = []
+    st5._emit_fn = emitted.append
+    for _ in range(10):
+        st5.mark("sample_start"); advance(2)
+        st5.mark("sample_done"); advance(3)
+        st5.mark("draft_start"); advance(1)
+        st5.mark("draft_prefill_end"); advance(1)
+        st5.mark("draft_end")
+    rep5 = "\n".join(emitted)
+    check("[step-split] report=every 5 steps" in rep5,
+          "worker-side periodic report emits every N steps")
+    check("pid=" in rep5, "worker-side report includes pid=")
+    check("sample" in rep5 and "verify_turn" in rep5 and "draft_p0" in rep5 and "draft_p1" in rep5 and "drafter" in rep5,
+          "worker-side report includes sample, verify_turn, draft_p0, draft_p1, and drafter")
+
+    emitted_exit: list[str] = []
+    st5._emit_fn = emitted_exit.append
+    check(st5.maybe_report("at exit") is True, "maybe_report('at exit') emits when marks were seen")
+    check("[step-split] report=at exit" in "\n".join(emitted_exit),
+          "at-exit report includes report=at exit")
+
+    st_empty = make_state(m)
+    check(st_empty.maybe_report("at exit") is False,
+          "process with 0 marks (e.g. EngineCore) does not emit an empty report")
 
     if "--gpu" in sys.argv:
         gpu_smoke(m)

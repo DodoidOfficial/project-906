@@ -4,6 +4,7 @@
 
 from collections.abc import Callable
 from functools import cache
+import os
 
 import torch
 import torch.nn.functional as F
@@ -12,6 +13,7 @@ from vllm import gfx906_ablate as _ablate
 from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     tensor_model_parallel_all_gather,
+    tensor_model_parallel_all_reduce,
     tensor_model_parallel_gather,
 )
 from vllm.logger import init_logger
@@ -260,13 +262,30 @@ class LogitsProcessor(PluggableLayer):
 
         # All-gather (value, index) pairs, then reduce to global argmax.
         # Use float32 to avoid bf16 precision loss on large vocab indices.
-        local_pair = torch.stack(
-            [local_max_vals.float(), global_indices.float()], dim=-1
-        )
-        # [batch, 2] -> [batch, 2 * tp_size]
-        gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
-        # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
-        gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
+        batch_size = hidden_states.shape[0]
+        if (
+            os.environ.get("VLLM_GFX906_TOPTOKEN_AR", "1") == "1"
+            and (batch_size * tp_size * 2 * 4) % 16 == 0
+        ):
+            from vllm.distributed import get_tensor_model_parallel_rank
+
+            tp_rank = get_tensor_model_parallel_rank()
+            buf = torch.zeros(
+                (batch_size, tp_size, 2),
+                dtype=torch.float32,
+                device=local_max_vals.device,
+            )
+            buf[:, tp_rank, 0] = local_max_vals.float()
+            buf[:, tp_rank, 1] = global_indices.float()
+            gathered = tensor_model_parallel_all_reduce(buf)
+        else:
+            local_pair = torch.stack(
+                [local_max_vals.float(), global_indices.float()], dim=-1
+            )
+            # [batch, 2] -> [batch, 2 * tp_size]
+            gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+            # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
+            gathered = gathered.view(batch_size, tp_size, 2)
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
         top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
         return top_tokens.squeeze(-1).to(torch.int64)

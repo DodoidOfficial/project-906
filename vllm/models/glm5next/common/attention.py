@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -17,6 +19,7 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
+from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     MergedColumnParallelLinear,
@@ -267,6 +270,13 @@ class Indexer(nn.Module):
         self.index_kpool_compress_gate = nn.Parameter(
             torch.empty(self.head_dim, hidden_size, dtype=_INDEXER_DTYPE)
         )
+        self._use_kpool_gate_gemv = (
+            os.environ.get("VLLM_GFX906_KPOOL_GATE_GEMV", "1") == "1"
+        )
+        self._kpool_gate_gemm = (
+            dispatch_unquantized_gemm() if self._use_kpool_gate_gemv else None
+        )
+        self._kpool_gate_fp16: torch.Tensor | None = None
 
         # no tensor parallel, just replicated
         self.wq_b = ReplicatedLinear(
@@ -401,10 +411,23 @@ class Indexer(nn.Module):
         # kpool: per-token gate score driving the softmax-weighted pool. Computed
         # from the same hidden_states that produced `k`, so it stays token-aligned.
         # F.linear(x, gate) = x @ gate.T  with gate [head_dim, hidden_size].
-        gate_score = F.linear(
-            hidden_states.to(self.index_kpool_compress_gate.dtype),
-            self.index_kpool_compress_gate,
-        )
+        if (
+            self._use_kpool_gate_gemv
+            and self._kpool_gate_gemm is not None
+            and hidden_states.dtype == torch.float16
+        ):
+            if self._kpool_gate_fp16 is None:
+                self._kpool_gate_fp16 = (
+                    self.index_kpool_compress_gate.data.to(torch.float16).contiguous()
+                )
+            gate_score = self._kpool_gate_gemm(
+                None, hidden_states, self._kpool_gate_fp16
+            ).to(self.index_kpool_compress_gate.dtype)
+        else:
+            gate_score = F.linear(
+                hidden_states.to(self.index_kpool_compress_gate.dtype),
+                self.index_kpool_compress_gate,
+            )
 
         # DeepGEMM's MQA-logits kernels (fp8_mqa_logits /
         # fp8_fp4_paged_mqa_logits) require num_heads in {32, 64}; this

@@ -309,6 +309,10 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
                 mm_inputs=mm_inputs,
             )
         self.on_prefill_end(num_reqs)
+        if not dummy_run:
+            from vllm import gfx906_step_split
+
+            gfx906_step_split.mark("draft_prefill_end")
 
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:

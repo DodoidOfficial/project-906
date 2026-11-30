@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import typing
 from collections.abc import Callable, Iterable
 
@@ -8,6 +9,7 @@ import torch.nn as nn
 
 from vllm import gfx906_ablate as _ablate
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -52,6 +54,8 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
+        self._use_eh_gemv = os.environ.get("VLLM_GFX906_MTP_EH_GEMV", "1") == "1"
+        self._eh_gemm = dispatch_unquantized_gemm() if self._use_eh_gemv else None
 
         # Reserve room for the incomplete pool tail and align the sparse MLA
         # buffer width to BLOCK_N=128.
@@ -117,7 +121,10 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.hnorm.weight,
             self.enorm.variance_epsilon,
         )
-        hidden_states = self.eh_proj(eh_input)
+        if self._use_eh_gemv and self._eh_gemm is not None:
+            hidden_states = self._eh_gemm(None, eh_input, self.eh_proj.weight)
+        else:
+            hidden_states = self.eh_proj(eh_input)
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.

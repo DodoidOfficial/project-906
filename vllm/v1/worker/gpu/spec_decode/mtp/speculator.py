@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch.nn as nn
 
 from vllm.v1.worker.gpu.spec_decode.eagle.utils import load_eagle_model
@@ -19,11 +21,16 @@ class MTPSpeculator(TargetDependentARSpeculator):
     ) -> nn.Module:
         draft_model = load_eagle_model(target_model, self.vllm_config)
         spec_config = self.vllm_config.speculative_config
-        draft_hf_config = (
-            spec_config.draft_model_config.hf_config
-            if spec_config is not None
-            else None
-        )
+        if spec_config is not None:
+            if os.environ.get("VLLM_GFX906_MTP_SHARE_TOPK", "1") == "1":
+                draft_hf_config = (
+                    getattr(spec_config.draft_model_config, "hf_text_config", None)
+                    or spec_config.draft_model_config.hf_config
+                )
+            else:
+                draft_hf_config = spec_config.draft_model_config.hf_config
+        else:
+            draft_hf_config = None
         # Detect index_share_for_mtp_iteration. When True, the proposer
         # toggles skip_topk so step 0 computes MTP's own indices and
         # steps 1+ reuse them.

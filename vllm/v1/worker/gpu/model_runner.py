@@ -2291,6 +2291,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
+        # gfx906 mark 0/4: sample_tokens begins (covers lm_head + logits all_gather + sampler).
+        gfx906_step_split.mark("sample_start")
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
