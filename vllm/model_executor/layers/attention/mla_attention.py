@@ -1196,6 +1196,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         prefill = attn_metadata.prefill
         if prefill is None:
             return False
+        if self.attn_backend.get_name() == "GFX906_MLA_SPARSE":
+            return True
         use_masked_mha = (
             self.prefill_backend is not None
             and self.impl.masked_mha_available  # type: ignore[attr-defined]
