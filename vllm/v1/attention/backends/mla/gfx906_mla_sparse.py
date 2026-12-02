@@ -20,6 +20,7 @@ import torch
 from vllm import envs
 from vllm import gfx906_ablate as _ablate
 from vllm.logger import init_logger
+from vllm.triton_utils import tl, triton
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
     SparseMLACommonImpl,
     SparseMLACommonMetadata,
@@ -47,6 +48,21 @@ def _cu_count(device: int) -> int:
         logger.warning("gfx906 sparse attention: cannot read multiProcessorCount (%s); "
                        "using split=1", exc)
         return 0
+
+
+def _selection_signature(row: torch.Tensor) -> tuple[int, int, int, int, int, str]:
+    """Return a canonical signature for cross-TP selection comparison."""
+    import hashlib
+
+    x = row.to(torch.int64)
+    x = x[x >= 0].sort().values.to(torch.int32).contiguous()
+    if x.numel() == 0:
+        return (0, 0, 0, 0, 0, "0" * 16)
+    digest = hashlib.sha256(x.cpu().numpy().tobytes()).hexdigest()[:16]
+    return (
+        int(x.numel()), int(x.min().item()), int(x.max().item()),
+        int(x.sum().item()), int((x.to(torch.int64) ** 2).sum().item()), digest,
+    )
 
 
 def sparse_attn_kv_splits(rows_heads: int, topk: int, cu_count: int,
@@ -194,6 +210,176 @@ class Gfx906MLASparseMetadataBuilder(SparseMLACommonMetadataBuilder):
         return None
 
 
+@triton.jit
+def _mla_sparse_paged_prefill_kernel(
+    q_ptr,
+    kv_cache_ptr,
+    indices_ptr,
+    block_table_ptr,
+    token_to_req_ptr,
+    output_ptr,
+    stride_q_row,
+    stride_q_head,
+    stride_kv_block,
+    stride_kv_token,
+    stride_indices_row,
+    stride_table_req,
+    stride_out_row,
+    stride_out_head,
+    num_rows,
+    num_cache_blocks,
+    num_requests,
+    TOPK: tl.constexpr,
+    PAGE_SIZE: tl.constexpr,
+    PAGE_TABLE_WIDTH: tl.constexpr,
+    NUM_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Single-load sparse MLA prefill kernel: loads each kv_c tile once and
+    reuses it for both Q@K^T and P@V."""
+    row = tl.program_id(0)
+    request = tl.load(token_to_req_ptr + row)
+    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+
+    head_offsets = tl.arange(0, BLOCK_M)
+    dim_offsets = tl.arange(0, HEAD_DIM)
+    col_offsets = tl.arange(0, BLOCK_N)
+    head_mask = head_offsets < NUM_HEADS
+
+    query = tl.load(
+        q_ptr
+        + row * stride_q_row
+        + head_offsets[:, None] * stride_q_head
+        + dim_offsets[None, :],
+        mask=head_mask[:, None],
+        other=0.0,
+    )
+
+    max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
+    normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
+    softmax_scale_log2: tl.constexpr = (HEAD_DIM ** -0.5) * 1.4426950408889634
+
+    num_tiles = tl.cdiv(TOPK, BLOCK_N)
+    for tile in range(0, num_tiles):
+        columns = tile * BLOCK_N + col_offsets
+        logical_token = tl.load(
+            indices_ptr + row * stride_indices_row + columns,
+            mask=columns < TOPK,
+            other=-1,
+        )
+        safe_token = tl.maximum(logical_token, 0)
+        logical_page = safe_token // PAGE_SIZE
+        page_offset = safe_token % PAGE_SIZE
+        valid = (
+            (request >= 0)
+            & (request < num_requests)
+            & (logical_token >= 0)
+            & (logical_page < PAGE_TABLE_WIDTH)
+        )
+        physical_page = tl.load(
+            block_table_ptr
+            + safe_request * stride_table_req
+            + tl.minimum(logical_page, PAGE_TABLE_WIDTH - 1),
+            mask=valid,
+            other=-1,
+        )
+        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+        safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+
+        kv = tl.load(
+            kv_cache_ptr
+            + safe_page[:, None] * stride_kv_block
+            + page_offset[:, None] * stride_kv_token
+            + dim_offsets[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+
+        scores = tl.dot(query, tl.trans(kv))
+        scores *= softmax_scale_log2
+        scores = tl.where(valid[None, :], scores, -1.0e20)
+
+        next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+        alpha = tl.math.exp2(max_value - next_max)
+        probs = tl.where(valid[None, :], tl.math.exp2(scores - next_max[:, None]), 0.0)
+        accumulator = tl.dot(probs.to(kv.dtype), kv, acc=accumulator * alpha[:, None])
+        normalizer = normalizer * alpha + tl.sum(probs, axis=1)
+        max_value = next_max
+
+    has_values = normalizer > 0
+    out_val = tl.where(
+        has_values[:, None], accumulator / tl.maximum(normalizer[:, None], 1.0e-20), 0.0
+    )
+    tl.store(
+        output_ptr
+        + row * stride_out_row
+        + head_offsets[:, None] * stride_out_head
+        + dim_offsets[None, :],
+        out_val,
+        mask=head_mask[:, None],
+    )
+
+
+def mla_sparse_paged_prefill(
+    q: torch.Tensor,
+    kv_c_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+) -> torch.Tensor:
+    """Single-load sparse MLA prefill over paged kv_c ``[num_blocks, page_size, D]``."""
+    Sq = q.shape[0]
+    if Sq == 0:
+        return torch.empty_like(q)
+    if Sq < 32:
+        from vllm.models.qwen4_exp.amd.ops.qsa import qsa_sparse_paged_attention
+
+        kv_4d = kv_c_cache.unsqueeze(2)
+        return qsa_sparse_paged_attention(
+            q, kv_4d, kv_4d, logical_indices, block_table, token_to_req
+        )
+
+    assert q.ndim == 3 and kv_c_cache.ndim == 3
+    assert q.stride(2) == 1 and kv_c_cache.stride(2) == 1
+    assert logical_indices.stride(1) == 1 and block_table.stride(1) == 1
+    assert token_to_req.stride(0) == 1
+    num_heads, head_dim = q.shape[1], q.shape[2]
+    block_m = max(8, triton.next_power_of_2(num_heads))
+    out = torch.empty_like(q)
+    _mla_sparse_paged_prefill_kernel[(Sq,)](
+        q,
+        kv_c_cache,
+        logical_indices,
+        block_table,
+        token_to_req,
+        out,
+        q.stride(0),
+        q.stride(1),
+        kv_c_cache.stride(0),
+        kv_c_cache.stride(1),
+        logical_indices.stride(0),
+        block_table.stride(0),
+        out.stride(0),
+        out.stride(1),
+        Sq,
+        kv_c_cache.shape[0],
+        block_table.shape[0],
+        TOPK=logical_indices.shape[1],
+        PAGE_SIZE=kv_c_cache.shape[1],
+        PAGE_TABLE_WIDTH=block_table.shape[1],
+        NUM_HEADS=num_heads,
+        HEAD_DIM=head_dim,
+        BLOCK_M=block_m,
+        BLOCK_N=16,
+        num_warps=2,
+        num_stages=2,
+    )
+    return out
+
+
 class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
     """Sparse-MLA decode via gather + Triton decode_attention_fwd (gfx906)."""
 
@@ -207,6 +393,9 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
         import os
         self._dsa_dense_prefill = (
             os.environ.get("VLLM_GFX906_DSA_DENSE_PREFILL", "0") == "1"
+        )
+        self._use_mla_sparse_prefill = (
+            os.environ.get("VLLM_GFX906_MLA_SPARSE_PREFILL", "0") == "1"
         )
         if self._dsa_dense_prefill:
             self._sparse_mla_force_dense_mha = True
@@ -249,6 +438,30 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
             self.kv_b_proj, q.dtype, D, self.num_heads, qk_nope, self.v_head_dim
         )
         q_nope = q[..., :qk_nope]  # [Sq, N, qk_nope] (qk_rope_head_dim==0 here)
+        num_decode = attn_metadata.num_decode_tokens
+        logical_indices = self.topk_indices_buffer[
+            num_decode : num_decode + Sq
+        ].to(torch.int32)
+        req_ids = attn_metadata.req_id_per_token[num_decode : num_decode + Sq]
+
+        if self._use_mla_sparse_prefill:
+            ql_nope = torch.bmm(
+                q_nope.transpose(0, 1), W_UK.permute(1, 2, 0)
+            ).transpose(0, 1).contiguous()
+            ql_nope.mul_(self.scale * math.sqrt(D))
+            sdpa_o = mla_sparse_paged_prefill(
+                ql_nope,
+                kv_c_and_k_pe_cache[..., :D],
+                logical_indices,
+                attn_metadata.block_table,
+                req_ids,
+            )  # [Sq, N, D]
+            attn_out = torch.bmm(
+                sdpa_o.transpose(0, 1), W_UV.permute(1, 0, 2)
+            ).transpose(0, 1)
+            output.copy_(attn_out.reshape(Sq, -1))
+            return
+
         ql_nope = torch.einsum("snh,lnh->snl", q_nope, W_UK)  # [Sq, N, D]
         # QSA scales internally by D**-0.5; rescale so the effective scale is
         # self.scale (MLA's 1/sqrt(qk_head_dim)).
@@ -256,10 +469,6 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
 
         # Paged kv_c as [num_blocks, block_size, 1, D] (MQA: one shared kv head).
         kv_paged = kv_c_and_k_pe_cache[..., :D].unsqueeze(2)
-        num_decode = attn_metadata.num_decode_tokens
-        logical_indices = self.topk_indices_buffer[
-            num_decode : num_decode + Sq
-        ].to(torch.int32)
 
         sdpa_o = qsa_sparse_paged_attention(
             ql_nope,
@@ -267,7 +476,7 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
             kv_paged,
             logical_indices,
             attn_metadata.block_table,
-            attn_metadata.req_id_per_token[num_decode : num_decode + Sq],
+            req_ids,
         )  # [Sq, N, D]
         attn_out = torch.einsum("snl,lnv->snv", sdpa_o, W_UV)  # [Sq, N, v_head_dim]
         output.copy_(attn_out.flatten(start_dim=-2))
@@ -295,6 +504,48 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
 
         topk_tokens = self.topk_indices_buffer.shape[1]
         topk_indices = self.topk_indices_buffer[:B]  # [B, topk_tokens] logical
+
+        # Diagnostic only: attention is permutation-invariant mathematically,
+        # but sorting tests whether gfx906 reduction order makes that false in
+        # practice. Keep padding at the end and preserve the valid set.
+        import os
+        if os.environ.get("VLLM_GFX906_SPARSE_SORT_SELECTION") == "1":
+            valid = topk_indices >= 0
+            sorted_indices = torch.sort(
+                torch.where(valid, topk_indices, torch.iinfo(topk_indices.dtype).max),
+                dim=1,
+            ).values
+            topk_indices = torch.where(
+                sorted_indices == torch.iinfo(topk_indices.dtype).max,
+                torch.full_like(sorted_indices, -1),
+                sorted_indices,
+            )
+
+        # Optional cross-check at the consumer boundary.  The indexer writes
+        # rows in flattened decode-token order; this records the exact rows
+        # sparse MLA consumes, including request ids and a cheap row checksum.
+        # It is specifically for detecting stale/misaligned rows after the
+        # indexer has returned, not a production validation path.
+        import os
+        if os.environ.get("VLLM_GFX906_SPARSE_INDEX_CONSUMER_TRACE") == "1":
+            if not getattr(self, "_consumer_trace_logged", False):
+                import json
+                import os
+                record = {
+                    "pid": os.getpid(),
+                    "B": B,
+                    "num_decode": num_decode,
+                    "req": attn_metadata.req_id_per_token[:B].detach().cpu().tolist(),
+                    "seq": attn_metadata.seq_lens[:B].detach().cpu().tolist(),
+                    "prefix": topk_indices[:, : min(16, topk_tokens)].detach().cpu().tolist(),
+                    "signatures": [_selection_signature(topk_indices[b]) for b in range(B)],
+                }
+                logger.info("gfx906 sparse consumer rows: %s", record)
+                path = os.environ.get("VLLM_GFX906_SPARSE_INDEX_TRACE_FILE")
+                if path:
+                    with open(f"{path}.{os.getpid()}", "a", encoding="utf-8") as f:
+                        f.write(json.dumps(record) + "\n")
+                self._consumer_trace_logged = True
 
         kv_rows, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size
@@ -376,6 +627,35 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
             v_scale=getattr(layer, "_k_scale", None),
             is_mla=True,
         )
+
+        # Real-weight served diagnostic: compare the production Triton result
+        # with an independent dense reference over exactly the same gathered
+        # rows.  This isolates sparse MLA math/gather from indexer selection.
+        # It is deliberately opt-in and does not replace the production result.
+        import os
+        if os.environ.get("VLLM_GFX906_SPARSE_DECODE_REFERENCE") == "1":
+            ref = torch.zeros_like(o)
+            ref_lse = torch.zeros_like(lse)
+            k_ref = kv_c_cache_c[:, 0, :].view(B, topk_tokens, self.kv_lora_rank)
+            for b in range(B):
+                n = int(valid_counts[b].item())
+                if n <= 0:
+                    continue
+                scores = torch.einsum(
+                    "hd,nd->hn", q[b].float(), k_ref[b, :n].float()
+                ) * self.scale
+                ref_lse[b] = torch.logsumexp(scores, dim=-1).to(ref_lse.dtype)
+                ref[b] = torch.softmax(scores, dim=-1).to(k_ref.dtype) @ k_ref[b, :n]
+            err = (o.float() - ref.float()).abs()
+            if not getattr(self, "_reference_logged", False):
+                logger.info(
+                    "gfx906 sparse MLA reference: max_abs=%.6g mean_abs=%.6g "
+                    "max_lse_abs=%.6g topk=%d B=%d",
+                    err.max().item(), err.mean().item(),
+                    (lse.float() - ref_lse.float()).abs().max().item(),
+                    topk_tokens, B,
+                )
+                self._reference_logged = True
         return o, lse
 
 

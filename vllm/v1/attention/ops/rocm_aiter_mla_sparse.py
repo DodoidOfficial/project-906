@@ -1170,6 +1170,14 @@ def fp8_mqa_logits_tiled(
     not just closeness -- the same gate shape the indexer dtype port needs.
     """
     from vllm import envs
+    import os
+
+    if os.environ.get("VLLM_GFX906_MQA_LOGITS_TUNE", "0") == "1":
+        block_m = 16
+        block_n = 64
+        num_warps = 2
+    else:
+        num_warps = 4
 
     k_fp8, scale = kv
     M, H, D = q.shape
@@ -1204,7 +1212,7 @@ def fp8_mqa_logits_tiled(
         q16.stride(0), q16.stride(1),
         k16.stride(0),
         out.stride(0),
-        H=H, D=D, BLOCK_M=block_m, BLOCK_N=block_n,
+        H=H, D=D, BLOCK_M=block_m, BLOCK_N=block_n, num_warps=num_warps,
     )
     return out
 
