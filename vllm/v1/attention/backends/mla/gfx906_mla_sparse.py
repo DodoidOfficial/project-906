@@ -240,10 +240,11 @@ def _mla_sparse_paged_prefill_kernel(
     """Single-load sparse MLA prefill kernel: loads each kv_c tile once and
     reuses it for both Q@K^T and P@V."""
     row = tl.program_id(0)
+    head_base = tl.program_id(1) * BLOCK_M
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
 
-    head_offsets = tl.arange(0, BLOCK_M)
+    head_offsets = head_base + tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
     col_offsets = tl.arange(0, BLOCK_N)
     head_mask = head_offsets < NUM_HEADS
@@ -347,9 +348,10 @@ def mla_sparse_paged_prefill(
     assert logical_indices.stride(1) == 1 and block_table.stride(1) == 1
     assert token_to_req.stride(0) == 1
     num_heads, head_dim = q.shape[1], q.shape[2]
-    block_m = max(8, triton.next_power_of_2(num_heads))
+    block_m = 8
+    num_head_groups = triton.cdiv(num_heads, block_m)
     out = torch.empty_like(q)
-    _mla_sparse_paged_prefill_kernel[(Sq,)](
+    _mla_sparse_paged_prefill_kernel[(Sq, num_head_groups)](
         q,
         kv_c_cache,
         logical_indices,

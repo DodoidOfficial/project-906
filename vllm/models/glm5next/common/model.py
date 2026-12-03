@@ -871,6 +871,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 "with sequence-parallel MoE yet."
             )
 
+        self._pp_pack_mhc = os.environ.get("VLLM_GFX906_PP_PACK_MHC", "0") == "1"
+        self._pp_pack_dtype: torch.dtype | None = None
+
         world_size = get_tensor_model_parallel_world_size()
         assert config.num_attention_heads % world_size == 0, (
             "num_attention_heads must be divisible by world_size"
@@ -878,6 +881,14 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _pp_mhc_layout(self, dtype: torch.dtype) -> tuple[int, int, int, int, int]:
+        n = self.config.hc_mult
+        b_hs = self.config.hidden_size * dtype.itemsize
+        b_res = n * self.config.hidden_size * dtype.itemsize
+        b_post = n * 4
+        b_comb = n * n * 4
+        return b_hs, b_res, b_post, b_comb, b_hs + b_res + b_post + b_comb
 
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
@@ -897,6 +908,16 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     ),
                     "residual": torch.zeros(
                         (batch_size, hidden_size), dtype=dtype, device=device
+                    ),
+                }
+            )
+        if self._pp_pack_mhc:
+            self._pp_pack_dtype = dtype
+            _, _, _, _, total_bytes = self._pp_mhc_layout(dtype)
+            return IntermediateTensors(
+                {
+                    "mhc_packed": torch.zeros(
+                        (batch_size, total_bytes), dtype=torch.uint8, device=device
                     ),
                 }
             )
@@ -957,11 +978,36 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             comb = None
         else:
             assert intermediate_tensors is not None
-            hidden_states = intermediate_tensors["hidden_states"]
-            residual = intermediate_tensors["residual"]
-            # Absent for non-mHC configs.
-            post = intermediate_tensors.tensors.get("post")
-            comb = intermediate_tensors.tensors.get("comb")
+            if "mhc_packed" in intermediate_tensors.tensors:
+                packed = intermediate_tensors["mhc_packed"]
+                B = packed.shape[0]
+                act_dtype = self._pp_pack_dtype
+                if act_dtype is None:
+                    act_dtype = self._active_layers[0].input_layernorm.weight.dtype
+                b_hs, b_res, b_post, _, _ = self._pp_mhc_layout(act_dtype)
+                o1 = b_hs
+                o2 = o1 + b_res
+                o3 = o2 + b_post
+                n = self.config.hc_mult
+                h = self.config.hidden_size
+                hidden_states = (
+                    packed[:, :o1].contiguous().view(act_dtype).view(B, h)
+                )
+                residual = (
+                    packed[:, o1:o2].contiguous().view(act_dtype).view(B, n, h)
+                )
+                post = (
+                    packed[:, o2:o3].contiguous().view(torch.float32).view(B, n, 1)
+                )
+                comb = (
+                    packed[:, o3:].contiguous().view(torch.float32).view(B, n, n)
+                )
+            else:
+                hidden_states = intermediate_tensors["hidden_states"]
+                residual = intermediate_tensors["residual"]
+                # Absent for non-mHC configs.
+                post = intermediate_tensors.tensors.get("post")
+                comb = intermediate_tensors.tensors.get("comb")
 
         full_num_tokens = positions.shape[0]
         if self.is_sequence_parallel:
@@ -981,6 +1027,19 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             )
 
         if not get_pp_group().is_last_rank:
+            if self._pp_pack_mhc and post is not None:
+                assert comb is not None and residual is not None
+                B = hidden_states.shape[0]
+                packed = torch.cat(
+                    [
+                        hidden_states.contiguous().view(torch.uint8).view(B, -1),
+                        residual.contiguous().view(torch.uint8).view(B, -1),
+                        post.contiguous().view(torch.uint8).view(B, -1),
+                        comb.contiguous().view(torch.uint8).view(B, -1),
+                    ],
+                    dim=1,
+                )
+                return IntermediateTensors({"mhc_packed": packed})
             tensors = {"hidden_states": hidden_states, "residual": residual}
             if post is not None:
                 assert comb is not None

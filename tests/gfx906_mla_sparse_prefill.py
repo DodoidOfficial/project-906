@@ -64,6 +64,7 @@ check_case("small_fallback", Sq=16)
 check_case("sq64_p128", Sq=64, page_size=128)
 check_case("sq512_p64", Sq=512, page_size=64)
 check_case("sq2048_p128_strided", Sq=2048, page_size=128, extra_stride=64)
+check_case("sq2048_tp4_h16", Sq=2048, H=16, page_size=128, extra_stride=64)
 check_case("multi_req_empty_row", Sq=128, page_size=128, extra_stride=64, num_reqs=3, all_neg_one_row=True)
 
 if failures == 0:
