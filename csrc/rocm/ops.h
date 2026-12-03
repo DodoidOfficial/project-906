@@ -113,3 +113,7 @@ void paged_attention(
     const std::string& kv_cache_dtype, torch::Tensor& k_scale,
     torch::Tensor& v_scale, const std::optional<torch::Tensor>& fp8_out_scale,
     const std::string& mfma_type);
+
+torch::Tensor mla_sparse_paged_prefill_gfx906(
+    torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor logical_indices,
+    torch::Tensor block_table, torch::Tensor token_to_req);

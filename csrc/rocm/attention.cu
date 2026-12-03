@@ -3847,3 +3847,278 @@ void paged_attention(
 #undef MAX
 #undef MIN
 #undef DIVIDE_ROUND_UP
+
+namespace {
+
+template <int NUM_WAVES, int HEADS_PER_WAVE, int BLOCK_N = 8>
+__global__ void __launch_bounds__(NUM_WAVES * 64)
+mla_sparse_paged_prefill_gfx906_kernel(
+    const half* __restrict__ q_ptr,
+    const half* __restrict__ kv_cache_ptr,
+    const int32_t* __restrict__ indices_ptr,
+    const int32_t* __restrict__ block_table_ptr,
+    const int32_t* __restrict__ token_to_req_ptr,
+    half* __restrict__ out_ptr,
+    const int64_t stride_q_row,
+    const int64_t stride_q_head,
+    const int64_t stride_kv_block,
+    const int64_t stride_kv_token,
+    const int64_t stride_indices_row,
+    const int64_t stride_table_req,
+    const int64_t stride_out_row,
+    const int64_t stride_out_head,
+    const int32_t num_rows,
+    const int32_t num_cache_blocks,
+    const int32_t num_requests,
+    const int32_t topk,
+    const int32_t page_size,
+    const int32_t page_table_width) {
+  const int32_t row = blockIdx.x;
+  if (row >= num_rows) return;
+
+  const int tid = threadIdx.x;
+  const int w = tid >> 6;
+  const int tl = tid & 63;
+
+  const int32_t request = token_to_req_ptr[row];
+  const int32_t safe_request = max(0, min(request, num_requests - 1));
+
+  union Vec8 {
+    uint4 u;
+    half2 h[4];
+  };
+
+  Vec8 q_reg[HEADS_PER_WAVE];
+  float acc[HEADS_PER_WAVE][8];
+  float max_val[HEADS_PER_WAVE];
+  float norm[HEADS_PER_WAVE];
+
+  #pragma unroll
+  for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
+    const int head = w * HEADS_PER_WAVE + hi;
+    q_reg[hi].u = *reinterpret_cast<const uint4*>(
+        q_ptr + (int64_t)row * stride_q_row +
+        (int64_t)head * stride_q_head + tl * 8);
+    max_val[hi] = -1.0e20f;
+    norm[hi] = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) acc[hi][e] = 0.0f;
+  }
+
+  __shared__ uint4 kv_lds[BLOCK_N][64];
+  __shared__ uint8_t valid_lds[BLOCK_N];
+  __shared__ int64_t kv_off_lds[BLOCK_N];
+
+  // (512 ** -0.5) * log2(e)
+  constexpr float softmax_scale_log2 =
+      0.04419417382415922f * 1.4426950408889634f;
+
+  for (int32_t tile_base = 0; tile_base < topk; tile_base += BLOCK_N) {
+    if (tid < BLOCK_N) {
+      const int32_t col = tile_base + tid;
+      bool v = false;
+      int64_t kv_off = 0;
+      if (col < topk && request >= 0 && request < num_requests) {
+        const int32_t ltok =
+            indices_ptr[(int64_t)row * stride_indices_row + col];
+        if (ltok >= 0) {
+          const int32_t lpage = ltok / page_size;
+          if (lpage < page_table_width) {
+            const int32_t ppage =
+                block_table_ptr[(int64_t)safe_request * stride_table_req +
+                                lpage];
+            if (ppage >= 0 && ppage < num_cache_blocks) {
+              v = true;
+              const int32_t poff = ltok % page_size;
+              kv_off = (int64_t)ppage * stride_kv_block +
+                       (int64_t)poff * stride_kv_token;
+            }
+          }
+        }
+      }
+      valid_lds[tid] = v ? 1 : 0;
+      kv_off_lds[tid] = kv_off;
+    }
+    __syncthreads();
+
+    int any_valid = 0;
+    #pragma unroll
+    for (int j = 0; j < BLOCK_N; ++j) any_valid |= valid_lds[j];
+    if (!any_valid) {
+      __syncthreads();
+      continue;
+    }
+
+    // Cooperative KV load: BLOCK_N=8 rows across NUM_WAVES waves.
+    constexpr int LOAD_ROWS_PER_WAVE = BLOCK_N / NUM_WAVES;
+    #pragma unroll
+    for (int s = 0; s < LOAD_ROWS_PER_WAVE; ++s) {
+      const int j = w * LOAD_ROWS_PER_WAVE + s;
+      if (valid_lds[j]) {
+        kv_lds[j][tl] = *reinterpret_cast<const uint4*>(
+            kv_cache_ptr + kv_off_lds[j] + tl * 8);
+      }
+    }
+    __syncthreads();
+
+    float scores[HEADS_PER_WAVE][BLOCK_N];
+    #pragma unroll
+    for (int j = 0; j < BLOCK_N; ++j) {
+      if (!valid_lds[j]) {
+        #pragma unroll
+        for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
+          scores[hi][j] = -1.0e20f;
+        }
+        continue;
+      }
+      Vec8 k_vec;
+      k_vec.u = kv_lds[j][tl];
+      #pragma unroll
+      for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
+        float dot = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          dot = __ockl_fdot2(q_reg[hi].h[i], k_vec.h[i], dot, true);
+        }
+        #pragma unroll
+        for (int off = 32; off >= 1; off >>= 1) {
+          dot += __shfl_xor(dot, off, 64);
+        }
+        scores[hi][j] = dot * softmax_scale_log2;
+      }
+    }
+
+    #pragma unroll
+    for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
+      float tile_max = -1.0e20f;
+      #pragma unroll
+      for (int j = 0; j < BLOCK_N; ++j) {
+        tile_max = fmaxf(tile_max, scores[hi][j]);
+      }
+      const float next_max = fmaxf(max_val[hi], tile_max);
+      const float alpha = exp2f(max_val[hi] - next_max);
+      float tile_sum = 0.0f;
+      #pragma unroll
+      for (int j = 0; j < BLOCK_N; ++j) {
+        const float p = valid_lds[j] ? exp2f(scores[hi][j] - next_max) : 0.0f;
+        scores[hi][j] = p;
+        tile_sum += p;
+      }
+      #pragma unroll
+      for (int e = 0; e < 8; ++e) acc[hi][e] *= alpha;
+      norm[hi] = norm[hi] * alpha + tile_sum;
+      max_val[hi] = next_max;
+    }
+
+    #pragma unroll
+    for (int j = 0; j < BLOCK_N; ++j) {
+      if (!valid_lds[j]) continue;
+      Vec8 v_vec;
+      v_vec.u = kv_lds[j][tl];
+      float vf[8];
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const float2 p2 = __half22float2(v_vec.h[i]);
+        vf[2 * i] = p2.x;
+        vf[2 * i + 1] = p2.y;
+      }
+      #pragma unroll
+      for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
+        const float p = scores[hi][j];
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          acc[hi][e] = fmaf(p, vf[e], acc[hi][e]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  #pragma unroll
+  for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
+    const int head = w * HEADS_PER_WAVE + hi;
+    const float inv_norm =
+        (norm[hi] > 0.0f) ? (1.0f / fmaxf(norm[hi], 1.0e-20f)) : 0.0f;
+    Vec8 out_vec;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      out_vec.h[i] = __halves2half2(
+          __float2half_rn(acc[hi][2 * i] * inv_norm),
+          __float2half_rn(acc[hi][2 * i + 1] * inv_norm));
+    }
+    *reinterpret_cast<uint4*>(
+        out_ptr + (int64_t)row * stride_out_row +
+        (int64_t)head * stride_out_head + tl * 8) = out_vec.u;
+  }
+}
+
+}  // namespace
+
+torch::Tensor mla_sparse_paged_prefill_gfx906(
+    torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor logical_indices,
+    torch::Tensor block_table, torch::Tensor token_to_req) {
+  TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kHalf,
+              "mla_sparse_paged_prefill_gfx906: q must be fp16 CUDA tensor");
+  TORCH_CHECK(kv_c_cache.is_cuda() && kv_c_cache.dtype() == torch::kHalf,
+              "mla_sparse_paged_prefill_gfx906: kv_c_cache must be fp16");
+  TORCH_CHECK(q.dim() == 3 && kv_c_cache.dim() == 3,
+              "mla_sparse_paged_prefill_gfx906: expected 3D q and kv_c_cache");
+  TORCH_CHECK(q.size(2) == 512 && kv_c_cache.size(2) == 512,
+              "mla_sparse_paged_prefill_gfx906: head_dim must be 512");
+  TORCH_CHECK(q.stride(2) == 1 && kv_c_cache.stride(2) == 1,
+              "mla_sparse_paged_prefill_gfx906: last dim must be contiguous");
+  TORCH_CHECK(logical_indices.is_contiguous() && block_table.is_contiguous() &&
+                  token_to_req.is_contiguous(),
+              "mla_sparse_paged_prefill_gfx906: index tensors must be contiguous");
+
+  const int64_t num_rows = q.size(0);
+  const int64_t num_heads = q.size(1);
+  TORCH_CHECK(num_heads == 4 || num_heads == 8 || num_heads == 16,
+              "mla_sparse_paged_prefill_gfx906: num_heads must be 4, 8, or 16");
+
+  torch::Tensor out = torch::empty_like(q);
+  if (num_rows == 0) return out;
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+
+  dim3 grid((uint32_t)num_rows, 1, 1);
+
+  const half* q_ptr = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
+  const half* kv_ptr =
+      reinterpret_cast<const half*>(kv_c_cache.data_ptr<at::Half>());
+  half* out_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
+  const int32_t* idx_ptr = logical_indices.data_ptr<int32_t>();
+  const int32_t* bt_ptr = block_table.data_ptr<int32_t>();
+  const int32_t* t2r_ptr = token_to_req.data_ptr<int32_t>();
+
+  if (num_heads == 4) {
+    mla_sparse_paged_prefill_gfx906_kernel<4, 1, 8>
+        <<<grid, dim3(256, 1, 1), 0, stream>>>(
+            q_ptr, kv_ptr, idx_ptr, bt_ptr, t2r_ptr, out_ptr, q.stride(0),
+            q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
+            logical_indices.stride(0), block_table.stride(0), out.stride(0),
+            out.stride(1), (int32_t)num_rows, (int32_t)kv_c_cache.size(0),
+            (int32_t)block_table.size(0), (int32_t)logical_indices.size(1),
+            (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1));
+  } else if (num_heads == 8) {
+    mla_sparse_paged_prefill_gfx906_kernel<4, 2, 8>
+        <<<grid, dim3(256, 1, 1), 0, stream>>>(
+            q_ptr, kv_ptr, idx_ptr, bt_ptr, t2r_ptr, out_ptr, q.stride(0),
+            q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
+            logical_indices.stride(0), block_table.stride(0), out.stride(0),
+            out.stride(1), (int32_t)num_rows, (int32_t)kv_c_cache.size(0),
+            (int32_t)block_table.size(0), (int32_t)logical_indices.size(1),
+            (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1));
+  } else {
+    mla_sparse_paged_prefill_gfx906_kernel<8, 2, 8>
+        <<<grid, dim3(512, 1, 1), 0, stream>>>(
+            q_ptr, kv_ptr, idx_ptr, bt_ptr, t2r_ptr, out_ptr, q.stride(0),
+            q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
+            logical_indices.stride(0), block_table.stride(0), out.stride(0),
+            out.stride(1), (int32_t)num_rows, (int32_t)kv_c_cache.size(0),
+            (int32_t)block_table.size(0), (int32_t)logical_indices.size(1),
+            (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1));
+  }
+  return out;
+}

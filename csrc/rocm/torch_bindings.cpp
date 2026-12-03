@@ -123,6 +123,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "dense_gemv_i8_m4_gfx906(Tensor weight, Tensor scale, Tensor x, int kchunk) -> Tensor");
   rocm_ops.impl("dense_gemv_i8_m4_gfx906", torch::kCUDA, &dense_gemv_i8_m4_gfx906);
 
+  rocm_ops.def(
+      "mla_sparse_paged_prefill_gfx906(Tensor q, Tensor kv_c_cache, Tensor logical_indices, Tensor block_table, Tensor token_to_req) -> Tensor");
+  rocm_ops.impl("mla_sparse_paged_prefill_gfx906", torch::kCUDA,
+                &mla_sparse_paged_prefill_gfx906);
+
   // M=1 fused moe_align + count_and_sort for gfx906 (C1 stage 1;
   // E=256, topk=8, block_size=1). One 128-thread CTA replaces the
   // two-kernel generic chain for the decode shape.

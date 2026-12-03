@@ -348,6 +348,18 @@ def mla_sparse_paged_prefill(
     assert logical_indices.stride(1) == 1 and block_table.stride(1) == 1
     assert token_to_req.stride(0) == 1
     num_heads, head_dim = q.shape[1], q.shape[2]
+    import os
+
+    if (
+        os.environ.get("VLLM_GFX906_MLA_SPARSE_PREFILL_HIP", "0") == "1"
+        and head_dim == 512
+        and num_heads in (4, 8, 16)
+        and q.dtype == torch.float16
+        and kv_c_cache.dtype == torch.float16
+    ):
+        return torch.ops._rocm_C.mla_sparse_paged_prefill_gfx906(
+            q, kv_c_cache, logical_indices, block_table, token_to_req
+        )
     block_m = 8
     num_head_groups = triton.cdiv(num_heads, block_m)
     out = torch.empty_like(q)
