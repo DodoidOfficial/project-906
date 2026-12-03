@@ -561,6 +561,29 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
                         f.write(json.dumps(record) + "\n")
                 self._consumer_trace_logged = True
 
+        if (
+            os.environ.get("VLLM_GFX906_MLA_SPARSE_DECODE_HIP", "0") == "1"
+            and self.kv_lora_rank == 512
+            and H in (4, 8, 16)
+            and D == 576
+            and q.dtype == torch.float16
+            and kv_c_and_k_pe_cache.dtype == torch.float16
+            and kv_c_and_k_pe_cache.dim() == 3
+            and kv_c_and_k_pe_cache.shape[2] == 576
+            and not _ablate.on("attn_sparse_decode")
+        ):
+            bt = attn_metadata.block_table.index_select(
+                0, attn_metadata.req_id_per_token[:B]
+            )
+            o, lse = torch.ops._rocm_C.mla_sparse_paged_decode_gfx906(
+                q.contiguous(),
+                kv_c_and_k_pe_cache,
+                topk_indices.contiguous(),
+                bt.contiguous(),
+                float(self.scale),
+            )
+            return o, lse.to(q.dtype)
+
         kv_rows, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size
         )

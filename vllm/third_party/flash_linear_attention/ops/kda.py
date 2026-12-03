@@ -515,6 +515,23 @@ class FusedRMSNormGated(CustomOp):
         prenorm: bool = False,
         residual_in_fp32: bool = False,
     ) -> torch.Tensor:
+        import os
+
+        if (
+            os.environ.get("VLLM_GFX906_KDA_AUX_HIP", "0") == "1"
+            and residual is None
+            and not prenorm
+            and self.bias is None
+            and x.is_cuda
+            and x.dtype == torch.float16
+            and g.dtype == torch.float16
+            and x.shape[-1] == 128
+            and x.numel() == g.numel()
+            and (self.weight is None or self.weight.dtype == torch.float16)
+        ):
+            return torch.ops._rocm_C.rms_norm_gated_gfx906(
+                x, g, self.weight, float(self.eps), self.activation == "sigmoid"
+            )
         return rms_norm_gated(
             x,
             g,

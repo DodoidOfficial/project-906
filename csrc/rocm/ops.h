@@ -117,3 +117,41 @@ void paged_attention(
 torch::Tensor mla_sparse_paged_prefill_gfx906(
     torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor logical_indices,
     torch::Tensor block_table, torch::Tensor token_to_req);
+
+std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_decode_gfx906(
+    torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor topk_indices,
+    torch::Tensor block_table, double scale);
+
+torch::Tensor mhc_post_gfx906(
+    torch::Tensor x, torch::Tensor residual,
+    torch::Tensor post_layer_mix, torch::Tensor comb_res_mix);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> mhc_pre_gfx906(
+    torch::Tensor residual, torch::Tensor fn,
+    torch::Tensor hc_scale, torch::Tensor hc_base,
+    double rms_eps, double hc_pre_eps, double hc_sinkhorn_eps,
+    double hc_post_mult_value, int64_t sinkhorn_repeat,
+    std::optional<torch::Tensor> norm_weight, double norm_eps);
+
+std::tuple<torch::Tensor, torch::Tensor> kda_fg_b_proj_gfx906(
+    torch::Tensor f_a, torch::Tensor w_f, torch::Tensor g_a, torch::Tensor w_g);
+
+torch::Tensor rms_norm_gated_gfx906(
+    torch::Tensor x, torch::Tensor g, std::optional<torch::Tensor> weight,
+    double eps, bool is_sigmoid);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+mhc_fused_post_pre_gfx906(
+    torch::Tensor x, torch::Tensor residual,
+    torch::Tensor post_layer_mix, torch::Tensor comb_res_mix,
+    torch::Tensor fn, torch::Tensor hc_scale, torch::Tensor hc_base,
+    double rms_eps, double hc_pre_eps, double hc_sinkhorn_eps,
+    double hc_post_mult_value, int64_t sinkhorn_repeat,
+    std::optional<torch::Tensor> norm_weight, double norm_eps);
+
+std::tuple<torch::Tensor, torch::Tensor> kda_fg_b_proj_gfx906(
+    torch::Tensor f_a, torch::Tensor w_f, torch::Tensor g_a, torch::Tensor w_g);
+
+torch::Tensor rms_norm_gated_gfx906(
+    torch::Tensor x, torch::Tensor g, std::optional<torch::Tensor> weight,
+    double eps, bool is_sigmoid);

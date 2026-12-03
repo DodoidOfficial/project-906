@@ -128,6 +128,33 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("mla_sparse_paged_prefill_gfx906", torch::kCUDA,
                 &mla_sparse_paged_prefill_gfx906);
 
+  rocm_ops.def(
+      "mla_sparse_paged_decode_gfx906(Tensor q, Tensor kv_c_cache, Tensor topk_indices, Tensor block_table, float scale) -> (Tensor, Tensor)");
+  rocm_ops.impl("mla_sparse_paged_decode_gfx906", torch::kCUDA,
+                &mla_sparse_paged_decode_gfx906);
+
+  rocm_ops.def(
+      "mhc_post_gfx906(Tensor x, Tensor residual, Tensor post_layer_mix, Tensor comb_res_mix) -> Tensor");
+  rocm_ops.impl("mhc_post_gfx906", torch::kCUDA, &mhc_post_gfx906);
+
+  rocm_ops.def(
+      "mhc_pre_gfx906(Tensor residual, Tensor fn, Tensor hc_scale, Tensor hc_base, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult_value, int sinkhorn_repeat, Tensor? norm_weight, float norm_eps) -> (Tensor, Tensor, Tensor)");
+  rocm_ops.impl("mhc_pre_gfx906", torch::kCUDA, &mhc_pre_gfx906);
+
+  rocm_ops.def(
+      "mhc_fused_post_pre_gfx906(Tensor x, Tensor residual, Tensor post_layer_mix, Tensor comb_res_mix, Tensor fn, Tensor hc_scale, Tensor hc_base, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult_value, int sinkhorn_repeat, Tensor? norm_weight, float norm_eps) -> (Tensor, Tensor, Tensor, Tensor)");
+  rocm_ops.impl("mhc_fused_post_pre_gfx906", torch::kCUDA,
+                &mhc_fused_post_pre_gfx906);
+
+  rocm_ops.def(
+      "kda_fg_b_proj_gfx906(Tensor f_a, Tensor w_f, Tensor g_a, Tensor w_g) -> (Tensor, Tensor)");
+  rocm_ops.impl("kda_fg_b_proj_gfx906", torch::kCUDA, &kda_fg_b_proj_gfx906);
+
+  rocm_ops.def(
+      "rms_norm_gated_gfx906(Tensor x, Tensor g, Tensor? weight, float eps, bool is_sigmoid) -> Tensor");
+  rocm_ops.impl("rms_norm_gated_gfx906", torch::kCUDA,
+                &rms_norm_gated_gfx906);
+
   // M=1 fused moe_align + count_and_sort for gfx906 (C1 stage 1;
   // E=256, topk=8, block_size=1). One 128-thread CTA replaces the
   // two-kernel generic chain for the decode shape.
