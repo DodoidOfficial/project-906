@@ -2414,6 +2414,38 @@ def _log_kv_group_breakdown(kv_cache_config: KVCacheConfig) -> None:
             file=sys.stderr,
             flush=True,
         )
+    # AUTHORITATIVE cross-check. `bytes_per_block * num_blocks` IS the backing
+    # allocation, so tensor.size / num_blocks is the allocator's real stride --
+    # no inference needed. The computed `stride` above is this diagnostic's own
+    # arithmetic and has been wrong by 16x on a real boot (printed 12.71 MiB
+    # while 4.24 GiB yielded only 21 blocks, i.e. ~207 MiB), so it is printed
+    # next to the truth and any disagreement is loud.
+    if num_blocks:
+        sizes = sorted({int(t.size) for t in kv_cache_config.kv_cache_tensors})
+        truth = [s / num_blocks for s in sizes]
+        worst = max(truth) if truth else 0
+        print(
+            f"[kv-group] ALLOCATOR TRUTH: tensor.size/num_blocks = "
+            f"{[round(x) for x in truth]} B over {len(sizes)} distinct tensor "
+            f"size(s); computed max-over-groups = {stride} B",
+            file=sys.stderr,
+            flush=True,
+        )
+        if worst and abs(worst - stride) / worst > 0.01:
+            print(
+                f"[kv-group] *** MISMATCH: allocator stride {worst:,.0f} B vs "
+                f"computed {stride:,} B ({worst / stride:.2f}x). The computed "
+                f"value is WRONG; quote the allocator's. ***",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                "[kv-group] stride agrees with the allocator (within 1%)",
+                file=sys.stderr,
+                flush=True,
+            )
+
     if alias_sum > stride:
         # NOT a problem, and this line used to say it was. Groups all start at
         # byte offset 0 of the same backing buffer ("cache groups overlay each
