@@ -882,6 +882,32 @@ class BlockPool:
             blocks: A list of blocks to touch.
 
         """
+        if self.large_block_factor != 1:
+            assert self.free_large_block_queue is not None
+            N = self.large_block_factor
+            for block in blocks:
+                if block.ref_cnt == 0 and not block.is_null:
+                    if block.block_id < len(self.large_block_metas) and \
+                            self.large_block_metas[block.block_id].large_block is block:
+                        # Whole-large-block re-touch (mamba).
+                        self.free_large_block_queue.remove(block)
+                        meta = self.large_block_metas[block.block_id]
+                        meta.num_small_in_use = N
+                        meta.next_small_idx = N
+                    else:
+                        parent = self.large_block_metas[block.block_id // N]
+                        if parent.num_small_in_use == 0 and parent.next_small_idx == 0:
+                            # Parent was recycled; pull it back out of free-large.
+                            self.free_large_block_queue.remove(parent.large_block)
+                        slot = (block.block_id % N) + 1
+                        if parent.next_small_idx < slot:
+                            parent.next_small_idx = slot
+                        parent.num_small_in_use += 1
+                block.ref_cnt += 1
+                if self.metrics_collector:
+                    self.metrics_collector.on_block_accessed(block)
+            return
+
         for block in blocks:
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
@@ -895,15 +921,50 @@ class BlockPool:
         """Return whether a block can be mutated by its sole owner."""
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
 
-    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
+    def free_blocks(
+        self,
+        ordered_blocks: Iterable[KVCacheBlock],
+        large_block: bool = False,
+    ) -> None:
         """Free a list of blocks. The blocks should be ordered by their
         eviction priority, where the first block will be evicted first.
 
         Args:
             ordered_blocks: A list of blocks to free ordered by their eviction
                 priority.
+            large_block: hierarchical mode only -- the ids are LARGE ids and each
+                corresponding parent is reset wholesale.
 
         """
+        if self.large_block_factor != 1:
+            assert self.free_large_block_queue is not None
+            N = self.large_block_factor
+            recycle: list[KVCacheBlock] = []
+            for block in ordered_blocks:
+                if block.pool is not None and block.pool is not self:
+                    block.pool.free_blocks([block], large_block=large_block)
+                    continue
+                block.ref_cnt -= 1
+                if large_block:
+                    if block.ref_cnt == 0 and not block.is_null:
+                        meta = self.large_block_metas[block.block_id]
+                        meta.num_small_in_use = 0
+                        meta.next_small_idx = 0
+                        recycle.append(block)
+                else:
+                    if block.ref_cnt == 0 and not block.is_null:
+                        parent = self.large_block_metas[block.block_id // N]
+                        parent.num_small_in_use -= 1
+                        # Recycle the parent only once every small is free AND
+                        # its cursor was fully consumed -- the anti-fragmentation
+                        # rule (smalls freed while partial are not recyclable).
+                        if parent.num_small_in_use == 0 and parent.next_small_idx == N:
+                            parent.next_small_idx = 0
+                            recycle.append(parent.large_block)
+            # LIFO reuse of whole parents for locality.
+            self.free_large_block_queue.prepend_n(recycle)
+            return
+
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
         blocks_to_evict_first = []

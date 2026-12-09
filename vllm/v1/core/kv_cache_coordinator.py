@@ -122,6 +122,8 @@ class KVCacheCoordinator(ABC):
             hash_block_size=hash_block_size,
             enable_kv_cache_events=enable_kv_cache_events,
             metrics_collector=metrics_collector,
+            large_block_factor=getattr(
+                kv_cache_config, "mamba_large_block_factor", 1),
         )
 
         # KV cache group indices that get the EAGLE last-block drop.

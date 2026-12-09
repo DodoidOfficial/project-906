@@ -1495,6 +1495,7 @@ class KVCacheConfig:
     """The KV cache configuration of a model."""
 
     num_blocks: int
+
     """The number of KV cache blocks"""
     kv_cache_tensors: list[KVCacheTensor]
     """How should model runner initialize the KV cache tensors for each layer"""
@@ -1626,3 +1627,8 @@ class KVCacheConfig:
         bytes to NaN/Inf. Uniform-precision caches skip zeroing.
         """
         return self.has_mamba_layers or self.has_mixed_precision_kv_cache
+
+    # Attention blocks spanned by ONE mamba state (1 = flat/legacy). Set by
+    # _align_hybrid_block_size and carried here so the coordinator can build the
+    # BlockPool without threading vllm_config through.
+    mamba_large_block_factor: int = 1

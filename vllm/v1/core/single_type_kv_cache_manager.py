@@ -46,6 +46,10 @@ if TYPE_CHECKING:
 
 
 class SingleTypeKVCacheManager(ABC):
+    # Hierarchical allocation (upstream #46251): a mamba state spans N attention
+    # blocks, so its manager allocates WHOLE large blocks; attention managers
+    # allocate smalls and prefer to stay inside one parent.
+    _large_block_alloc: bool = False
     """An abstract base class for a manager that handle the kv cache management
     logic of one specific type of attention layer.
     """
@@ -361,7 +365,11 @@ class SingleTypeKVCacheManager(ABC):
         num_new_blocks = max(
             0, cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
         )
-        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        allocated_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks,
+            large_block=self._large_block_alloc,
+            last_hit_block_id=(req_blocks[-1].block_id if req_blocks else None),
+        )
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
@@ -391,7 +399,8 @@ class SingleTypeKVCacheManager(ABC):
             # correct; the extra block was reserved by
             # get_num_blocks_to_allocate.
             block_idx, source_block = self._partial_hit_reqs.pop(request_id)
-            cow_block = self.block_pool.get_new_blocks(1)[0]
+            cow_block = self.block_pool.get_new_blocks(
+                1, large_block=self._large_block_alloc)[0]
             self._apply_cow(request_id, block_idx, source_block, cow_block)
             self.new_block_ids.append(cow_block.block_id)
             cow_blocks.append(cow_block)
@@ -402,7 +411,11 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self.block_pool.get_new_blocks(
+                num_new_blocks,
+                large_block=self._large_block_alloc,
+                last_hit_block_id=(req_blocks[-1].block_id if req_blocks else None),
+            )
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
@@ -586,7 +599,10 @@ class SingleTypeKVCacheManager(ABC):
 
         """
         # Free blocks in reverse order so that the tail blocks are freed first.
-        self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+        self.block_pool.free_blocks(
+            reversed(self.pop_blocks_for_free(request_id)),
+            large_block=self._large_block_alloc,
+        )
 
     @classmethod
     @abstractmethod
@@ -667,7 +683,8 @@ class SingleTypeKVCacheManager(ABC):
             freed.append(blocks[i])
             blocks[i] = self._null_block
         if freed:
-            self.block_pool.free_blocks(freed)
+            self.block_pool.free_blocks(
+                freed, large_block=self._large_block_alloc)
 
     def remove_skipped_blocks(
         self,
@@ -1413,6 +1430,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
 
 
 class MambaManager(SingleTypeKVCacheManager):
+    _large_block_alloc = True
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @property
