@@ -1600,6 +1600,43 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_MQA_LOGITS_TILED": lambda: (
         os.environ.get("VLLM_GFX906_MQA_LOGITS_TILED", "1") == "1"
     ),
+    # Eager-only prototype: score contiguous prefill K in tiles and merge top-k
+    # candidates without retaining the full [rows, context] logits matrix. It is
+    # deliberately off by default; the first implementation still launches the
+    # existing logits op per tile and is a correctness/memory prototype, not a
+    # production performance claim.
+    "VLLM_GFX906_STREAMING_MQA_TOPK": lambda: (
+        os.environ.get("VLLM_GFX906_STREAMING_MQA_TOPK", "0") == "1"
+    ),
+    # Tiled top-k for the sparse-indexer prefill path: keep the existing fast
+    # tiled-logits kernel, but call it on column tiles so the dense [M, N] fp32
+    # logits matrix is never materialised. Same selection as the dense path
+    # (set-wise), a fraction of the peak memory.
+    # "auto" (default) | "1"/"on" | "0"/"off". The tiled path is a MEMORY
+    # trade, not a speed win (~3% slower at the production shape, ~9% with
+    # K=2048), so a blanket flag is the wrong shape: "auto" takes the dense
+    # (faster) path while the dense [M, N] fp32 logits buffer is small and
+    # switches to tiling once it is not. See
+    # vllm/models/glm5next/amd/tiled_topk.py for the threshold and its
+    # arithmetic.
+    "VLLM_GFX906_TILED_TOPK": lambda: (
+        os.environ.get("VLLM_GFX906_TILED_TOPK", "auto").strip().lower()
+    ),
+    # Column threshold for "auto": tile above this many gathered K columns.
+    # Default 131072 (dense buffer = rows x 131072 x 4 B = 1.00 GiB at 2048
+    # rows). The dense path OOMs around 190K columns on this box.
+    "VLLM_GFX906_TILED_TOPK_MIN_CTX": lambda: (
+        int(os.environ.get("VLLM_GFX906_TILED_TOPK_MIN_CTX", "131072"))
+    ),
+    # Log which top-k path each prefill chunk took (first few decisions only).
+    "VLLM_GFX906_TOPK_PATH_LOG": lambda: (
+        os.environ.get("VLLM_GFX906_TOPK_PATH_LOG", "0") == "1"
+    ),
+    # Column tile width for VLLM_GFX906_TILED_TOPK. The peak logits buffer is
+    # [M, tile] fp32; larger tiles are faster but use more memory.
+    "VLLM_GFX906_TILED_TOPK_TILE": lambda: (
+        int(os.environ.get("VLLM_GFX906_TILED_TOPK_TILE", "8192"))
+    ),
     # gfx906 sparse MLA: declare CUDA-graph support on the sparse metadata builder.
     # The builder inherits AttentionCGSupport.NEVER, which is not a neutral default:
     # config/compilation.py:1434-1439 downgrades decode to NONE (zero FULL graphs,
