@@ -363,7 +363,7 @@ class SingleTypeKVCacheManager(ABC):
 
         req_blocks = self.req_to_blocks[request_id]
         num_new_blocks = max(
-            0, cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
+            0, self._units_needed(num_total_computed_tokens) - len(req_blocks)
         )
         allocated_blocks = self.block_pool.get_new_blocks(
             num_new_blocks,
@@ -373,6 +373,21 @@ class SingleTypeKVCacheManager(ABC):
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
+
+    def _units_needed(self, num_tokens: int) -> int:
+        """Allocation units this manager needs to address ``num_tokens``.
+
+        Flat pools and attention managers count SMALL blocks. A mamba manager in
+        a hierarchical pool allocates WHOLE large blocks, and one large id
+        addresses ``N`` small blocks, so its count is ``cdiv(smalls, N)``. Both
+        the demand and ``len(req_blocks)`` are therefore in the same unit and
+        the subtraction stays meaningful.
+        """
+        smalls = cdiv(num_tokens, self.block_size)
+        n = getattr(self.block_pool, "large_block_factor", 1)
+        if self._large_block_alloc and n > 1:
+            return cdiv(smalls, n)
+        return smalls
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
