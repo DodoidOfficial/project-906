@@ -1091,6 +1091,26 @@ class Platform:
                 # multiple of 128 so split kernel blocks keep that invariant.
                 kernel_block_alignment_size = max(kernel_block_alignment_size, 128)
 
+        # Let the model override the synthesised attention page with its real
+        # one. The synthesis below assumes a conventional fp16 MLA latent from
+        # model_config.get_head_size() * kv_cache_dtype; a model whose attention
+        # cache is something else (e.g. an fp8 indexer with a 4-token state
+        # granularity) is over-estimated, and since the reconciliation divides
+        # by this value the KV token capacity comes out too small. Opt-in so
+        # other models are untouched.
+        if os.environ.get("VLLM_HYBRID_ATTN_PAGE_FROM_MODEL", "0") == "1":
+            _hook = getattr(model_cls, "get_attention_page_size_1_token", None)
+            if _hook is not None:
+                _derived = _hook(vllm_config)
+                if _derived and _derived > 0:
+                    logger.info_once(
+                        "Hybrid block alignment: model-derived attention page "
+                        "%d B/token (synthesised estimate was %d)",
+                        _derived,
+                        attn_page_size_1_token,
+                    )
+                    attn_page_size_1_token = _derived
+
         # Use minimum block size that satisfies both backend alignment and
         # mamba page size compatibility
         attn_block_size = kernel_block_alignment_size * cdiv(
