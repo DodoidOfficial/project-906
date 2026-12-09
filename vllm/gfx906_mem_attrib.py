@@ -54,6 +54,11 @@ import sys
 from contextlib import contextmanager
 
 ENV_PATH = "VLLM_GFX906_MEM_ATTRIB"
+
+#: Frees appear as free_requested/free_completed in the event timeline, not
+#: "free". Missing them silently makes the running total only ever grow, which
+#: produces a large fake peak (observed: 16.2 GiB instead of the real 1.33 GiB).
+FREE_ACTIONS = ("free_requested", "free_completed", "free")
 ENV_ENTRIES = "VLLM_GFX906_MEM_ATTRIB_ENTRIES"
 DEFAULT_ENTRIES = 4_000_000
 
@@ -68,10 +73,24 @@ def enabled() -> bool:
     return bool(os.environ.get(ENV_PATH))
 
 
+def actual_path() -> str | None:
+    """The per-process output path.
+
+    vLLM runs one worker process per rank and every one of them sees the same
+    environment, so a single path would be written by 8 processes and only the
+    last would survive. The pid is therefore part of the filename.
+    """
+    base = os.environ.get(ENV_PATH)
+    if not base:
+        return None
+    root, ext = os.path.splitext(base)
+    return f"{root}.{os.getpid()}{ext or '.pickle'}"
+
+
 @contextmanager
 def record():
     """Record the allocator timeline for the enclosed block. No-op if unset."""
-    path = os.environ.get(ENV_PATH)
+    path = actual_path()
     if not path:
         yield
         return
@@ -162,17 +181,40 @@ def _load_events(path: str) -> list[list[dict]]:
     return [t for t in traces if t]
 
 
+#: Frames belonging to the recorder itself. The innermost frames of every
+#: allocation are this machinery, so taking frames[0] attributes everything to
+#: "torch::unwind::unwind()".
+_NOISE = ("unwind", "CapturedTraceback", "gather_with_cpp", "memory_snapshot",
+          "CUDACachingAllocator")
+
+
+def _fmt(f: dict) -> str:
+    name = (f.get("name") or "?")
+    fn = f.get("filename") or ""
+    line = f.get("line")
+    base = os.path.basename(fn) if fn else "?"
+    # Keep C++ template noise out of the label.
+    short = name.split("(")[0][:60]
+    return f"{base}:{line} {short}" if line else f"{base} {short}"
+
+
 def _frame_label(frames) -> str:
     if not frames:
         return "<no stack>"
-    f0 = frames[0]
-    if not isinstance(f0, dict):
-        return str(f0)
-    name = f0.get("name") or "?"
-    fn = f0.get("filename") or "?"
-    line = f0.get("line")
-    base = os.path.basename(fn)
-    return f"{base}:{line} {name}" if line is not None else f"{base} {name}"
+    if not isinstance(frames[0], dict):
+        return str(frames[0])
+    # 1) the innermost real Python frame is the useful attribution
+    for f in frames:
+        fn = f.get("filename") or ""
+        if fn.endswith(".py") and "memory_snapshot" not in fn:
+            return _fmt(f)
+    # 2) otherwise the innermost non-recorder frame (C++ / no python stack)
+    for f in frames:
+        name = f.get("name") or ""
+        fn = f.get("filename") or ""
+        if not any(n in name or n in fn for n in _NOISE):
+            return _fmt(f)
+    return _fmt(frames[0])
 
 
 def replay_peak(events: list[dict]):
@@ -193,15 +235,20 @@ def replay_peak(events: list[dict]):
             addr = ev.get("addr")
             size = int(ev.get("size") or 0)
             label = _frame_label(ev.get("frames"))
+            # The allocator reuses addresses. If an address is re-allocated
+            # without an observed free, the old block must still be credited or
+            # the running total drifts upward forever.
+            prev = live.get(addr)
+            if prev is not None:
+                total -= prev[0]
             live[addr] = (size, label)
             total += size
             n += 1
             if total > peak:
                 peak = total
                 peak_live = dict(live)
-        elif action == "free":
-            addr = ev.get("addr")
-            prev = live.pop(addr, None)
+        elif action in FREE_ACTIONS:
+            prev = live.pop(ev.get("addr"), None)
             if prev is not None:
                 total -= prev[0]
     by_label: dict[str, int] = {}
@@ -253,10 +300,17 @@ def analyze(path: str, top: int = 15) -> int:
     print(f"{'-'*10}  {'-'*6}  {'-'*60}")
     for label, size in sorted(by_label.items(), key=lambda kv: -kv[1])[:top]:
         print(f"{_gib(size):>10.3f}  {size / peak * 100:>5.1f}%  {label}")
+    total_labelled = sum(by_label.values())
+    if total_labelled != peak:
+        _log(
+            f"attribution is NOT a partition: labelled {_gib(total_labelled):.3f} GiB "
+            f"vs peak {_gib(peak):.3f} GiB. Do not quote these percentages."
+        )
     shown = sum(s for _, s in sorted(by_label.items(), key=lambda kv: -kv[1])[:top])
     rest = peak - shown
     if rest > 0:
-        print(f"{_gib(rest):>10.3f}  {rest / peak * 100:>5.1f}%  <{len(by_label) - top} more stacks>")
+        extra = max(0, len(by_label) - top)
+        print(f"{_gib(rest):>10.3f}  {rest / peak * 100:>5.1f}%  <{extra} more stacks>")
     print()
     print(
         "Note: this peak is the allocator's peak DURING the run. The boot line's\n"

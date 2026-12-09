@@ -46,8 +46,26 @@ def _alloc(addr: int, size: int, name: str) -> dict:
     }
 
 
-def _free(addr: int) -> dict:
-    return {"action": "free", "addr": addr, "size": 0, "frames": []}
+def _free(addr: int, action: str = "free_completed") -> dict:
+    return {"action": action, "addr": addr, "size": 0, "frames": []}
+
+
+def _cpp_noise(size: int, name: str) -> dict:
+    """An allocation shaped like the real trace: recorder frames first."""
+    return {
+        "action": "alloc",
+        "addr": 900 + len(name),
+        "size": size,
+        "frames": [
+            {"name": "torch::unwind::unwind()", "filename": "??", "line": 0},
+            {"name": "torch::CapturedTraceback::gather(bool, bool, bool)",
+             "filename": "??", "line": 0},
+            {"name": "c10::cuda::CUDACachingAllocator::Native::malloc",
+             "filename": "", "line": 0},
+            {"name": "forward_impl", "filename": "/repo/vllm/some_layer.py",
+             "line": 923},
+        ],
+    }
 
 
 def _write(tmp_path, traces) -> str:
@@ -211,6 +229,7 @@ def test_enabled_path_calls_the_allocator_api_and_dumps(monkeypatch, tmp_path, c
     # Build the fake as modules, not a class: a class body cannot see the
     # enclosing function's locals, so `staticmethod(_record_memory_history)`
     # raises NameError inside a class statement.
+    import os as _os
     import sys as _sys
     import types
 
@@ -231,10 +250,95 @@ def test_enabled_path_calls_the_allocator_api_and_dumps(monkeypatch, tmp_path, c
 
     assert calls["armed"], "recording was never armed"
     assert calls["armed"][0].get("max_entries") == mema.DEFAULT_ENTRIES
-    assert calls["dumped"] == [str(out)], "snapshot was not dumped to the env path"
+    assert calls["dumped"] == [mema.actual_path()], "snapshot was not dumped to the per-pid path"
+    assert str(_os.getpid()) in calls["dumped"][0]
     # The final disarm must happen so a live server stops recording.
     assert {"enabled": False} in calls["armed"], "recorder was never disarmed"
-    assert out.exists()
+    from pathlib import Path as _Path
+    assert _Path(mema.actual_path()).exists()
+    assert not out.exists(), "nothing should be written to the bare env path"
     err = capsys.readouterr().err
     assert "recording started" in err
     assert "1 timed events" in err
+
+
+def test_free_requested_and_free_completed_are_both_counted():
+    """Frees are free_requested/free_completed in real snapshots, not 'free'.
+
+    Missing them makes the running total only ever grow: on a real trace that
+    reported a 16.2 GiB peak when the true peak was 1.33 GiB.
+    """
+    for action in ("free_requested", "free_completed"):
+        trace = [_alloc(1, GIB, "a"), _alloc(2, GIB, "b"), _free(1, action)]
+        peak, by_label, _ = mema.replay_peak(trace)
+        # Both coexist until the free, so the peak is 2 GiB.
+        assert peak == 2 * GIB
+        assert sum(by_label.values()) == peak
+
+
+def test_paired_free_requested_and_completed_do_not_double_subtract():
+    trace = [
+        _alloc(1, GIB, "a"),
+        _free(1, "free_requested"),
+        _free(1, "free_completed"),
+        _alloc(2, GIB, "b"),
+    ]
+    peak, by_label, _ = mema.replay_peak(trace)
+    # 1 GiB, released, then a fresh 1 GiB: they never coexist.
+    assert peak == GIB
+    assert sum(by_label.values()) == peak
+
+
+def test_address_reuse_without_a_free_is_credited_back():
+    """Re-allocating a live address must not inflate the running total.
+
+    In the real trace this drift is what produced 16.2 GiB instead of 1.33 GiB
+    before the accounting was fixed.
+    """
+    trace = [_alloc(7, 3 * GIB, "wrong"), _alloc(7, 1 * GIB, "right")]
+    peak, by_label, _ = mema.replay_peak(trace)
+    assert peak == 3 * GIB  # peak is reached at the first alloc
+    assert by_label == {"y.py:1 wrong": 3 * GIB}
+
+
+def test_recorder_frames_are_skipped_in_favour_of_the_python_caller():
+    """frames[0] is the recorder's own stack, not the allocation site."""
+    trace = [_cpp_noise(GIB, "x")]
+    _, by_label, _ = mema.replay_peak(trace)
+    (label,) = by_label.keys()
+    assert "some_layer.py:923" in label
+    assert "unwind" not in label
+    assert "CapturedTraceback" not in label
+
+
+def test_partition_is_flagged_when_it_does_not_sum(tmp_path, capsys):
+    """A non-partition must be reported instead of printed as fact."""
+    # Craft a trace whose peak_live cannot partition the peak by monkeypatching.
+    import types
+    path = _write(tmp_path, [[_alloc(1, GIB, "a")]])
+    orig = mema.replay_peak
+
+    def _bad(trace):
+        return 2 * GIB, {"y.py:1 a": GIB}, 1
+
+    mema.replay_peak = _bad
+    try:
+        mema.analyze(path)
+    finally:
+        mema.replay_peak = orig
+    err = capsys.readouterr().err
+    assert "NOT a partition" in err
+
+
+def test_more_stacks_count_is_never_negative(tmp_path, capsys):
+    path = _write(tmp_path, [[_alloc(1, GIB, "a")]])
+    mema.analyze(path)
+    out = capsys.readouterr().out
+    assert "<-1 more stacks>" not in out
+
+
+def test_output_path_includes_the_pid(monkeypatch):
+    monkeypatch.setenv(mema.ENV_PATH, "/tmp/x/snap.pickle")
+    p = mema.actual_path()
+    import os as _os
+    assert p == f"/tmp/x/snap.{_os.getpid()}.pickle"
