@@ -414,7 +414,6 @@ def create_kv_cache_views(
         )
         block_stride //= ratio
 
-    logical_shape = (num_layers, *shape_bytes)
     strides = compute_layout_strides(
         spec,
         num_blocks,
@@ -423,6 +422,22 @@ def create_kv_cache_views(
         kernel_block_size,
         fixed_strides=(layer_stride, block_stride, None, None, None),
     )
+
+    # Hierarchical mamba allocation (upstream #46251 semantics): ONE state spans
+    # `large_block_factor` consecutive blocks, so the view has num_blocks // N
+    # state slots placed N block-strides apart. Without this the view asks for a
+    # full state per block and `torch.as_strided`/setStorage overruns the pool.
+    _lbf = int(getattr(spec, "large_block_factor", 1) or 1)
+    if _lbf > 1:
+        assert shape_bytes[0] % _lbf == 0, (
+            f"mamba view needs {shape_bytes[0]} whole small blocks for "
+            f"large_block_factor={_lbf}")
+        shape_bytes = (shape_bytes[0] // _lbf, *shape_bytes[1:])
+        _strides = list(strides)
+        _strides[1] = _strides[1] * _lbf
+        strides = tuple(_strides)
+
+    logical_shape = (num_layers, *shape_bytes)
     dtype = getattr(spec, "dtype", None)
 
     view_5d = torch.as_strided(
