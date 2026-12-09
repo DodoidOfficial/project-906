@@ -1140,6 +1140,47 @@ class Platform:
                     "num_attn_layers=%d (denominator %d B/token, was %d)",
                     _n_attn, _page_denom, attn_page_size_1_token,
                 )
+        # HIERARCHICAL (upstream draft #46251 semantics): do NOT inflate the
+        # attention block to reach the mamba state size. Keep the block at the
+        # kernel alignment and let ONE mamba state span N = large_block_factor
+        # consecutive blocks, so both groups get the same per-BLOCK byte budget.
+        # Opt-in while measured; the flat path below is unchanged.
+        if os.environ.get("VLLM_HYBRID_LARGE_BLOCK", "0") == "1":
+            if cache_config.block_size < kernel_block_alignment_size:
+                cache_config.block_size = kernel_block_alignment_size
+            if cache_config.mamba_cache_mode == "all":
+                _base_chunk = (cache_config.mamba_block_size
+                               or model_config.get_mamba_chunk_size())
+                _chunk = lcm(_base_chunk, kernel_block_alignment_size)
+                mamba_block_size_tokens = _chunk * cdiv(
+                    cdiv(mamba_page_size, _page_denom), _chunk)
+            else:
+                mamba_block_size_tokens = kernel_block_alignment_size * cdiv(
+                    mamba_page_size, kernel_block_alignment_size * _page_denom)
+            assert mamba_block_size_tokens % cache_config.block_size == 0, (
+                f"mamba run {mamba_block_size_tokens} not a multiple of block "
+                f"{cache_config.block_size}")
+            _n = mamba_block_size_tokens // cache_config.block_size
+            cache_config.mamba_large_block_factor = _n
+            if cache_config.mamba_cache_mode == "all":
+                cache_config.mamba_block_size = mamba_block_size_tokens
+            else:
+                cache_config.mamba_block_size = cache_config.block_size
+            logger.info(
+                "Hierarchical hybrid allocation: block=%d, one mamba state "
+                "spans N=%d blocks (mamba_block_size=%d tokens, "
+                "state page %d B).",
+                cache_config.block_size, _n, mamba_block_size_tokens,
+                mamba_page_size,
+            )
+            # The mamba STATE page is padded up to the N-block attention run so
+            # the per-block views line up byte-exactly.
+            attn_page_size = mamba_block_size_tokens * _page_denom
+            assert attn_page_size >= mamba_page_size
+            if cache_config.mamba_page_size_padded != attn_page_size:
+                cache_config.mamba_page_size_padded = attn_page_size
+            return
+
         attn_block_size = kernel_block_alignment_size * cdiv(
             mamba_page_size,
             kernel_block_alignment_size * _page_denom,

@@ -1039,6 +1039,8 @@ class MambaSpec(KVCacheSpec):
     mamba_type: MambaAttentionBackendEnum = MambaAttentionBackendEnum.MAMBA2
     mamba_cache_mode: str = "none"
     num_speculative_blocks: int = 0
+    # N attention blocks span ONE mamba state (1 = legacy flat allocation).
+    large_block_factor: int = 1
     num_prefill_checkpoint_blocks: int = 0
     prefill_checkpoint_alignment: int | None = None
     num_heads: int = 1
@@ -1059,7 +1061,8 @@ class MambaSpec(KVCacheSpec):
         return self.state_content_size_bytes
 
     @property
-    def page_size_bytes(self) -> int:
+    def state_page_size_bytes(self) -> int:
+        """Bytes of ONE full mamba state slot (the stride between states)."""
         page_size = sum(
             prod(shape) * get_dtype_size(dtype)
             for (shape, dtype) in zip(self.shapes, self.dtypes)
@@ -1068,6 +1071,22 @@ class MambaSpec(KVCacheSpec):
             assert self.page_size_padded >= page_size
             return self.page_size_padded
         return page_size
+
+    @property
+    def page_size_bytes(self) -> int:
+        """Bytes per BLOCK. With ``large_block_factor = N > 1`` one state is
+        spread across N consecutive blocks, so a block carries 1/N of it and
+        the per-block byte budget matches attention's. ``N == 1`` reproduces
+        the legacy behaviour exactly."""
+        state_page = self.state_page_size_bytes
+        factor = self.large_block_factor
+        if factor <= 1:
+            return state_page
+        assert state_page % factor == 0, (
+            f"mamba state page {state_page} not divisible by large_block_factor "
+            f"{factor}"
+        )
+        return state_page // factor
 
     @property
     def block_table_token_alignment(self) -> int | None:

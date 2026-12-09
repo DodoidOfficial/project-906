@@ -243,6 +243,28 @@ class KVCacheBlockCopy(NamedTuple):
     dst_block_id: int
 
 
+@dataclass
+class LargeBlockMeta:
+    """Hierarchical block-pool metadata (upstream #46251 semantics).
+
+    One ``large_block`` owns N consecutive ``small_blocks`` with ids
+    ``[L*N .. L*N+N-1]``. ``num_small_in_use`` counts ref-held smalls; when it
+    reaches 0 *and* the cursor ``next_small_idx`` has been fully consumed, the
+    parent is recycled to the free-large queue. Smalls freed while the meta is
+    still partial stay inaccessible until that recycle -- the anti-fragmentation
+    guarantee ("a fresh large block per request").
+
+    A mamba STATE spans all N smalls of its parent, so those N ids are always
+    consecutive, which is what makes the state contiguous in memory for the
+    mamba kernels.
+    """
+
+    large_block: "KVCacheBlock"
+    small_blocks: list["KVCacheBlock"]
+    num_small_in_use: int = 0
+    next_small_idx: int = 0
+
+
 class FreeKVCacheBlockQueue:
     """This class organizes a list of KVCacheBlock objects to a doubly linked
     list of free blocks. We implement this class instead of using Python
