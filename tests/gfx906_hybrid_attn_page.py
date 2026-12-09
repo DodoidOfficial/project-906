@@ -85,6 +85,29 @@ def test_hook_returns_none_so_the_caller_falls_back(head_dim, kpool):
     assert _hook()(_cfg(head_dim=head_dim, kpool=kpool)) is None
 
 
+def test_the_class_that_actually_resolves_has_the_hook():
+    """ModelRegistry resolves Glm5NextForConditionalGeneration for this
+    checkpoint, and it does NOT inherit from Glm5NextForCausalLM. A hook on
+    only the latter is silently absent -- that mistake cost a boot pair.
+    """
+    from vllm.model_executor.models.registry import ModelRegistry
+    from vllm.models.glm5next.common.model import (
+        Glm5NextForCausalLM,
+        Glm5NextForConditionalGeneration,
+    )
+    assert hasattr(Glm5NextForCausalLM, "get_attention_page_size_1_token")
+    assert hasattr(
+        Glm5NextForConditionalGeneration, "get_attention_page_size_1_token"
+    ), "the resolved class must expose the hook"
+    assert not issubclass(Glm5NextForConditionalGeneration, Glm5NextForCausalLM)
+    # Both must agree.
+    assert (
+        Glm5NextForConditionalGeneration.get_attention_page_size_1_token(_cfg())
+        == Glm5NextForCausalLM.get_attention_page_size_1_token(_cfg())
+        == 33
+    )
+
+
 def test_env_gate_defaults_off(monkeypatch):
     """Other models must be unaffected: the override is opt-in."""
     import os

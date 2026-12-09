@@ -1249,48 +1249,52 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         return loaded_params
 
 
+def _glm5next_attention_page_size_1_token(vllm_config: VllmConfig) -> int | None:
+    """Bytes per token of ONE attention layer's KV page (see the classmethods).
+
+    Module-level so BOTH entry points (``Glm5NextForCausalLM`` and the
+    multimodal ``Glm5NextForConditionalGeneration``, which does not inherit
+    from it) can expose it. Attached as a classmethod on each.
+    """
+    cfg = vllm_config.model_config.hf_text_config
+    head_dim = getattr(cfg, "index_head_dim", None)
+    index_kpool = getattr(cfg, "index_kpool", None)
+    if not head_dim or not index_kpool or index_kpool < 1:
+        return None
+    # Mirrors Glm5NextIndexerCache: fp8 values plus one fp32 scale per
+    # quant_block elements (quant_block_size = 128 in the indexer), with one
+    # state stored per index_kpool tokens.
+    quant_block = 128
+    state_bytes = head_dim + head_dim // quant_block * 4
+    return -(-state_bytes // index_kpool)
+
+
 class Glm5NextForCausalLM(
     nn.Module, HasInnerState, SupportsPP, MixtureOfExperts, IsHybrid, SupportsEagle3
 ):
     @classmethod
     def get_attention_page_size_1_token(cls, vllm_config: VllmConfig) -> int | None:
-        """Bytes per token of ONE attention layer's KV page, for the hybrid
-        block-size reconciliation (``platforms/interface.py``).
+        """Bytes per token of ONE attention layer's KV page.
 
         WHY THIS HOOK EXISTS
             ``_align_hybrid_block_size`` sizes the attention block so that
-            ``block_size * attn_page_size_1_token >= mamba_page_size``. When no
-            model hook is present it *synthesises* that value from
-            ``model_config.get_head_size() * kv_cache_dtype`` -- which assumes a
-            conventional fp16 MLA latent. This model has no such latent: its
-            only attention-shaped cache is the indexer's fp8 k-cache, whose
-            per-token page is ``(index_head_dim + scale bytes) / index_kpool``.
-            The synthesis is therefore 31x too large (1,024 vs 33 B/token), and
-            because the reconciliation divides by it the advertised KV token
-            capacity comes out ~31x too small -- enough to refuse a request the
-            pool would comfortably hold.
+            ``block_size * attn_page_size_1_token >= mamba_page_size``. Without a
+            model hook it SYNTHESISES that value from
+            ``model_config.get_head_size() * kv_cache_dtype``, which assumes a
+            conventional fp16 MLA latent. GLM5Next has none: its only
+            attention-shaped cache is the indexer's fp8 k-cache. The synthesis
+            is 31x too large (1,024 vs 33 B/token), and since the
+            reconciliation divides by it the advertised KV token capacity comes
+            out ~31x too small.
 
-        CONTRACT -- return BYTES PER TOKEN, not ``spec.page_size_bytes`` at
-            ``block_size=1``. For a spec with ``tokens_per_state > 1`` the
-            1-token page is degenerate: ``get_num_kernel_states(1)`` is
-            ``1 // tokens_per_state == 0``, so the spec-form value is 0 here.
-            ``page_size_bytes / block_size`` is the well-defined quantity
+        CONTRACT: returns BYTES PER TOKEN, not ``spec.page_size_bytes`` at
+            ``block_size=1``. For ``tokens_per_state > 1`` the 1-token page is
+            degenerate (``get_num_kernel_states(1)`` = ``1 // 4`` = 0), so a
+            hook returning that would yield 0 and silently disable the
+            reconciliation. ``page_size_bytes / block_size`` is well defined
             (measured: 38,016 / 1,152 = 33).
-
-        Returns None when the required config is absent, so the caller falls
-        back to the previous estimate.
         """
-        cfg = vllm_config.model_config.hf_text_config
-        head_dim = getattr(cfg, "index_head_dim", None)
-        index_kpool = getattr(cfg, "index_kpool", None)
-        if not head_dim or not index_kpool or index_kpool < 1:
-            return None
-        # Mirrors Glm5NextIndexerCache: fp8 values plus one fp32 scale per
-        # quant_block elements (quant_block_size = 128 in the indexer), with
-        # one state stored per index_kpool tokens.
-        quant_block = 128
-        state_bytes = head_dim + head_dim // quant_block * 4
-        return -(-state_bytes // index_kpool)
+        return _glm5next_attention_page_size_1_token(vllm_config)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1397,6 +1401,18 @@ class Glm5NextForConditionalGeneration(
     MixtureOfExperts,
     SupportsEagle3,
 ):
+    @classmethod
+    def get_attention_page_size_1_token(cls, vllm_config: VllmConfig) -> int | None:
+        """Real per-token attention page; delegates to the shared helper.
+
+        This is the class ModelRegistry resolves for this checkpoint
+        (architecture ``Glm5NextForConditionalGeneration``) and it does NOT
+        inherit from ``Glm5NextForCausalLM``, so the hook must be declared
+        here too -- otherwise it is silently absent and the engine keeps using
+        the 31x-too-large synthesised estimate.
+        """
+        return _glm5next_attention_page_size_1_token(vllm_config)
+
     # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
     # multimodal wrapper must declare the same interfaces so vLLM treats it as
     # hybrid (auto-aligns mamba/attention block sizes, sizes the mamba state
