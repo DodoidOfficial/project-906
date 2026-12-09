@@ -1249,6 +1249,25 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         return loaded_params
 
 
+def _glm5next_attention_layer_count(vllm_config: VllmConfig) -> int:
+    """Layers in the full-attention KV group, for the Case-4 WIP group-page rule.
+
+    ``block_size x kv_hidden_size_att x num_attn_layers >= state_size_mamba``
+    (design/hybrid_kv_cache_manager, Case 4) divides the required block by this
+    count, so being wrong here is wrong in the block size, not just a label.
+    Derived from the config's linear-attention split: the non-KDA layers are the
+    full-attention ones. Returns 0 when the split is absent, so the caller keeps
+    the single-layer rule rather than guessing.
+    """
+    cfg = vllm_config.model_config.hf_text_config
+    la = getattr(cfg, "linear_attn_config", None)
+    kda = getattr(la, "kda_layers", None) if la is not None else None
+    total = getattr(cfg, "num_hidden_layers", None)
+    if not kda or not total:
+        return 0
+    return max(0, int(total) - len(kda))
+
+
 def _glm5next_attention_page_size_1_token(vllm_config: VllmConfig) -> int | None:
     """Bytes per token of ONE attention layer's KV page (see the classmethods).
 
@@ -1295,6 +1314,10 @@ class Glm5NextForCausalLM(
             (measured: 38,016 / 1,152 = 33).
         """
         return _glm5next_attention_page_size_1_token(vllm_config)
+
+    @classmethod
+    def get_attention_layer_count(cls, vllm_config: VllmConfig) -> int:
+        return _glm5next_attention_layer_count(vllm_config)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
@@ -1412,6 +1435,14 @@ class Glm5NextForConditionalGeneration(
         the 31x-too-large synthesised estimate.
         """
         return _glm5next_attention_page_size_1_token(vllm_config)
+
+    @classmethod
+    def get_attention_layer_count(cls, vllm_config: VllmConfig) -> int:
+        """Full-attention layer count; declared here for the same reason as
+        ``get_attention_page_size_1_token`` -- this class does not inherit from
+        ``Glm5NextForCausalLM``, so a hook on that class alone is silently
+        absent."""
+        return _glm5next_attention_layer_count(vllm_config)
 
     # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
     # multimodal wrapper must declare the same interfaces so vLLM treats it as

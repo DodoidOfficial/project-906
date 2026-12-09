@@ -1112,10 +1112,37 @@ class Platform:
                     attn_page_size_1_token = _derived
 
         # Use minimum block size that satisfies both backend alignment and
-        # mamba page size compatibility
+        # mamba page size compatibility.
+        #
+        # The design doc (design/hybrid_kv_cache_manager, Case 4) flags this
+        # inequality as producing an over-large block size and names a WIP
+        # alternative: use the attention GROUP page (x the number of attention
+        # layers) instead of one layer's page. That shrinks the required block
+        # by roughly the attention layer count. Opt-in while it is measured --
+        # upstream has not landed either form.
+        #
+        # Deliberately inline (no module helper): a def at module scope written
+        # into a class body silently TERMINATES the class, which cost a boot
+        # (RocmPlatform lost is_integrated_gpu).
+        _page_denom = attn_page_size_1_token
+        if os.environ.get("VLLM_HYBRID_ATTN_BLOCK_USE_GROUP_PAGE", "0") == "1":
+            _count_hook = getattr(model_cls, "get_attention_layer_count", None)
+            _n_attn = 0
+            if _count_hook is not None:
+                try:
+                    _n_attn = int(_count_hook(vllm_config) or 0)
+                except Exception:
+                    _n_attn = 0
+            if _n_attn > 0:
+                _page_denom = attn_page_size_1_token * _n_attn
+                logger.info_once(
+                    "Hybrid block alignment: Case-4 WIP group-page rule, "
+                    "num_attn_layers=%d (denominator %d B/token, was %d)",
+                    _n_attn, _page_denom, attn_page_size_1_token,
+                )
         attn_block_size = kernel_block_alignment_size * cdiv(
             mamba_page_size,
-            kernel_block_alignment_size * attn_page_size_1_token,
+            kernel_block_alignment_size * _page_denom,
         )
         attn_block_size = backend_block_alignment * cdiv(
             attn_block_size, backend_block_alignment
@@ -1132,9 +1159,15 @@ class Platform:
         if cache_config.mamba_cache_mode == "align":
             cache_config.mamba_block_size = cache_config.block_size
 
-        # Pad mamba page size to exactly match attention page size
-        attn_page_size = cache_config.block_size * attn_page_size_1_token
-        assert attn_page_size >= mamba_page_size
+        # Pad mamba page size to exactly match the attention page. Under the
+        # group-page rule the target is the GROUP page, otherwise the per-layer
+        # page -- the assert is what catches the two being confused, since a
+        # per-layer target is smaller than the mamba state.
+        attn_page_size = cache_config.block_size * _page_denom
+        assert attn_page_size >= mamba_page_size, (
+            f"attention page {attn_page_size} < mamba page {mamba_page_size} "
+            f"(block={cache_config.block_size}, denom={_page_denom})"
+        )
 
         # Record the unified page even when no padding is needed: the field is the
         # caller's only handle on "the page every hybrid group shares", and readers
