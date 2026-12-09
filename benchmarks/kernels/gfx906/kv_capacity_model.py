@@ -72,12 +72,25 @@ def recon_block_size(p1: float) -> int:
     return 64 * int(-(-MAMBA_PAGE_PER_LAYER // per))
 
 
-def capacity(p1: float) -> tuple[int, int, int]:
-    """Return (block_size, slot_bytes, blocks) for a given 1-token page."""
+def capacity(p1: float, ctx: int = 65_536) -> tuple[int, int, int, int, float, int]:
+    """Return the quantities that matter, keeping two of them distinct.
+
+    (block_size, slot_bytes, blocks, blocks_per_request, concurrency, reported_tokens)
+
+    `blocks * block_size` is the pool expressed in tokens; it is NOT what the
+    boot prints. `get_kv_cache_capacity` reports
+    ``max_concurrency * max_model_len`` where
+    ``max_concurrency = blocks / sum_over_groups(cdiv(max_mem, page))``.
+    Conflating the two is how "11.6M tokens" got quoted for a number that
+    would actually be ~1.78M.
+    """
     bs = recon_block_size(p1)
     attn_page_block = bs * INDEXER_GROUP_PER_TOKEN    # ALL indexer layers
     slot = max(attn_page_block, MAMBA_GROUP_PAGE)
-    return bs, int(slot), int(POOL_BYTES // slot)
+    blocks = int(POOL_BYTES // slot)
+    per_req = (3 * 3) + (-(-ctx // bs)) + 1           # mamba 3/gp + indexer + ring
+    conc = blocks / per_req
+    return bs, int(slot), blocks, per_req, conc, int(conc * ctx)
 
 
 def per_request_bytes(ctx_tokens: int) -> int:
@@ -110,14 +123,19 @@ def main() -> int:
           f"  (measured {MEASURED_CAPACITY:,})")
     print()
 
-    print("Capacity under the two estimates")
-    print(f"  {'p1 (B/token/layer)':>20s} {'block':>7s} {'slot MiB':>9s} {'blocks':>7s} "
-          f"{'capacity':>14s} {'vs 1M':>7s}")
-    for p1, label in ((1024, "estimate (today)"), (33, "corrected")):
-        bs, sl, nb = capacity(p1)
-        cap = nb * bs
-        print(f"  {p1:>8d} {label:>11s} {bs:>7d} {sl/MiB:>9.1f} {nb:>7d} "
-              f"{cap:>14,} {'FITS' if cap >= 1_048_576 else 'no':>7s}")
+    print("Under the two estimates (max_model_len 65,536)")
+    print(f"  {'p1':>6s} {'label':>12s} {'block':>7s} {'slotMiB':>8s} {'blocks':>7s} "
+          f"{'blk/req':>8s} {'conc':>6s} {'reported tokens':>16s} {'charge/need':>12s}")
+    for p1, label in ((1024, "today"), (33, "corrected")):
+        bs, sl, nb, per_req, conc, rep = capacity(p1)
+        need = per_request_bytes(65_536)
+        print(f"  {p1:>6d} {label:>12s} {bs:>7d} {sl/MiB:>8.1f} {nb:>7d} "
+              f"{per_req:>8d} {conc:>6.2f} {rep:>16,} {per_req*sl/need:>11.2f}x")
+    print()
+    print("  NOTE: reported tokens = concurrency x max_model_len, NOT blocks x block_size.")
+    print("  The charge/need ratio is the structural guarantee: slot = max over groups,")
+    print("  so every block is charged at least its true cost -> the reported capacity")
+    print("  can never exceed the true one. It can only under-report.")
     print()
 
     print("Per-request cost and concurrency (the thing that actually matters)")
@@ -143,8 +161,14 @@ def main() -> int:
         assert abs(blocks * MEASURED_BLOCK_SIZE - MEASURED_CAPACITY) / MEASURED_CAPACITY < 0.2
         # A 1M request must NOT fit today -- otherwise this model is wrong.
         assert need_now > MEASURED_BLOCKS
-        # And the corrected estimate must be strictly larger, not the same.
-        assert capacity(33)[2] * capacity(33)[0] > capacity(1024)[2] * capacity(1024)[0]
+        # The corrected estimate must raise the REPORTED number, and must still
+        # under-report relative to true need (the slot >= true-cost invariant).
+        assert capacity(33)[5] > capacity(1024)[5]
+        for p1 in (1024, 33):
+            bs, sl, nb, per_req, conc, rep = capacity(p1)
+            assert per_req * sl >= per_request_bytes(65_536), p1
+        # Today's reported number must reproduce the boot's 544,829.
+        assert abs(capacity(1024)[5] - MEASURED_CAPACITY) / MEASURED_CAPACITY < 0.08
         print("\n  checks: OK")
     return 0
 
