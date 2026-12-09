@@ -2415,16 +2415,27 @@ def _log_kv_group_breakdown(kv_cache_config: KVCacheConfig) -> None:
             flush=True,
         )
     if alias_sum > stride:
-        print(
-            f"[kv-group] WARNING: sum over groups ({alias_sum}) EXCEEDS the "
-            f"stride ({stride}). If every group gets its own region the real "
-            f"allocation is {num_blocks * alias_sum / (1024 ** 3):.3f} GiB, not "
-            f"{num_blocks * stride / (1024 ** 3):.3f} GiB -- these two models "
-            f"disagree and only one can be right. Check the actual tensor "
-            f"sizes before quoting a per-group share.",
-            file=sys.stderr,
-            flush=True,
-        )
+        # NOT a problem, and this line used to say it was. Groups all start at
+        # byte offset 0 of the same backing buffer ("cache groups overlay each
+        # other"), but block IDS are disjoint across groups -- which is exactly
+        # why bytes_per_block is the MAX over groups rather than the sum, and
+        # why get_max_concurrency_for_kv_cache_config sums the per-group block
+        # requirements. Only one group's data is live in a given block id, so
+        # the stride only has to cover the largest group.
+        #
+        # The real consequence is a STORAGE waste, and it is worth printing:
+        # a block id taken by a group whose layers need far less than the
+        # stride stores only that much and the remainder is unusable.
+        for gi, (nl, page, tot) in enumerate(per_group):
+            fill = tot / stride if stride else 0
+            if fill < 0.5:
+                print(
+                    f"[kv-group] group={gi} fills only {fill * 100:.1f}% of the "
+                    f"stride ({tot:,} of {stride:,} B): block ids it takes waste "
+                    f"{stride - tot:,} B each.",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
 
 def update_kv_cache_capacity(
