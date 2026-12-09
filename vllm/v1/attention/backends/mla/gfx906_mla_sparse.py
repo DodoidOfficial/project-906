@@ -324,6 +324,45 @@ def _mla_sparse_paged_prefill_kernel(
     )
 
 
+def _time_sparse_prefill_shape(call, q, logical_indices, head_dim):
+    """Time ONE sparse-MLA prefill call and log its real shape (opt-in).
+
+    The offline benches used a single shape, but a served prefill's chunk sizes
+    and contexts VARY, and the Triton fallback re-reads the kv tile once per
+    head group while the native kernel does not. If the served advantage is
+    larger than the single-shape offline advantage, the gain is concentrated in
+    the shapes where Triton is worst -- and this log says which.
+
+    Enabled with VLLM_GFX906_SPARSE_PREFILL_SHAPE_LOG=1.
+    """
+    import os
+
+    rows = int(q.shape[0])
+    heads = int(q.shape[1])
+    # The context each row actually selects: the number of valid (non -1)
+    # entries in the top-k selection.
+    ctx = int((logical_indices >= 0).sum(dim=1).max().item()) if rows else 0
+    # Synchronise BEFORE starting the event: the call is queued behind other
+    # work (other ranks, other layers), and an unsynchronised event pair
+    # measures the QUEUE WAIT plus the kernel, which over-reports it.
+    # Host-clock timing with a synchronise either side. The CUDA-event pair
+    # over-reports here because the call is queued behind the OTHER workers'
+    # work on the same device, so the event pair includes queue wait.
+    import time as _time
+    torch.cuda.synchronize()
+    _t0 = _time.perf_counter()
+    out = call()
+    torch.cuda.synchronize()
+    ms = (_time.perf_counter() - _t0) * 1e3
+    print(
+        "[sparse-prefill-shape] rows=%d heads=%d ctx=%d dim=%d ms=%.3f"
+        % (rows, heads, ctx, head_dim, ms),
+        file=__import__("sys").stderr,
+        flush=True,
+    )
+    return out
+
+
 def mla_sparse_paged_prefill(
     q: torch.Tensor,
     kv_c_cache: torch.Tensor,
@@ -353,10 +392,21 @@ def mla_sparse_paged_prefill(
     if (
         os.environ.get("VLLM_GFX906_MLA_SPARSE_PREFILL_HIP", "0") == "1"
         and head_dim == 512
-        and num_heads in (4, 8, 16)
         and q.dtype == torch.float16
         and kv_c_cache.dtype == torch.float16
     ):
+        # Any head count is fine: the native kernel takes the head range as a
+        # grid dimension, so its per-thread register footprint does not grow
+        # with the head count. GLM-5.3-Flash runs 16 heads per rank under TP4.
+        if os.environ.get("VLLM_GFX906_SPARSE_PREFILL_SHAPE_LOG") == "1":
+            return _time_sparse_prefill_shape(
+                lambda: torch.ops._rocm_C.mla_sparse_paged_prefill_gfx906(
+                    q, kv_c_cache, logical_indices, block_table, token_to_req
+                ),
+                q,
+                logical_indices,
+                head_dim,
+            )
         return torch.ops._rocm_C.mla_sparse_paged_prefill_gfx906(
             q, kv_c_cache, logical_indices, block_table, token_to_req
         )

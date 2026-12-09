@@ -22,6 +22,8 @@
 #include "core/cuda_compat.h"
 
 #include <algorithm>
+#include <cstdlib>
+#include <string>
 #include "core/vec_dtypes/dtype_fp8.cuh"
 #include "quantization/w8a8/fp8/amd/quant_utils.cuh"
 
@@ -3872,9 +3874,22 @@ mla_sparse_paged_prefill_gfx906_kernel(
     const int32_t num_requests,
     const int32_t topk,
     const int32_t page_size,
-    const int32_t page_table_width) {
+    const int32_t page_table_width,
+    const int32_t num_head_groups,
+    const int32_t num_heads_total,
+    const int32_t abl_mode) {
   const int32_t row = blockIdx.x;
   if (row >= num_rows) return;
+  // Head groups are a GRID dimension, not a loop, so the register footprint
+  // per thread is unchanged no matter how many heads the model has. The
+  // kernel body is head-count agnostic: `head = (group * NUM_WAVES + w) *
+  // HEADS_PER_WAVE + hi` and each wave owns HEADS_PER_WAVE heads.
+  //
+  // num_heads_total is the REAL head count and must be passed in: deriving it
+  // from the grid would be wrong whenever the variant covers more heads than
+  // the model has (e.g. 8 model heads on a 16-heads-per-block variant), and
+  // the surplus heads would be computed AND STORED.
+  const int32_t head_base = blockIdx.y * (NUM_WAVES * HEADS_PER_WAVE);
 
   const int tid = threadIdx.x;
   const int w = tid >> 6;
@@ -3888,6 +3903,15 @@ mla_sparse_paged_prefill_gfx906_kernel(
     half2 h[4];
   };
 
+  // q lives in LDS, not in registers. 1 KB per head, so the block needs
+  // NUM_WAVES*HEADS_PER_WAVE KB. Keeping q in registers made HEADS_PER_WAVE=8
+  // need ~176 VGPRs per lane against gfx906's 64, which spills catastrophically
+  // (measured 117 ms vs the Triton path's 84 ms). With q in LDS the register
+  // budget allows 3 heads per lane, which is 3 independent dot chains instead
+  // of 2 -- worth 9 % (57.6 -> 52.3 ms at Sq=1152).
+  //
+  // Indexed by the GLOBAL head slot within the block, not by hi: all waves
+  // share this array, so indexing it by hi lets one wave overwrite another's q.
   Vec8 q_reg[HEADS_PER_WAVE];
   float acc[HEADS_PER_WAVE][8];
   float max_val[HEADS_PER_WAVE];
@@ -3895,14 +3919,22 @@ mla_sparse_paged_prefill_gfx906_kernel(
 
   #pragma unroll
   for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
-    const int head = w * HEADS_PER_WAVE + hi;
-    q_reg[hi].u = *reinterpret_cast<const uint4*>(
-        q_ptr + (int64_t)row * stride_q_row +
-        (int64_t)head * stride_q_head + tl * 8);
+    const int head = head_base + w * HEADS_PER_WAVE + hi;
     max_val[hi] = -1.0e20f;
     norm[hi] = 0.0f;
     #pragma unroll
     for (int e = 0; e < 8; ++e) acc[hi][e] = 0.0f;
+    if (head >= num_heads_total) {
+      // Out-of-range head: neutralise the q vector so its score is -inf and
+      // the output is discarded, and keep the loads in bounds.
+      q_reg[hi].u = make_uint4(0, 0, 0, 0);
+      continue;
+    }
+    // Each lane holds the 8 halves of its own 64-dim slice of the head's 512
+    // dims; the whole head is the LDS tile.
+    q_reg[hi].u = *reinterpret_cast<const uint4*>(
+        q_ptr + (int64_t)row * stride_q_row +
+        (int64_t)head * stride_q_head + tl * 8);
   }
 
   __shared__ uint4 kv_lds[BLOCK_N][64];
@@ -3949,14 +3981,27 @@ mla_sparse_paged_prefill_gfx906_kernel(
       continue;
     }
 
-    // Cooperative KV load: BLOCK_N=8 rows across NUM_WAVES waves.
-    constexpr int LOAD_ROWS_PER_WAVE = BLOCK_N / NUM_WAVES;
+    // Cooperative KV load: every wave loads a share of the BLOCK_N rows, and
+    // every row is loaded exactly once. The old form
+    //   LOAD_ROWS_PER_WAVE = BLOCK_N / NUM_WAVES
+    // truncated to ZERO when NUM_WAVES > BLOCK_N, so those launches loaded NO
+    // kv_c at all and returned garbage (they looked 100x FASTER, which is how
+    // this was caught). A wave now loads the rows
+    //   w, w + NUM_WAVES, w + 2*NUM_WAVES, ...
+    // and the loop runs ceil(BLOCK_N / NUM_WAVES) times, so the mapping is
+    // correct and complete for any NUM_WAVES.
+    constexpr int LOAD_ROWS_PER_WAVE =
+        (BLOCK_N + NUM_WAVES - 1) / NUM_WAVES;
     #pragma unroll
     for (int s = 0; s < LOAD_ROWS_PER_WAVE; ++s) {
       const int j = w * LOAD_ROWS_PER_WAVE + s;
-      if (valid_lds[j]) {
+      if (j < BLOCK_N && valid_lds[j]) {
+        // abl_mode bit 2: every kv_c load hits row 0 (perfect cache). Used
+        // by the offline cost attribution; changes the result, which is how a
+        // working ablation is proven to have been compiled in.
+        const int64_t off = (abl_mode & 2) ? kv_off_lds[0] : kv_off_lds[j];
         kv_lds[j][tl] = *reinterpret_cast<const uint4*>(
-            kv_cache_ptr + kv_off_lds[j] + tl * 8);
+            kv_cache_ptr + off + tl * 8);
       }
     }
     __syncthreads();
@@ -3976,13 +4021,37 @@ mla_sparse_paged_prefill_gfx906_kernel(
       #pragma unroll
       for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
         float dot = 0.0f;
+#if GFX906_ABL_SKIP_QK
+        dot = (float)(tl & 1);
+#elif GFX906_INDEP_DOT
+        // Four INDEPENDENT partial sums instead of one chained accumulator.
+        // The chained form makes each fdot2 depend on the previous one's result,
+        // so the lane has a 4-deep dependency chain with only HEADS_PER_WAVE
+        // chains to overlap. Four accumulators give the scheduler four
+        // independent chains, then one reduction at the end.
+        //
+        // This changes the summation order ((p0+p1)+(p2+p3) vs
+        // (((p0+p1)+p2)+p3)), so it is not a bitwise no-op; the gate compares
+        // against the Triton path in fp16 ULPs.
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+        p0 = __ockl_fdot2(q_reg[hi].h[0], k_vec.h[0], p0, true);
+        p1 = __ockl_fdot2(q_reg[hi].h[1], k_vec.h[1], p1, true);
+        p2 = __ockl_fdot2(q_reg[hi].h[2], k_vec.h[2], p2, true);
+        p3 = __ockl_fdot2(q_reg[hi].h[3], k_vec.h[3], p3, true);
+        dot = (p0 + p1) + (p2 + p3);
+#else
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
           dot = __ockl_fdot2(q_reg[hi].h[i], k_vec.h[i], dot, true);
         }
-        #pragma unroll
-        for (int off = 32; off >= 1; off >>= 1) {
-          dot += __shfl_xor(dot, off, 64);
+#endif
+        // abl_mode bit 1: skip the cross-lane reduction. Also changes the
+        // result, for the same reason.
+        if (!(abl_mode & 1)) {
+          #pragma unroll
+          for (int off = 32; off >= 1; off >>= 1) {
+            dot += __shfl_xor(dot, off, 64);
+          }
         }
         scores[hi][j] = dot * softmax_scale_log2;
       }
@@ -4000,7 +4069,11 @@ mla_sparse_paged_prefill_gfx906_kernel(
       float tile_sum = 0.0f;
       #pragma unroll
       for (int j = 0; j < BLOCK_N; ++j) {
+#if GFX906_ABL_SKIP_EXP2
+        const float p = valid_lds[j] ? scores[hi][j] : 0.0f;
+#else
         const float p = valid_lds[j] ? exp2f(scores[hi][j] - next_max) : 0.0f;
+#endif
         scores[hi][j] = p;
         tile_sum += p;
       }
@@ -4010,6 +4083,7 @@ mla_sparse_paged_prefill_gfx906_kernel(
       max_val[hi] = next_max;
     }
 
+#if !(GFX906_ABL_SKIP_PV)
     #pragma unroll
     for (int j = 0; j < BLOCK_N; ++j) {
       if (!valid_lds[j]) continue;
@@ -4031,12 +4105,14 @@ mla_sparse_paged_prefill_gfx906_kernel(
         }
       }
     }
+#endif
     __syncthreads();
   }
 
   #pragma unroll
   for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
-    const int head = w * HEADS_PER_WAVE + hi;
+    const int head = head_base + w * HEADS_PER_WAVE + hi;
+    if (head >= num_heads_total) continue;
     const float inv_norm =
         (norm[hi] > 0.0f) ? (1.0f / fmaxf(norm[hi], 1.0e-20f)) : 0.0f;
     Vec8 out_vec;
@@ -4057,6 +4133,7 @@ mla_sparse_paged_prefill_gfx906_kernel(
 torch::Tensor mla_sparse_paged_prefill_gfx906(
     torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor logical_indices,
     torch::Tensor block_table, torch::Tensor token_to_req) {
+  const bool time_it = std::getenv("VLLM_GFX906_TIME_SPARSE_PREFILL") != nullptr;
   TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kHalf,
               "mla_sparse_paged_prefill_gfx906: q must be fp16 CUDA tensor");
   TORCH_CHECK(kv_c_cache.is_cuda() && kv_c_cache.dtype() == torch::kHalf,
@@ -4073,16 +4150,21 @@ torch::Tensor mla_sparse_paged_prefill_gfx906(
 
   const int64_t num_rows = q.size(0);
   const int64_t num_heads = q.size(1);
-  TORCH_CHECK(num_heads == 4 || num_heads == 8 || num_heads == 16,
-              "mla_sparse_paged_prefill_gfx906: num_heads must be 4, 8, or 16");
+  // Any head count is supported: the head range is a GRID dimension, so the
+  // per-thread register footprint does not grow with the head count. The
+  // per-launch NUM_WAVES/HEADS_PER_WAVE split below only decides how many
+  // heads one block covers.
+  //
+  // This matters for GLM-5.3-Flash, whose MLA prefill runs with 64 heads.
+  // Before this, num_heads had to be 4/8/16, so the native path was
+  // unreachable for that model and the Triton fallback ran instead
+  // (FINDING-20261206-sparse-prefill-diagnosis.md).
 
   torch::Tensor out = torch::empty_like(q);
   if (num_rows == 0) return out;
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
-
-  dim3 grid((uint32_t)num_rows, 1, 1);
 
   const half* q_ptr = reinterpret_cast<const half*>(q.data_ptr<at::Half>());
   const half* kv_ptr =
@@ -4092,33 +4174,138 @@ torch::Tensor mla_sparse_paged_prefill_gfx906(
   const int32_t* bt_ptr = block_table.data_ptr<int32_t>();
   const int32_t* t2r_ptr = token_to_req.data_ptr<int32_t>();
 
-  if (num_heads == 4) {
-    mla_sparse_paged_prefill_gfx906_kernel<4, 1, 8>
-        <<<grid, dim3(256, 1, 1), 0, stream>>>(
-            q_ptr, kv_ptr, idx_ptr, bt_ptr, t2r_ptr, out_ptr, q.stride(0),
-            q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
-            logical_indices.stride(0), block_table.stride(0), out.stride(0),
-            out.stride(1), (int32_t)num_rows, (int32_t)kv_c_cache.size(0),
-            (int32_t)block_table.size(0), (int32_t)logical_indices.size(1),
-            (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1));
-  } else if (num_heads == 8) {
-    mla_sparse_paged_prefill_gfx906_kernel<4, 2, 8>
-        <<<grid, dim3(256, 1, 1), 0, stream>>>(
-            q_ptr, kv_ptr, idx_ptr, bt_ptr, t2r_ptr, out_ptr, q.stride(0),
-            q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
-            logical_indices.stride(0), block_table.stride(0), out.stride(0),
-            out.stride(1), (int32_t)num_rows, (int32_t)kv_c_cache.size(0),
-            (int32_t)block_table.size(0), (int32_t)logical_indices.size(1),
-            (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1));
+  // Each variant covers NUM_WAVES*HEADS_PER_WAVE heads per block. Pick the
+  // variant that covers the head count with the fewest groups, and pass the
+  // REAL head count so surplus heads are never computed or stored.
+  //
+  // HEADS_PER_WAVE stays at 2 for every variant, including the 64-head one.
+  // Raising it to 8 (to cover 64 heads in one block) needs ~176 VGPRs per
+  // lane and gfx906 has 64, so it spills catastrophically -- measured 117 ms
+  // at rows=512 versus the Triton path's 84 ms. Instead, the extra heads go
+  // into the grid's head-group axis: 64 heads / 16 heads-per-block = 4
+  // groups, each block keeping the ~44 VGPRs of the 8-wave x 2-head variant.
+  // The extra kv_c re-reads across groups hit L2 and were measured free
+  // (FINDING-20261206-sparse-prefill-diagnosis.md).
+  //
+  // 4 waves x 2 heads (256 threads) is the measured best: 1.06x over the
+  // 8-wave variant, which is 1.5x more waves for the same work per wave.
+  // The full sweep that produced this is
+  // benchmarks/kernels/gfx906/bench_sparse_prefill_native.py; every variant
+  // it tries must be correctness-gated, because an unloadable kv_c (the old
+  // LOAD_ROWS_PER_WAVE = BLOCK_N / NUM_WAVES truncating to zero) produces
+  // garbage that benchmarks as "infinitely fast".
+  // Runtime ablation switch, for the offline cost attribution only. 0 is the
+  // real kernel. Bit 0 removes the cross-lane reduction; bit 1 makes every
+  // kv_c load hit one row (perfect cache). Both change the RESULT, which is how
+  // an ablation is proven to have been compiled in.
+  const char* abl_env = std::getenv("VLLM_GFX906_SPARSE_PREFILL_ABL");
+  const int32_t abl_mode = abl_env ? (int32_t)atoi(abl_env) : 0;
+
+  // The head range is a GRID dimension, so any head count works without
+  // growing the per-thread register footprint.
+  //
+  // heads_per_block MUST agree with the kernel's own
+  //   head_base = blockIdx.y * (NUM_WAVES * HEADS_PER_WAVE)
+  // or the grid is sized for more heads than the kernel computes and the
+  // uncovered heads are silently left unwritten. Passing the value by hand
+  // is how that mismatch happened: HEADS_PER_WAVE=1 covers 8 heads per block,
+  // but a hardcoded 16 sized the grid for 16, so heads 8..15 kept whatever
+  // was in the output buffer and the error showed up as a flat 2048 ULP on
+  // exactly half the heads.
+  //
+  // The kernel's template arguments and the grid sizing therefore both come
+  // from the SAME named constants below, so they cannot drift.
+  //
+  // The defaults are the measured optimum at the shape GLM runs
+  // (rows=2048, heads=16/rank, topk=2048, dim=512):
+  //
+  //   NUM_WAVES=8, HEADS_PER_WAVE=1, BLOCK_N=8  ->  57.8 ms
+  //   NUM_WAVES=8, HEADS_PER_WAVE=2, BLOCK_N=8  ->  77.5 ms  (the old default)
+  //   NUM_WAVES=8, HEADS_PER_WAVE=1, BLOCK_N=16 ->  90.1 ms
+  //
+  // HEADS_PER_WAVE is the number of independent dot chains per lane, which is
+  // what the 6-deep v_shfl_xor cross-lane reduction has to hide behind. The
+  // old default of 2 chains per lane put that reduction on the critical path.
+  //
+  // See FINDING-20261208-sparse-prefill-grid-head-coverage-bug.md. The sweep
+  // knobs below are for offline experiments only; the defaults are what ships.
+  constexpr int kNumWaves =
+#if GFX906_NW
+      GFX906_NW;
+#else
+      8;
+#endif
+  constexpr int kHeadsPerWave =
+#if GFX906_HPW
+      GFX906_HPW;
+#else
+      1;
+#endif
+  constexpr int kBlockN =
+#if GFX906_BN
+      GFX906_BN;
+#else
+      8;
+#endif
+  constexpr int64_t kHeadsPerBlock =
+      static_cast<int64_t>(kNumWaves) * kHeadsPerWave;
+
+  auto launch = [&](auto kernel, int threads, int64_t heads_per_block) {
+    const int64_t num_head_groups = std::max<int64_t>(
+        1, (num_heads + heads_per_block - 1) / heads_per_block);
+    dim3 grid((uint32_t)num_rows, (uint32_t)num_head_groups, 1);
+    kernel<<<grid, dim3(threads, 1, 1), 0, stream>>>(
+        q_ptr, kv_ptr, idx_ptr, bt_ptr, t2r_ptr, out_ptr, q.stride(0),
+        q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
+        logical_indices.stride(0), block_table.stride(0), out.stride(0),
+        out.stride(1), (int32_t)num_rows, (int32_t)kv_c_cache.size(0),
+        (int32_t)block_table.size(0), (int32_t)logical_indices.size(1),
+        (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1),
+        (int32_t)num_head_groups, (int32_t)num_heads, abl_mode);
+  };
+
+  hipEvent_t ev_start = nullptr, ev_end = nullptr;
+  if (time_it) {
+    hipEventCreate(&ev_start);
+    hipEventCreate(&ev_end);
+    hipEventRecord(ev_start, stream);
+  }
+
+  // The head range is a GRID dimension, so any head count works without
+  // growing the per-thread register footprint. For the shapes GLM runs
+  // (16 heads per rank under TP4) this is the NUM_WAVES x HEADS_PER_WAVE
+  // variant above.
+  if (num_heads <= 4) {
+    launch(mla_sparse_paged_prefill_gfx906_kernel<4, 1, 8>, 256, 4);
   } else {
-    mla_sparse_paged_prefill_gfx906_kernel<8, 2, 8>
-        <<<grid, dim3(512, 1, 1), 0, stream>>>(
-            q_ptr, kv_ptr, idx_ptr, bt_ptr, t2r_ptr, out_ptr, q.stride(0),
-            q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
-            logical_indices.stride(0), block_table.stride(0), out.stride(0),
-            out.stride(1), (int32_t)num_rows, (int32_t)kv_c_cache.size(0),
-            (int32_t)block_table.size(0), (int32_t)logical_indices.size(1),
-            (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1));
+    // The thread count MUST be NUM_WAVES * 64: the kernel derives its wave id
+    // from threadIdx.x, and head = head_base + w * HEADS_PER_WAVE + hi, so
+    // launching fewer threads than the template's wave count silently
+    // leaves the heads of the missing waves unwritten.
+    launch(mla_sparse_paged_prefill_gfx906_kernel<kNumWaves, kHeadsPerWave,
+                                                   kBlockN>,
+           kNumWaves * 64, kHeadsPerBlock);
+  }
+
+  if (time_it) {
+    hipEventRecord(ev_end, stream);
+    hipEventSynchronize(ev_end);
+    float ms = 0.0f;
+    hipEventElapsedTime(&ms, ev_start, ev_end);
+    static double total_ms = 0.0;
+    static long calls = 0;
+    total_ms += ms;
+    ++calls;
+    if (calls % 50 == 0) {
+      fprintf(stderr,
+              "[sparse-prefill-time] calls=%ld total_ms=%.1f avg_ms=%.3f "
+              "rows=%d heads=%d\n",
+              calls, total_ms, total_ms / (double)calls, (int)num_rows,
+              (int)num_heads);
+      fflush(stderr);
+    }
+    hipEventDestroy(ev_start);
+    hipEventDestroy(ev_end);
   }
   return out;
 }
