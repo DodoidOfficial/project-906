@@ -113,3 +113,34 @@ def test_env_gate_defaults_off(monkeypatch):
     import os
     monkeypatch.delenv("VLLM_HYBRID_ATTN_PAGE_FROM_MODEL", raising=False)
     assert os.environ.get("VLLM_HYBRID_ATTN_PAGE_FROM_MODEL", "0") != "1"
+
+
+def test_layer_count_handles_a_dict_config():
+    """linear_attn_config is a plain dict on this checkpoint.
+
+    `getattr(dict, "kda_layers")` yields None, so a hook written for attribute
+    access silently returns 0 and the group-page rule never fires -- which is
+    exactly what happened on its first measurement attempt.
+    """
+    from vllm.models.glm5next.common.model import _glm5next_attention_layer_count
+    cfg = types.SimpleNamespace(
+        linear_attn_config={"kda_layers": list(range(34))},
+        num_hidden_layers=45,
+    )
+    vc = types.SimpleNamespace(model_config=types.SimpleNamespace(hf_text_config=cfg))
+    assert _glm5next_attention_layer_count(vc) == 11
+
+
+def test_layer_count_handles_an_attribute_config():
+    from vllm.models.glm5next.common.model import _glm5next_attention_layer_count
+    la = types.SimpleNamespace(kda_layers=list(range(34)))
+    cfg = types.SimpleNamespace(linear_attn_config=la, num_hidden_layers=45)
+    vc = types.SimpleNamespace(model_config=types.SimpleNamespace(hf_text_config=cfg))
+    assert _glm5next_attention_layer_count(vc) == 11
+
+
+def test_layer_count_is_zero_when_absent_so_the_caller_falls_back():
+    from vllm.models.glm5next.common.model import _glm5next_attention_layer_count
+    cfg = types.SimpleNamespace(num_hidden_layers=45)
+    vc = types.SimpleNamespace(model_config=types.SimpleNamespace(hf_text_config=cfg))
+    assert _glm5next_attention_layer_count(vc) == 0

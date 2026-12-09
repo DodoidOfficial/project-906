@@ -1260,9 +1260,21 @@ def _glm5next_attention_layer_count(vllm_config: VllmConfig) -> int:
     the single-layer rule rather than guessing.
     """
     cfg = vllm_config.model_config.hf_text_config
-    la = getattr(cfg, "linear_attn_config", None)
-    kda = getattr(la, "kda_layers", None) if la is not None else None
-    total = getattr(cfg, "num_hidden_layers", None)
+
+    def _field(obj, key):
+        """HF configs are inconsistent here: `linear_attn_config` arrives as a
+        plain dict on this checkpoint but as an attribute object elsewhere.
+        `getattr(dict, key)` silently yields None, which made this whole rule a
+        no-op on the first attempt -- so handle both explicitly."""
+        if obj is None:
+            return None
+        if isinstance(obj, dict):
+            return obj.get(key)
+        return getattr(obj, key, None)
+
+    la = _field(cfg, "linear_attn_config")
+    kda = _field(la, "kda_layers")
+    total = _field(cfg, "num_hidden_layers")
     if not kda or not total:
         return 0
     return max(0, int(total) - len(kda))
