@@ -686,6 +686,14 @@ class Worker(WorkerBase):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
+        #
+        # The allocator timeline is recorded across this pass when
+        # VLLM_GFX906_MEM_ATTRIB is set, because `peak_activation_memory` is
+        # (torch_peak - torch_allocated) measured AFTER the pass: the blocks are
+        # already freed by then, so only a recording taken DURING the pass can
+        # attribute them. No-op when the variable is unset.
+        from vllm import gfx906_mem_attrib
+
         with (
             memory_profiling(
                 self.init_snapshot,
@@ -701,7 +709,10 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=20),
             set_current_vllm_config(self.vllm_config),
         ):
-            self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            with gfx906_mem_attrib.record():
+                self.model_runner.profile_run(
+                    randomize_inputs=self.randomize_dummy_inputs
+                )
 
         # Profile CUDA graph memory if graphs will be captured.
         # ROCm is included: #44825 moved the profiler to
