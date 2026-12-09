@@ -1663,6 +1663,12 @@ def get_kv_cache_config_from_groups(
 
     num_blocks = available_memory // bytes_per_block
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+    # Hierarchical allocation groups small blocks into parents of N, and a
+    # leftover tail (< N) can never form a parent. Floor it here, once, so every
+    # downstream consumer (pool metas, KV views) sees a multiple of N.
+    _lbf = getattr(vllm_config.cache_config, "mamba_large_block_factor", 1) or 1
+    if _lbf > 1 and num_blocks >= _lbf:
+        num_blocks = (num_blocks // _lbf) * _lbf
     size = bytes_per_block * num_blocks
 
     # Groups alias from byte 0. Spec regions are laid out differently:
