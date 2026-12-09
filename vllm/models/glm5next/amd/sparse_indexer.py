@@ -123,33 +123,68 @@ def _kpool_compress_insert(
 _LOGITS_SHAPE_STATE = {"n": 0, "total_us": 0.0, "calls": 0, "rows": 0, "tokens": 0}
 
 
-# Which top-k path was chosen, logged a few times per process so a served run
-# can PROVE which path ran. The tiled path falls back to dense during graph
-# capture and under an FP4 cache, so "the flag was set" is not evidence that
-# the tiled kernel executed -- this line is.
-_TOPK_PATH_LOG_STATE = {"n": 0, "seen": None}
+# Which top-k path was chosen. A served run has to PROVE which path ran: the
+# tiled path falls back to dense during graph capture and under an FP4 cache,
+# so "the flag was set" is not evidence that the tiled kernel executed.
+#
+# Per-call logging is useless here -- one prefill makes hundreds of these calls
+# across layers and chunks, and the columns grow as the context fills. So the
+# stats are accumulated and printed once at exit (the pattern the AR census
+# uses). "Never reached" and "cost nothing" must not look the same, hence the
+# explicit atexit line even when nothing was recorded.
+_TOPK_PATH_STATS: dict = {
+    "calls": 0, "tiled": 0, "dense": 0,
+    "cols_min": None, "cols_max": None,
+    "first_over_threshold": None,
+    "atexit_hooked": False,
+}
 
 
-def _log_topk_decision(desc: str) -> None:
-    """Log the top-k path decision (opt-in, first few only).
+def _topk_path_stats_log() -> None:
+    import sys
+    st = _TOPK_PATH_STATS
+    n = st["calls"]
+    if n == 0:
+        print("[topk-path] NO DECISIONS RECORDED -- this is not the prefill path "
+              "the engine uses, so a zero here means 'unmeasured', not 'cheap'",
+              file=sys.stderr, flush=True)
+        return
+    print(f"[topk-path] calls={n} dense={st['dense']} tiled={st['tiled']} "
+          f"cols_min={st['cols_min']} cols_max={st['cols_max']} "
+          f"min_ctx={_tiled_min_ctx()} "
+          f"first_over_threshold={st['first_over_threshold']}",
+          file=sys.stderr, flush=True)
 
-    Enabled with VLLM_GFX906_TOPK_PATH_LOG=1. Logs the first decision and any
-    change of path, capped at 8 lines, so a long prefill does not flood the log
-    but the transition dense -> tiled is still visible.
-    """
+
+def _tiled_min_ctx() -> int:
+    try:
+        from vllm.models.glm5next.amd.tiled_topk import min_ctx_columns
+        return min_ctx_columns()
+    except Exception:
+        return -1
+
+
+def _log_topk_decision(desc: str, cols: int = -1, tiled: bool = False) -> None:
+    """Accumulate the top-k path decision (opt-in). Prints a summary at exit."""
     import os
 
     if os.environ.get("VLLM_GFX906_TOPK_PATH_LOG") != "1":
         return
-    path = desc.split()[0]
-    st = _TOPK_PATH_LOG_STATE
-    if st["n"] >= 8:
-        return
-    if st["seen"] == path and st["n"] >= 1:
-        return
-    st["n"] += 1
-    st["seen"] = path
-    print(f"[topk-path] {desc}", file=__import__("sys").stderr, flush=True)
+    st = _TOPK_PATH_STATS
+    if not st["atexit_hooked"]:
+        import atexit
+        atexit.register(_topk_path_stats_log)
+        st["atexit_hooked"] = True
+        print(f"[topk-path] logging enabled ({desc})",
+              file=__import__("sys").stderr, flush=True)
+    st["calls"] += 1
+    st["tiled" if tiled else "dense"] += 1
+    if cols >= 0:
+        st["cols_min"] = cols if st["cols_min"] is None else min(st["cols_min"], cols)
+        st["cols_max"] = cols if st["cols_max"] is None else max(st["cols_max"], cols)
+        thr = _tiled_min_ctx()
+        if cols > thr and st["first_over_threshold"] is None:
+            st["first_over_threshold"] = cols
 
 
 def _dump_logits_shape(q_slice, k_quant, select_k) -> None:
@@ -571,7 +606,9 @@ def sparse_attn_indexer_kpool(
             )
             _log_topk_decision(
                 _describe_topk(int(k_quant_cast.shape[0]),
-                               int(q_slice_cast.shape[0]), tiled_topk)
+                               int(q_slice_cast.shape[0]), tiled_topk),
+                cols=int(k_quant_cast.shape[0]),
+                tiled=bool(tiled_topk),
             )
             streaming = (
                 streaming_mqa_topk_enabled()

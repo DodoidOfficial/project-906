@@ -221,21 +221,34 @@ def tiled_mqa_topk(
 # is faster and the dense buffer is small; at long context the dense buffer is
 # the thing that cannot exist. The default is therefore a column threshold.
 #
-# Dense buffer size is ``rows * cols * 4 B`` (fp32 logits):
+# Dense buffer size is ``rows * cols * 4 B`` (fp32 logits), and the column
+# count is NOT the context length: the indexer K is k-pooled 4:1
+# (``index_kpool = 4``), so ``cols = context / 4``. Pinned by two served
+# observations -- context 14,094 -> cols_max 3,523 (ratio 4.001) and context
+# 21,445 -> cols_max 5,361 (ratio 4.000):
 #
-#     cols  131,072  rows 2048  ->  1.00 GiB   <- default threshold
-#     cols  524,288  rows 2048  ->  4.00 GiB   (500K: dense cannot run)
-#     cols 1,048,576 rows 2048  ->  8.00 GiB   (1M: dense cannot run)
+#     context    cols        dense buffer (rows 2048)
+#      65,536    16,384         128 MiB
+#     131,072    32,768         256 MiB   <- default threshold
+#     524,288   131,072        1.00 GiB
+#   1,048,576   262,144        2.00 GiB
+#
+# The dense path does not scale to long context, but it is a 2 GiB problem at
+# 1M rather than the 8 GiB it would be if cols equalled the context.
 #
 # The boot-time activation budget measured on this box is ~1.46 GiB, of which
-# ~1.0 GiB is the MLA chunked-prefill workspace, so the dense path OOMs
-# somewhere around 190 K columns. 131,072 keeps a margin below that and is far
-# above every context this configuration serves today (max_model_len 65,536),
-# so the default resolves to DENSE for all current production shapes and the
-# served behaviour is unchanged.
+# ~1.0 GiB is the MLA chunked-prefill workspace (FINDING-20261209-activation).
+# The two are transients in the same forward pass and their co-residency is not
+# directly measured, so the threshold is set to keep the dense buffer modest
+# (256 MiB) rather than to consume the whole apparent budget: 256 MiB dense +
+# 1.0 GiB workspace ~= 1.26 GiB, inside the 1.46 GiB reservation.
+#
+# 32,768 cols is ~128K context, far above every context this configuration
+# serves today (max_model_len 65,536 -> 16,384 cols), so the default resolves
+# to DENSE for all current production shapes and served behaviour is unchanged.
 
 #: Take the tiled path above this many columns when the mode is "auto".
-DEFAULT_MIN_CTX_COLUMNS = 131_072
+DEFAULT_MIN_CTX_COLUMNS = 32_768
 
 _TRUE_TOKENS = ("1", "on", "true", "yes", "always", "tiled")
 _FALSE_TOKENS = ("0", "off", "false", "no", "never", "dense")

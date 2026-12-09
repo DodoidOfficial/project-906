@@ -1623,10 +1623,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.environ.get("VLLM_GFX906_TILED_TOPK", "auto").strip().lower()
     ),
     # Column threshold for "auto": tile above this many gathered K columns.
-    # Default 131072 (dense buffer = rows x 131072 x 4 B = 1.00 GiB at 2048
-    # rows). The dense path OOMs around 190K columns on this box.
+    # NOTE: columns are NOT context -- the indexer K is k-pooled 4:1, so
+    # cols = context / 4 (verified served: 14,094 ctx -> 3,523 cols). The
+    # default 32768 is therefore ~128K context, with a dense buffer of
+    # rows x 32768 x 4 B = 256 MiB at 2048 rows. See tiled_topk.py.
     "VLLM_GFX906_TILED_TOPK_MIN_CTX": lambda: (
-        int(os.environ.get("VLLM_GFX906_TILED_TOPK_MIN_CTX", "131072"))
+        int(os.environ.get("VLLM_GFX906_TILED_TOPK_MIN_CTX", "32768"))
     ),
     # Log which top-k path each prefill chunk took (first few decisions only).
     "VLLM_GFX906_TOPK_PATH_LOG": lambda: (

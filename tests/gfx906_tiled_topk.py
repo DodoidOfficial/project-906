@@ -306,8 +306,9 @@ def test_mode_defaults_to_auto_when_unset(monkeypatch):
     from vllm.models.glm5next.amd import tiled_topk as tt
     monkeypatch.delenv("VLLM_GFX906_TILED_TOPK", raising=False)
     assert tt.tiled_topk_mode() == "auto"
-    # And auto must be dense for every context this config serves today.
-    assert tt.should_use_tiled_topk(65_536, 2048) is False
+    # And auto must be dense for every context this config serves today:
+    # max_model_len 65536 -> 65536/4 = 16384 columns.
+    assert tt.should_use_tiled_topk(16_384, 2048) is False
 
 
 def test_mode_parsing(monkeypatch):
@@ -355,18 +356,44 @@ def test_unparseable_threshold_falls_back_to_the_default(monkeypatch):
     assert tt.min_ctx_columns() == tt.DEFAULT_MIN_CTX_COLUMNS
 
 
-def test_auto_threshold_keeps_dense_below_the_oom_point():
-    """The default threshold must be below where the dense buffer OOMs.
+def test_auto_threshold_keeps_the_dense_buffer_modest():
+    """Pin the default so a future bump cannot silently consume the budget.
 
-    Dense buffer = rows x cols x 4 B. On this box the activation budget is
-    ~1.46 GiB (of which ~1.0 GiB is the MLA workspace), so the dense path
-    fails somewhere around 190K cols at 2048 rows. Pin the margin so a future
-    default bump cannot silently cross it.
+    Dense buffer = rows x cols x 4 B and the activation budget is ~1.46 GiB,
+    of which ~1.0 GiB is the MLA chunked-prefill workspace. Keep the dense
+    buffer at or below 256 MiB (0.25 GiB) so the two stay inside the
+    reservation.
     """
     from vllm.models.glm5next.amd import tiled_topk as tt
     dense_gib = tt.DEFAULT_MIN_CTX_COLUMNS * 2048 * 4 / (1024 ** 3)
-    assert dense_gib <= 1.10, dense_gib
-    assert tt.DEFAULT_MIN_CTX_COLUMNS < 190_000
+    assert dense_gib <= 0.25 + 1e-9, dense_gib
+    # ~128K context, i.e. twice today's max_model_len -- not a production change.
+    assert tt.DEFAULT_MIN_CTX_COLUMNS == 32_768
+
+
+def test_columns_are_context_over_the_kpool_ratio():
+    """cols = context / index_kpool, measured served, not assumed.
+
+    Assuming cols == context over-estimates the dense buffer by 4x, which is
+    exactly the error that made the first version of this threshold 4x too
+    high.
+    """
+    import json
+    cfg = json.load(open("/llm/vllm/GLM-5.3-Flash-W4A16-MTP/config.json"))
+    kpool = (cfg.get("text_config") or cfg).get("index_kpool", 4)
+    for ctx, measured_cols in ((14_094, 3_523), (21_445, 5_361)):
+        assert abs(ctx / kpool - measured_cols) / measured_cols < 0.01
+
+
+def test_default_is_dense_for_todays_production_context(monkeypatch):
+    """max_model_len 65536 -> 16384 cols -> far below the default threshold."""
+    from vllm.models.glm5next.amd import tiled_topk as tt
+    monkeypatch.setenv("VLLM_GFX906_TILED_TOPK", "auto")
+    monkeypatch.delenv("VLLM_GFX906_TILED_TOPK_MIN_CTX", raising=False)
+    assert tt.should_use_tiled_topk(16_384, 2048) is False
+    # and long context does cross over
+    assert tt.should_use_tiled_topk(131_072, 2048) is True   # ~512K context
+    assert tt.should_use_tiled_topk(262_144, 2048) is True   # ~1M context
 
 
 def test_describe_decision_reports_path_and_buffer(monkeypatch):
