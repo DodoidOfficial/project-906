@@ -2328,10 +2328,65 @@ def _kv_cache_device_name(vllm_config: VllmConfig) -> str:
     return "GPU" if device_type == "cuda" else device_type.upper()
 
 
+def _log_kv_group_breakdown(kv_cache_config: KVCacheConfig) -> None:
+    """Print per-group KV bytes per token (opt-in diagnostic).
+
+    The headline "GPU KV cache size: N tokens" is
+    ``max_concurrency * max_model_len``, i.e. DERIVED from concurrency -- it is
+    not a direct memory/token ratio, and there are several cache groups with
+    different block sizes (attention padding vs the 128-token KV block). So the
+    split between the MLA latent and the sparse indexer cannot be recovered by
+    dividing available memory by that token count; it has to be read off the
+    specs. Getting a two-parameter split to "close" against one measurement is
+    a fit, not a validation.
+
+    Enabled with VLLM_GFX906_KV_GROUP_LOG=1.
+    """
+    import os
+    import sys
+
+    if os.environ.get("VLLM_GFX906_KV_GROUP_LOG") != "1":
+        return
+    num_blocks = int(getattr(kv_cache_config, "num_blocks", 0) or 0)
+    total = 0
+    print(f"[kv-group] num_blocks={num_blocks}", file=sys.stderr, flush=True)
+    for gi, group in enumerate(kv_cache_config.kv_cache_groups):
+        spec = group.kv_cache_spec
+        block = getattr(spec, "block_size", 0) or 0
+        try:
+            page = int(spec.page_size_bytes)
+        except Exception as exc:  # pragma: no cover - diagnostic only
+            print(f"[kv-group] group={gi} page_size_bytes FAILED: {exc!r}",
+                  file=sys.stderr, flush=True)
+            continue
+        per_tok = page / block if block else 0.0
+        total += page
+        print(
+            f"[kv-group] group={gi} spec={type(spec).__name__} "
+            f"layers={len(group.layer_names)} block={block} "
+            f"page_bytes={page} per_token_bytes={per_tok:.1f} "
+            f"dtype={getattr(spec, 'dtype', '?')} "
+            f"cache_dtype={getattr(spec, 'cache_dtype_str', None)} "
+            f"head_size={getattr(spec, 'head_size', '?')} "
+            f"num_kv_heads={getattr(spec, 'num_kv_heads', '?')} "
+            f"state_content_bytes={getattr(spec, 'state_content_bytes', None)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    gib = total * num_blocks / (1024 ** 3) if num_blocks else 0.0
+    print(
+        f"[kv-group] SUM page_bytes_per_block={total} x num_blocks={num_blocks} "
+        f"= {gib:.3f} GiB over {len(kv_cache_config.kv_cache_groups)} group(s)",
+        file=sys.stderr,
+        flush=True,
+    )
+
+
 def update_kv_cache_capacity(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
 ) -> None:
     """Store and log the resolved KV cache capacity."""
+    _log_kv_group_breakdown(kv_cache_config)
     num_tokens, max_concurrency = get_kv_cache_capacity(vllm_config, kv_cache_config)
     vllm_config.cache_config.kv_cache_size_tokens = num_tokens
     vllm_config.cache_config.kv_cache_max_concurrency = max_concurrency
