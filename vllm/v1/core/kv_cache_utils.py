@@ -2373,13 +2373,58 @@ def _log_kv_group_breakdown(kv_cache_config: KVCacheConfig) -> None:
             file=sys.stderr,
             flush=True,
         )
-    gib = total * num_blocks / (1024 ** 3) if num_blocks else 0.0
+    # `page_size_bytes` is PER LAYER: _get_per_layer_spec returns the same spec
+    # for every layer, so a group's bytes per block is n_layers * page. The
+    # allocator's divisor is max() over groups of that sum
+    # (_get_kv_cache_bytes_per_block), NOT the sum over groups, so a group that
+    # is not the largest is padded up to the largest group's stride.
+    per_group = []
+    for group in kv_cache_config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        try:
+            page = int(spec.page_size_bytes)
+        except Exception:
+            continue
+        per_group.append((len(group.layer_names), page,
+                          len(group.layer_names) * page))
+    stride = max((b for _, _, b in per_group), default=0)
+    alias_sum = sum(b for _, _, b in per_group)
     print(
-        f"[kv-group] SUM page_bytes_per_block={total} x num_blocks={num_blocks} "
-        f"= {gib:.3f} GiB over {len(kv_cache_config.kv_cache_groups)} group(s)",
+        f"[kv-group] SUM(page_bytes over groups, WRONG divisor)={total} x "
+        f"num_blocks={num_blocks} = "
+        f"{total * num_blocks / (1024 ** 3) if num_blocks else 0:.3f} GiB",
         file=sys.stderr,
         flush=True,
     )
+    print(
+        f"[kv-group] ALLOCATOR divisor = max over groups of "
+        f"(n_layers x per_layer_page) = {stride} "
+        f"({stride / (1024 ** 2):.2f} MiB/block); "
+        f"sum over groups = {alias_sum} ({alias_sum / (1024 ** 2):.2f} MiB)",
+        file=sys.stderr,
+        flush=True,
+    )
+    for gi, (nl, page, tot) in enumerate(per_group):
+        share = tot / stride * 100 if stride else 0.0
+        print(
+            f"[kv-group] group={gi} n_layers={nl} per_layer_page={page} "
+            f"group_bytes_per_block={tot} "
+            f"({share:.1f}% of stride)"
+            f"{' <-- SETS THE STRIDE' if tot == stride else ''}",
+            file=sys.stderr,
+            flush=True,
+        )
+    if alias_sum > stride:
+        print(
+            f"[kv-group] WARNING: sum over groups ({alias_sum}) EXCEEDS the "
+            f"stride ({stride}). If every group gets its own region the real "
+            f"allocation is {num_blocks * alias_sum / (1024 ** 3):.3f} GiB, not "
+            f"{num_blocks * stride / (1024 ** 3):.3f} GiB -- these two models "
+            f"disagree and only one can be right. Check the actual tensor "
+            f"sizes before quoting a per-group share.",
+            file=sys.stderr,
+            flush=True,
+        )
 
 
 def update_kv_cache_capacity(
