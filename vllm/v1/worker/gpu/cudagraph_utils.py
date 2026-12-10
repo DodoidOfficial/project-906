@@ -1011,7 +1011,13 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
         default=1,
     )
     if _lbf > 1:
-        min_blocks = max(_lbf, -(-min_blocks // _lbf) * _lbf)
+        # `min_blocks` is "one block per sequence" in SMALL units. Hierarchically
+        # one sequence needs a whole PARENT (a mamba state spans N smalls), and
+        # the null block occupies a parent of its own. Giving capture only N
+        # smalls (a single parent, itself the null parent) left zero usable state
+        # slots, and the mamba batch_memcpy during capture wrote past the view ->
+        # HSA_STATUS_ERROR_MEMORY_FAULT.
+        min_blocks = (min_blocks + 1) * _lbf
     saved_override = runner.cache_config.num_gpu_blocks_override
     runner.cache_config.num_gpu_blocks_override = min_blocks
     try:

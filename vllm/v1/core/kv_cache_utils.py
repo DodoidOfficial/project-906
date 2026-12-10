@@ -1661,6 +1661,21 @@ def get_kv_cache_config_from_groups(
     bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
     interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
 
+    import os as _os, sys as _sys
+    if _os.environ.get("VLLM_HYBRID_LARGE_BLOCK_DEBUG") == "1":
+        print(f"[kv-size] bytes_per_block={bytes_per_block:,} "
+              f"layout={getattr(layout,'name',layout)} "
+              f"avg_mem={available_memory:,}", file=_sys.stderr, flush=True)
+        for _gi,_gg in enumerate(kv_cache_groups):
+            _sp=_gg.kv_cache_spec
+            try: _pg=_sp.page_size_bytes
+            except Exception: _pg=-1
+            try: _al=_sp.get_block_stride_alignment()
+            except Exception: _al=-1
+            try: _ls=round_up(_pg,_al) if _al>0 else _pg
+            except Exception: _ls=-1
+            print(f"[kv-size]   g{_gi} {type(_sp).__name__} layers={len(_gg.layer_names)} "
+                  f"page={_pg:,} align={_al:,} layer_stride={_ls:,}", file=_sys.stderr, flush=True)
     num_blocks = available_memory // bytes_per_block
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
     # Hierarchical allocation groups small blocks into parents of N, and a
