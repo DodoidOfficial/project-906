@@ -6227,7 +6227,16 @@ class GPUModelRunner(
         # mamba state NEEDS a whole parent (N consecutive ids). A probe config
         # smaller than N cannot form one at all, so raise the floor to a whole
         # number of parents instead of letting the KV view assert.
-        _lbf = getattr(self.cache_config, "mamba_large_block_factor", 1) or 1
+        #
+        # The factor is read from the SPECS, not cache_config: the worker's
+        # cache_config does not carry it (it is set on the engine's), which is
+        # why the first attempt at this floor was a no-op and the boot still saw
+        # num_blocks=4 with lbf=9 on the spec.
+        _lbf = max(
+            (int(getattr(sp, "large_block_factor", 1) or 1)
+             for sp in kv_cache_spec.values()),
+            default=1,
+        )
         if _lbf > 1:
             min_blocks = max(_lbf, -(-min_blocks // _lbf) * _lbf)
 
