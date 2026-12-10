@@ -383,11 +383,20 @@ class SingleTypeKVCacheManager(ABC):
         the demand and ``len(req_blocks)`` are therefore in the same unit and
         the subtraction stays meaningful.
         """
-        smalls = cdiv(num_tokens, self.block_size)
         n = getattr(self.block_pool, "large_block_factor", 1)
         if self._large_block_alloc and n > 1:
-            return cdiv(smalls, n)
-        return smalls
+            # A mamba STATE is O(1) per request: it does not grow with tokens.
+            # Each state occupies exactly one parent, so the demand is the
+            # state count, not a function of the prompt length. (Deriving it
+            # from cdiv(tokens, block_size) under-allocated and the state-copy
+            # kernel wrote a 3rd state past the 2 allocated parents.)
+            return max(
+                1,
+                1
+                + getattr(self, "num_speculative_blocks", 0)
+                + getattr(self, "num_prefill_checkpoint_blocks", 0),
+            )
+        return cdiv(num_tokens, self.block_size)
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
