@@ -1666,9 +1666,22 @@ def get_kv_cache_config_from_groups(
     # Hierarchical allocation groups small blocks into parents of N, and a
     # leftover tail (< N) can never form a parent. Floor it here, once, so every
     # downstream consumer (pool metas, KV views) sees a multiple of N.
-    _lbf = getattr(vllm_config.cache_config, "mamba_large_block_factor", 1) or 1
+    # Read the factor from the GROUP SPECS, not cache_config: the engine sets it
+    # during _align_hybrid_block_size but this function also runs in processes
+    # where the config copy predates that (measured: the floor was a no-op and a
+    # 5,684-block config reached the views with N=263).
+    _lbf = 1
+    for _g in kv_cache_groups:
+        _lbf = max(_lbf, int(getattr(_g.kv_cache_spec, "large_block_factor", 1) or 1))
+        for _sp in getattr(_g.kv_cache_spec, "kv_cache_specs", {}).values():
+            _lbf = max(_lbf, int(getattr(_sp, "large_block_factor", 1) or 1))
     if _lbf > 1 and num_blocks >= _lbf:
-        num_blocks = (num_blocks // _lbf) * _lbf
+        _floored = (num_blocks // _lbf) * _lbf
+        if _floored != num_blocks:
+            logger.info_once(
+                "Hierarchical allocation: floor num_blocks %d -> %d "
+                "(multiple of N=%d)", num_blocks, _floored, _lbf)
+        num_blocks = _floored
     size = bytes_per_block * num_blocks
 
     # Groups alias from byte 0. Spec regions are laid out differently:
