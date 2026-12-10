@@ -429,6 +429,14 @@ def create_kv_cache_views(
     # full state per block and `torch.as_strided`/setStorage overruns the pool.
     _lbf = int(getattr(spec, "large_block_factor", 1) or 1)
     if _lbf > 1:
+        import os, sys
+        if os.environ.get("VLLM_HYBRID_LARGE_BLOCK_DEBUG") == "1":
+            print(f"[kv-view] spec={type(spec).__name__} num_blocks={num_blocks} "
+                  f"lbf={_lbf} shape0={shape_bytes[0]} block_size={spec.block_size} "
+                  f"kbs={kernel_block_size} page={spec.page_size_bytes} "
+                  f"state={getattr(spec,'state_page_size_bytes',None)} "
+                  f"tensor_size={kv_cache_tensor.size} layers={len(kv_cache_tensor.layers)}",
+                  file=sys.stderr, flush=True)
         assert shape_bytes[0] % _lbf == 0, (
             f"mamba view needs {shape_bytes[0]} whole small blocks for "
             f"large_block_factor={_lbf}")
