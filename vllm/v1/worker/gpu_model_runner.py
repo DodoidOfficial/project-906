@@ -6223,6 +6223,13 @@ class GPUModelRunner(
             min(self.max_num_reqs, self.compilation_config.max_cudagraph_capture_size)
             or 1
         )
+        # Hierarchical allocation groups small blocks into parents of N, and a
+        # mamba state NEEDS a whole parent (N consecutive ids). A probe config
+        # smaller than N cannot form one at all, so raise the floor to a whole
+        # number of parents instead of letting the KV view assert.
+        _lbf = getattr(self.cache_config, "mamba_large_block_factor", 1) or 1
+        if _lbf > 1:
+            min_blocks = max(_lbf, -(-min_blocks // _lbf) * _lbf)
 
         # Temporarily change num_gpu_blocks_override to allocate a minimal KV cache
         saved_override = self.cache_config.num_gpu_blocks_override
