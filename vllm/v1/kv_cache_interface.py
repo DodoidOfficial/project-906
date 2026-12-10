@@ -1502,6 +1502,23 @@ class KVCacheGroupSpec:
 class KVCacheConfig:
     """The KV cache configuration of a model."""
 
+    def __post_init__(self) -> None:
+        # DIAGNOSTIC (VLLM_HYBRID_LARGE_BLOCK_DEBUG=1): name the site that
+        # builds a tiny KV config. Hierarchical allocation needs every config's
+        # block count to be a multiple of N (>= N), and more than one config is
+        # built per boot, so an unidentified small one breaks the KV views.
+        import os
+        if os.environ.get("VLLM_HYBRID_LARGE_BLOCK_DEBUG") == "1" \
+                and self.num_blocks <= 8:
+            import sys
+            import traceback
+            print(f"[kv-config] tiny config: num_blocks={self.num_blocks} "
+                  f"groups={len(self.kv_cache_groups)} "
+                  f"tensors={len(self.kv_cache_tensors)} "
+                  f"lbf={getattr(self, 'mamba_large_block_factor', 1)}",
+                  file=sys.stderr, flush=True)
+            traceback.print_stack(file=sys.stderr)
+
     num_blocks: int
 
     """The number of KV cache blocks"""
