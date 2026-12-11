@@ -129,6 +129,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
                 &mla_sparse_paged_prefill_gfx906);
 
   rocm_ops.def(
+      "mla_sparse_paged_prefill_lse_gfx906(Tensor q, Tensor kv_c_cache, Tensor logical_indices, Tensor block_table, Tensor token_to_req) -> (Tensor, Tensor)");
+  rocm_ops.impl("mla_sparse_paged_prefill_lse_gfx906", torch::kCUDA,
+                &mla_sparse_paged_prefill_lse_gfx906);
+
+  rocm_ops.def(
       "mla_sparse_paged_decode_gfx906(Tensor q, Tensor kv_c_cache, Tensor topk_indices, Tensor block_table, float scale) -> (Tensor, Tensor)");
   rocm_ops.impl("mla_sparse_paged_decode_gfx906", torch::kCUDA,
                 &mla_sparse_paged_decode_gfx906);

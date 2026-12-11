@@ -114,6 +114,45 @@ def _merge_dcp_topk_global(
     if dcp_world_size <= 1:
         return
 
+    if current_platform.is_rocm():
+        valid = topk_indices >= 0
+        if logits.shape[1] == 0:
+            scores = torch.full(
+                topk_indices.shape,
+                float("-inf"),
+                dtype=torch.float32,
+                device=topk_indices.device,
+            )
+            global_ids = torch.full(
+                topk_indices.shape, -1, dtype=torch.int32, device=topk_indices.device
+            )
+        else:
+            safe_idx = topk_indices.clamp(min=0).long()
+            scores = torch.gather(logits, 1, safe_idx).to(torch.float32)
+            scores = scores.masked_fill(~valid, float("-inf"))
+            loc = topk_indices.to(torch.int32)
+            if row_starts is not None:
+                loc = loc - row_starts[:, None].to(torch.int32)
+            global_ids = (
+                (loc // cp_interleave) * (cp_interleave * dcp_world_size)
+                + dcp_rank * cp_interleave
+                + (loc % cp_interleave)
+            ).to(torch.int32)
+            global_ids = torch.where(valid, global_ids, torch.full_like(global_ids, -1))
+        packed = torch.stack([scores, global_ids.view(torch.float32)], dim=-1)
+        gathered = get_dcp_group().all_gather(packed, dim=1)
+        g_scores = gathered[..., 0]
+        g_ids = gathered[..., 1].view(torch.int32)
+        top_vals, top_pos = torch.topk(
+            g_scores, k=topk_tokens, dim=1, largest=True, sorted=False
+        )
+        selected = torch.gather(g_ids, 1, top_pos)
+        selected = torch.where(
+            torch.isfinite(top_vals), selected, torch.full_like(selected, -1)
+        )
+        topk_indices.copy_(selected.to(topk_indices.dtype))
+        return
+
     # CuteDSL-only path (no PyTorch fallback): Triton-pack each rank's
     # (score, global_id) candidates on-device, all-gather, then the CuteDSL
     # stable-topk selector.

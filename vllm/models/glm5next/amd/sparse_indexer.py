@@ -9,10 +9,12 @@ from vllm import _custom_ops  # noqa: F401  # registers the torch.ops._C kernels
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CUDAGraphMode, get_current_vllm_config_or_none
+from vllm.distributed import get_dcp_group
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+from vllm.model_executor.layers.sparse_attn_indexer import _merge_dcp_topk_global
 from vllm.models.glm5next.amd.ops import kpool_compress as kpool_ops
 from vllm.models.glm5next.amd.streaming_topk import (
     streaming_mqa_topk_enabled,
@@ -373,6 +375,9 @@ def sparse_attn_indexer_kpool(
     tail_kv_cache: torch.Tensor | None = None,
     tail_prefix: str | None = None,
     topk_backend: str = "auto",
+    dcp_rank: int = 0,
+    dcp_world_size: int = 1,
+    cp_kv_cache_interleave_size: int = 1,
 ) -> torch.Tensor:
     # careful! this will be None in dummy run
     attn_metadata = get_forward_context().attn_metadata
@@ -422,6 +427,11 @@ def sparse_attn_indexer_kpool(
     has_decode = attn_metadata_narrowed.num_decodes > 0
     has_prefill = attn_metadata_narrowed.num_prefills > 0
     num_decode_tokens = attn_metadata_narrowed.num_decode_tokens
+    pool_cp_interleave = (
+        cp_kv_cache_interleave_size // max(index_kpool, 1)
+        if dcp_world_size > 1
+        else cp_kv_cache_interleave_size
+    )
 
     # q_scale is required iff the FP4 cache path is enabled; the FP8 path
     # folds the Q scale into `weights` inside fused_indexer_q_rope_quant.
@@ -544,22 +554,52 @@ def sparse_attn_indexer_kpool(
             scales_spec,
         )
         for chunk in prefill_metadata.chunks if not short_prefill else ():
-            k_quant = k_quant_full[: chunk.total_seq_lens]
-            k_scale = k_scale_full[: chunk.total_seq_lens]
+            if dcp_world_size > 1:
+                assert chunk.local_cu_seq_lens is not None
+                k_quant = k_quant_full[: chunk.max_local_total_seq_lens]
+                k_scale = k_scale_full[: chunk.max_local_total_seq_lens]
+            else:
+                k_quant = k_quant_full[: chunk.total_seq_lens]
+                k_scale = k_scale_full[: chunk.total_seq_lens]
 
-            if not chunk.skip_kv_gather:
+            if not chunk.skip_kv_gather and (
+                dcp_world_size <= 1 or chunk.local_total_seq_lens > 0
+            ):
                 from vllm.v1.attention.ops.rocm_aiter_mla_sparse import (
                     cp_gather_indexer_k_quant_cache_triton,
                 )
 
-                cp_gather_indexer_k_quant_cache_triton(
-                    kv_cache,
-                    k_quant,
-                    k_scale,
-                    chunk.block_table,
-                    chunk.cu_seq_lens,
-                    token_to_seq=chunk.token_to_seq,
-                )
+                if dcp_world_size > 1:
+                    assert chunk.local_cu_seq_lens is not None
+                    local_counts = (
+                        chunk.local_cu_seq_lens[1:] - chunk.local_cu_seq_lens[:-1]
+                    )
+                    local_token_to_seq = torch.repeat_interleave(
+                        torch.arange(
+                            local_counts.shape[0],
+                            dtype=torch.int32,
+                            device=chunk.local_cu_seq_lens.device,
+                        ),
+                        local_counts,
+                        output_size=chunk.local_total_seq_lens,
+                    )
+                    cp_gather_indexer_k_quant_cache_triton(
+                        kv_cache,
+                        k_quant[: chunk.local_total_seq_lens],
+                        k_scale[: chunk.local_total_seq_lens],
+                        chunk.block_table,
+                        chunk.local_cu_seq_lens,
+                        token_to_seq=local_token_to_seq,
+                    )
+                else:
+                    cp_gather_indexer_k_quant_cache_triton(
+                        kv_cache,
+                        k_quant,
+                        k_scale,
+                        chunk.block_table,
+                        chunk.cu_seq_lens,
+                        token_to_seq=chunk.token_to_seq,
+                    )
 
             q_slice = q_quant[chunk.token_start : chunk.token_end]
             q_scale_slice = (
@@ -598,11 +638,15 @@ def sparse_attn_indexer_kpool(
                 should_use_tiled_topk as _should_tile,
             )
 
-            tiled_topk = _should_tile(
-                n_cols=int(k_quant_cast.shape[0]),
-                n_rows=int(q_slice_cast.shape[0]),
-                use_fp4_cache=use_fp4_cache,
-                capturing=torch.cuda.is_current_stream_capturing(),
+            tiled_topk = (
+                False
+                if dcp_world_size > 1
+                else _should_tile(
+                    n_cols=int(k_quant_cast.shape[0]),
+                    n_rows=int(q_slice_cast.shape[0]),
+                    use_fp4_cache=use_fp4_cache,
+                    capturing=torch.cuda.is_current_stream_capturing(),
+                )
             )
             _log_topk_decision(
                 _describe_topk(int(k_quant_cast.shape[0]),
@@ -611,7 +655,8 @@ def sparse_attn_indexer_kpool(
                 tiled=bool(tiled_topk),
             )
             streaming = (
-                streaming_mqa_topk_enabled()
+                dcp_world_size == 1
+                and streaming_mqa_topk_enabled()
                 and not use_fp4_cache
                 and not torch.cuda.is_current_stream_capturing()
                 and not tiled_topk
@@ -664,17 +709,28 @@ def sparse_attn_indexer_kpool(
                 num_rows = topk_result.shape[0]
                 logits = None
             else:
-                logits = _time_logits(
-                    lambda: rocm_fp8_mqa_logits(
+                if dcp_world_size > 1 and chunk.local_total_seq_lens == 0:
+                    logits = q_slice_cast.new_empty(
+                        (q_slice_cast.shape[0], 0), dtype=torch.float32
+                    )
+                else:
+                    if dcp_world_size > 1:
+                        k_q_arg = k_quant_cast[: chunk.local_total_seq_lens]
+                        k_s_arg = k_scale_cast[: chunk.local_total_seq_lens]
+                    else:
+                        k_q_arg = k_quant_cast
+                        k_s_arg = k_scale_cast
+                    logits = _time_logits(
+                        lambda: rocm_fp8_mqa_logits(
+                            q_slice_cast,
+                            (k_q_arg, k_s_arg),
+                            chunk_weights,
+                            chunk.cu_seqlen_ks,
+                            chunk.cu_seqlen_ke,
+                        ),
                         q_slice_cast,
-                        (k_quant_cast, k_scale_cast),
-                        chunk_weights,
-                        chunk.cu_seqlen_ks,
-                        chunk.cu_seqlen_ke,
-                    ),
-                    q_slice_cast,
-                    k_quant_cast,
-                )
+                        k_q_arg,
+                    )
                 num_rows = logits.shape[0]
                 topk_result = None
 
@@ -693,6 +749,8 @@ def sparse_attn_indexer_kpool(
 
             if topk_result is not None:
                 topk_dst.copy_(topk_result)
+            elif logits is not None and logits.shape[1] == 0:
+                topk_dst.fill_(-1)
             else:
                 assert logits is not None
                 torch.ops._C.top_k_per_row_prefill(
@@ -704,6 +762,17 @@ def sparse_attn_indexer_kpool(
                     logits.stride(0),
                     logits.stride(1),
                     select_k,
+                )
+            if dcp_world_size > 1:
+                assert logits is not None
+                _merge_dcp_topk_global(
+                    logits,
+                    topk_dst,
+                    select_k,
+                    dcp_rank,
+                    dcp_world_size,
+                    pool_cp_interleave,
+                    row_starts=chunk.cu_seqlen_ks,
                 )
 
             if index_kpool > 1:
@@ -969,6 +1038,15 @@ def sparse_attn_indexer_kpool(
             select_k,
             topk_max_seq_len,
         )
+        if dcp_world_size > 1:
+            _merge_dcp_topk_global(
+                logits,
+                topk_dst,
+                select_k,
+                dcp_rank,
+                dcp_world_size,
+                pool_cp_interleave,
+            )
 
         # Resolve to token-level indices in the output buffer.
         if index_kpool > 1:
@@ -1360,10 +1438,30 @@ class SparseAttnIndexerKpool(CustomOp):
         self.topk_backend = (
             cfg.kernel_config.sparse_indexer_topk_backend if cfg is not None else "auto"
         )
-        if cfg is not None and cfg.parallel_config.decode_context_parallel_size > 1:
-            raise NotImplementedError(
-                "SparseAttnIndexerKpool on ROCm does not support DCP."
-            )
+        _parallel = cfg.parallel_config if cfg is not None else None
+        self._parallel_config = _parallel
+        self._cp_kv_cache_interleave_size: int | None = None
+        self.dcp_world_size = 1
+        self.dcp_rank = 0
+        if _parallel is not None and _parallel.decode_context_parallel_size > 1:
+            if _parallel.prefill_context_parallel_size > 1:
+                raise NotImplementedError(
+                    "SparseAttnIndexerKpool on ROCm does not support PCP+DCP."
+                )
+            self.dcp_world_size = _parallel.decode_context_parallel_size
+            self.dcp_rank = get_dcp_group().rank_in_group
+
+    @property
+    def cp_kv_cache_interleave_size(self) -> int:
+        if self.dcp_world_size == 1:
+            return 1
+        if self._cp_kv_cache_interleave_size is None:
+            assert self._parallel_config is not None
+            value = self._parallel_config.cp_kv_cache_interleave_size
+            if isinstance(get_forward_context().attn_metadata, dict):
+                self._cp_kv_cache_interleave_size = value
+            return value
+        return self._cp_kv_cache_interleave_size
 
     def forward_hip(
         self,
@@ -1433,6 +1531,9 @@ class SparseAttnIndexerKpool(CustomOp):
             self.tail_cache.kv_cache if self.tail_cache is not None else None,
             self.tail_cache.prefix if self.tail_cache is not None else None,
             self.topk_backend,
+            self.dcp_rank,
+            self.dcp_world_size,
+            self.cp_kv_cache_interleave_size,
         )
 
     def forward_native(

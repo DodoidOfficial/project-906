@@ -3861,6 +3861,7 @@ mla_sparse_paged_prefill_gfx906_kernel(
     const int32_t* __restrict__ block_table_ptr,
     const int32_t* __restrict__ token_to_req_ptr,
     half* __restrict__ out_ptr,
+    float* __restrict__ lse_ptr,
     const int64_t stride_q_row,
     const int64_t stride_q_head,
     const int64_t stride_kv_block,
@@ -4125,14 +4126,21 @@ mla_sparse_paged_prefill_gfx906_kernel(
     *reinterpret_cast<uint4*>(
         out_ptr + (int64_t)row * stride_out_row +
         (int64_t)head * stride_out_head + tl * 8) = out_vec.u;
+    if (lse_ptr != nullptr && tl == 0) {
+      lse_ptr[(int64_t)row * num_heads_total + head] =
+          (norm[hi] > 0.0f)
+              ? (max_val[hi] * 0.6931471805599453f + logf(norm[hi]))
+              : -INFINITY;
+    }
   }
 }
 
 }  // namespace
 
-torch::Tensor mla_sparse_paged_prefill_gfx906(
+static std::tuple<torch::Tensor, torch::Tensor>
+mla_sparse_paged_prefill_impl(
     torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor logical_indices,
-    torch::Tensor block_table, torch::Tensor token_to_req) {
+    torch::Tensor block_table, torch::Tensor token_to_req, bool return_lse) {
   const bool time_it = std::getenv("VLLM_GFX906_TIME_SPARSE_PREFILL") != nullptr;
   TORCH_CHECK(q.is_cuda() && q.dtype() == torch::kHalf,
               "mla_sparse_paged_prefill_gfx906: q must be fp16 CUDA tensor");
@@ -4161,7 +4169,11 @@ torch::Tensor mla_sparse_paged_prefill_gfx906(
   // (FINDING-20261206-sparse-prefill-diagnosis.md).
 
   torch::Tensor out = torch::empty_like(q);
-  if (num_rows == 0) return out;
+  torch::Tensor lse = return_lse
+                          ? torch::empty({num_rows, num_heads},
+                                         q.options().dtype(torch::kFloat32))
+                          : torch::Tensor();
+  if (num_rows == 0) return std::make_tuple(out, lse);
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
   const hipStream_t stream = at::cuda::getCurrentHIPStream();
@@ -4254,8 +4266,9 @@ torch::Tensor mla_sparse_paged_prefill_gfx906(
     const int64_t num_head_groups = std::max<int64_t>(
         1, (num_heads + heads_per_block - 1) / heads_per_block);
     dim3 grid((uint32_t)num_rows, (uint32_t)num_head_groups, 1);
+    float* lse_ptr = return_lse ? lse.data_ptr<float>() : nullptr;
     kernel<<<grid, dim3(threads, 1, 1), 0, stream>>>(
-        q_ptr, kv_ptr, idx_ptr, bt_ptr, t2r_ptr, out_ptr, q.stride(0),
+        q_ptr, kv_ptr, idx_ptr, bt_ptr, t2r_ptr, out_ptr, lse_ptr, q.stride(0),
         q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
         logical_indices.stride(0), block_table.stride(0), out.stride(0),
         out.stride(1), (int32_t)num_rows, (int32_t)kv_c_cache.size(0),
@@ -4307,7 +4320,21 @@ torch::Tensor mla_sparse_paged_prefill_gfx906(
     hipEventDestroy(ev_start);
     hipEventDestroy(ev_end);
   }
-  return out;
+  return std::make_tuple(out, lse);
+}
+
+torch::Tensor mla_sparse_paged_prefill_gfx906(
+    torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor logical_indices,
+    torch::Tensor block_table, torch::Tensor token_to_req) {
+  return std::get<0>(mla_sparse_paged_prefill_impl(
+      q, kv_c_cache, logical_indices, block_table, token_to_req, false));
+}
+
+std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_prefill_lse_gfx906(
+    torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor logical_indices,
+    torch::Tensor block_table, torch::Tensor token_to_req) {
+  return mla_sparse_paged_prefill_impl(
+      q, kv_c_cache, logical_indices, block_table, token_to_req, true);
 }
 
 namespace {
@@ -4344,6 +4371,7 @@ mla_sparse_paged_decode_stage1_kernel(
   const int tid = threadIdx.x;
   const int w = tid >> 6;
   const int tl = tid & 63;
+  const int head_group_base = blockIdx.z * (NUM_WAVES * HEADS_PER_WAVE);
 
   union Vec8 {
     uint4 u;
@@ -4358,7 +4386,7 @@ mla_sparse_paged_decode_stage1_kernel(
 
   #pragma unroll
   for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
-    const int head = w * HEADS_PER_WAVE + hi;
+    const int head = head_group_base + w * HEADS_PER_WAVE + hi;
     const half* qh =
         q_ptr + (int64_t)b * stride_q_b + (int64_t)head * stride_q_h;
     q_nope[hi].u = *reinterpret_cast<const uint4*>(qh + tl * 8);
@@ -4503,7 +4531,7 @@ mla_sparse_paged_decode_stage1_kernel(
   const int64_t base_bh = ((int64_t)b * num_splits + split) * num_heads;
   #pragma unroll
   for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
-    const int head = w * HEADS_PER_WAVE + hi;
+    const int head = head_group_base + w * HEADS_PER_WAVE + hi;
     float* po = partial_o_ptr + (base_bh + head) * 512 + tl * 8;
     if (norm[hi] > 0.0f) {
       const float inv_norm = 1.0f / norm[hi];
@@ -4624,8 +4652,9 @@ std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_decode_gfx906(
 
   TORCH_CHECK(head_dim == 576,
               "mla_sparse_paged_decode_gfx906: expected head_dim == 576");
-  TORCH_CHECK(num_heads == 4 || num_heads == 8 || num_heads == 16,
-              "mla_sparse_paged_decode_gfx906: num_heads must be 4, 8, or 16");
+  TORCH_CHECK(num_heads == 4 || num_heads == 8 ||
+                  (num_heads >= 16 && num_heads % 16 == 0),
+              "mla_sparse_paged_decode_gfx906: num_heads must be 4, 8, or a multiple of 16");
   TORCH_CHECK(q.stride(2) == 1 && kv_c_cache.stride(2) == 1 &&
                   topk_indices.stride(1) == 1 && block_table.stride(1) == 1,
               "mla_sparse_paged_decode_gfx906: innermost dim must be contiguous");
@@ -4680,8 +4709,9 @@ std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_decode_gfx906(
             (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1),
             num_splits, (int32_t)num_heads, scale_log2);
   } else {
+    dim3 grid_s1_16((uint32_t)B, (uint32_t)num_splits, (uint32_t)(num_heads / 16));
     mla_sparse_paged_decode_stage1_kernel<8, 2, 8>
-        <<<grid_s1, dim3(512, 1, 1), 0, stream>>>(
+        <<<grid_s1_16, dim3(512, 1, 1), 0, stream>>>(
             q_ptr, kv_ptr, idx_ptr, bt_ptr, po_ptr, plse_ptr, q.stride(0),
             q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
             topk_indices.stride(0), block_table.stride(0),

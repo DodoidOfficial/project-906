@@ -19,6 +19,7 @@ import torch
 
 from vllm import envs
 from vllm import gfx906_ablate as _ablate
+from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.model_executor.layers.attention.sparse_mla_attention import (
@@ -218,6 +219,7 @@ def _mla_sparse_paged_prefill_kernel(
     block_table_ptr,
     token_to_req_ptr,
     output_ptr,
+    lse_ptr,
     stride_q_row,
     stride_q_head,
     stride_kv_block,
@@ -236,6 +238,7 @@ def _mla_sparse_paged_prefill_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    RETURN_LSE: tl.constexpr = False,
 ):
     """Single-load sparse MLA prefill kernel: loads each kv_c tile once and
     reuses it for both Q@K^T and P@V."""
@@ -322,6 +325,17 @@ def _mla_sparse_paged_prefill_kernel(
         out_val,
         mask=head_mask[:, None],
     )
+    if RETURN_LSE:
+        lse_val = tl.where(
+            has_values,
+            max_value * 0.6931471805599453 + tl.log(tl.maximum(normalizer, 1.0e-20)),
+            float("-inf"),
+        )
+        tl.store(
+            lse_ptr + row * NUM_HEADS + head_offsets,
+            lse_val,
+            mask=head_mask,
+        )
 
 
 def _time_sparse_prefill_shape(call, q, logical_indices, head_dim):
@@ -363,18 +377,42 @@ def _time_sparse_prefill_shape(call, q, logical_indices, head_dim):
     return out
 
 
+def _filter_dcp_logical_indices(
+    indices: torch.Tensor,
+    dcp_rank: int,
+    dcp_world_size: int,
+    cp_interleave: int,
+) -> torch.Tensor:
+    """Filter global logical indices to this DCP rank's local shard."""
+    valid = indices >= 0
+    safe = indices.clamp(min=0)
+    chunk = safe // cp_interleave
+    is_local = valid & ((chunk % dcp_world_size) == dcp_rank)
+    local_idx = (chunk // dcp_world_size) * cp_interleave + (safe % cp_interleave)
+    return torch.where(is_local, local_idx, torch.full_like(indices, -1)).to(
+        indices.dtype
+    )
+
+
 def mla_sparse_paged_prefill(
     q: torch.Tensor,
     kv_c_cache: torch.Tensor,
     logical_indices: torch.Tensor,
     block_table: torch.Tensor,
     token_to_req: torch.Tensor,
-) -> torch.Tensor:
+    return_lse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Single-load sparse MLA prefill over paged kv_c ``[num_blocks, page_size, D]``."""
     Sq = q.shape[0]
     if Sq == 0:
-        return torch.empty_like(q)
-    if Sq < 32:
+        out = torch.empty_like(q)
+        if return_lse:
+            lse = torch.empty(
+                (0, q.shape[1]), dtype=torch.float32, device=q.device
+            )
+            return out, lse
+        return out
+    if Sq < 32 and not return_lse:
         from vllm.models.qwen4_exp.amd.ops.qsa import qsa_sparse_paged_attention
 
         kv_4d = kv_c_cache.unsqueeze(2)
@@ -407,12 +445,21 @@ def mla_sparse_paged_prefill(
                 logical_indices,
                 head_dim,
             )
+        if return_lse:
+            return torch.ops._rocm_C.mla_sparse_paged_prefill_lse_gfx906(
+                q, kv_c_cache, logical_indices, block_table, token_to_req
+            )
         return torch.ops._rocm_C.mla_sparse_paged_prefill_gfx906(
             q, kv_c_cache, logical_indices, block_table, token_to_req
         )
     block_m = 8
     num_head_groups = triton.cdiv(num_heads, block_m)
     out = torch.empty_like(q)
+    lse = (
+        torch.empty((Sq, num_heads), dtype=torch.float32, device=q.device)
+        if return_lse
+        else torch.empty((0,), dtype=torch.float32, device=q.device)
+    )
     _mla_sparse_paged_prefill_kernel[(Sq, num_head_groups)](
         q,
         kv_c_cache,
@@ -420,6 +467,7 @@ def mla_sparse_paged_prefill(
         block_table,
         token_to_req,
         out,
+        lse,
         q.stride(0),
         q.stride(1),
         kv_c_cache.stride(0),
@@ -438,14 +486,19 @@ def mla_sparse_paged_prefill(
         HEAD_DIM=head_dim,
         BLOCK_M=block_m,
         BLOCK_N=16,
+        RETURN_LSE=return_lse,
         num_warps=2,
         num_stages=2,
     )
-    return out
+    return (out, lse) if return_lse else out
 
 
 class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
     """Sparse-MLA decode via gather + Triton decode_attention_fwd (gfx906)."""
+
+    can_return_lse_for_decode: bool = True
+    supports_dcp: bool = True
+    supports_mtp_with_cp_non_trivial_interleave_size: bool = True
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
@@ -460,12 +513,14 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
         )
         self._use_mla_sparse_prefill = (
             os.environ.get("VLLM_GFX906_MLA_SPARSE_PREFILL", "0") == "1"
+            or self.dcp_world_size > 1
         )
         if self._dsa_dense_prefill:
             self._sparse_mla_force_dense_mha = True
         assert self.topk_indices_buffer is not None, (
             "Gfx906MLASparseImpl requires an indexer / topk_indices_buffer"
         )
+        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_world_size > 1 else 0
 
     def forward_mha(  # type: ignore[override]
         self,
@@ -513,13 +568,35 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
                 q_nope.transpose(0, 1), W_UK.permute(1, 2, 0)
             ).transpose(0, 1).contiguous()
             ql_nope.mul_(self.scale * math.sqrt(D))
-            sdpa_o = mla_sparse_paged_prefill(
-                ql_nope,
-                kv_c_and_k_pe_cache[..., :D],
-                logical_indices,
-                attn_metadata.block_table,
-                req_ids,
-            )  # [Sq, N, D]
+            if self.dcp_world_size > 1:
+                from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs
+
+                ql_nope = get_dcp_group().all_gather(ql_nope, dim=1).contiguous()
+                local_indices = _filter_dcp_logical_indices(
+                    logical_indices,
+                    self.dcp_rank,
+                    self.dcp_world_size,
+                    attn_metadata.cp_kv_cache_interleave_size,
+                )
+                sdpa_o, lse = mla_sparse_paged_prefill(
+                    ql_nope,
+                    kv_c_and_k_pe_cache[..., :D],
+                    local_indices,
+                    attn_metadata.block_table,
+                    req_ids,
+                    return_lse=True,
+                )
+                sdpa_o = cp_lse_ag_out_rs(
+                    sdpa_o, lse, get_dcp_group(), is_lse_base_on_e=True
+                )
+            else:
+                sdpa_o = mla_sparse_paged_prefill(
+                    ql_nope,
+                    kv_c_and_k_pe_cache[..., :D],
+                    logical_indices,
+                    attn_metadata.block_table,
+                    req_ids,
+                )  # [Sq, N, D]
             attn_out = torch.bmm(
                 sdpa_o.transpose(0, 1), W_UV.permute(1, 0, 2)
             ).transpose(0, 1)
@@ -568,6 +645,13 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
 
         topk_tokens = self.topk_indices_buffer.shape[1]
         topk_indices = self.topk_indices_buffer[:B]  # [B, topk_tokens] logical
+        if self.dcp_world_size > 1:
+            topk_indices = _filter_dcp_logical_indices(
+                topk_indices,
+                self.dcp_rank,
+                self.dcp_world_size,
+                attn_metadata.cp_kv_cache_interleave_size,
+            )
 
         # Diagnostic only: attention is permutation-invariant mathematically,
         # but sorting tests whether gfx906 reduction order makes that false in
@@ -614,7 +698,7 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
         if (
             os.environ.get("VLLM_GFX906_MLA_SPARSE_DECODE_HIP", "0") == "1"
             and self.kv_lora_rank == 512
-            and H in (4, 8, 16)
+            and (H in (4, 8) or (H >= 16 and H % 16 == 0))
             and D == 576
             and q.dtype == torch.float16
             and kv_c_and_k_pe_cache.dtype == torch.float16
@@ -632,7 +716,7 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
                 bt.contiguous(),
                 float(self.scale),
             )
-            return o, lse.to(q.dtype)
+            return o, lse if self.dcp_world_size > 1 else lse.to(q.dtype)
 
         kv_rows, block_stride_rows = flat_kv_row_view(
             kv_c_and_k_pe_cache, attn_metadata.block_size

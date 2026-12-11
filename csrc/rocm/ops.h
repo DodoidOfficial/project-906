@@ -118,6 +118,10 @@ torch::Tensor mla_sparse_paged_prefill_gfx906(
     torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor logical_indices,
     torch::Tensor block_table, torch::Tensor token_to_req);
 
+std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_prefill_lse_gfx906(
+    torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor logical_indices,
+    torch::Tensor block_table, torch::Tensor token_to_req);
+
 std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_decode_gfx906(
     torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor topk_indices,
     torch::Tensor block_table, double scale);
