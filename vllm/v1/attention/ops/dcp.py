@@ -28,6 +28,7 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backend import max_decode_query_len
+from vllm.v1.attention.ops import dcp_gfx906
 from vllm.v1.attention.ops.cp_common import (
     DirectCPWorkspace,
     direct_cp_enabled,
@@ -455,7 +456,9 @@ def _cp_lse_common(
 
     cp_attn_lse = cp_attn_lse.contiguous()
     mask_dcp_empty_shards_(cp_attn_lse, seq_lens, query_start_loc)
-    lses = cp_group.all_gather(cp_attn_lse, dim=0).reshape(
+    # ROCm pays ~285 us per RCCL collective here; the custom all-reduce path is
+    # ~10x cheaper and value-identical (see dcp_gfx906 for the exactness proof).
+    lses = dcp_gfx906.maybe_all_gather(cp_attn_lse, 0, cp_group).reshape(
         (cp_group.world_size,) + cp_attn_lse.shape
     )
     out, lse = correct_attn_out(
@@ -490,7 +493,7 @@ def cp_lse_ag_out_rs(
         seq_lens=seq_lens,
         query_start_loc=query_start_loc,
     )
-    out = cp_group.reduce_scatter(out, dim=1)
+    out = dcp_gfx906.maybe_reduce_scatter(out, 1, cp_group)
 
     if return_lse:
         cp_num_heads = lse.shape[1] // cp_group.world_size

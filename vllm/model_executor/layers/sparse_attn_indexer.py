@@ -140,7 +140,9 @@ def _merge_dcp_topk_global(
             ).to(torch.int32)
             global_ids = torch.where(valid, global_ids, torch.full_like(global_ids, -1))
         packed = torch.stack([scores, global_ids.view(torch.float32)], dim=-1)
-        gathered = get_dcp_group().all_gather(packed, dim=1)
+        from vllm.v1.attention.ops import dcp_gfx906
+
+        gathered = dcp_gfx906.maybe_all_gather(packed, 1, get_dcp_group())
         g_scores = gathered[..., 0]
         g_ids = gathered[..., 1].view(torch.int32)
         top_vals, top_pos = torch.topk(

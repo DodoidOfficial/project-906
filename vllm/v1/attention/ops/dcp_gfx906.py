@@ -1,0 +1,254 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
+"""Fast DCP exchange for gfx906, built on the in-tree custom all-reduce.
+
+Why this exists
+---------------
+Decode-context-parallel MLA has to combine every attention layer's partial
+output across the DCP ranks. Upstream can do that without a full collective, but
+only on CUDA: ``vllm/v1/attention/ops/cp_common.py::direct_cp_enabled()``
+requires ``symm_mem_available and current_platform.is_cuda()``, so on ROCm every
+combine falls back to RCCL.
+
+RCCL on this box costs **~285 us per collective regardless of payload** (a 5 KB
+``all_gather`` of the LSE vector costs 263 us/call). The gfx906 decode path
+issues three such calls per attention layer, 26 layers per PP stage - about
+**20 ms per decode step**, which is essentially the whole regression from
+non-DCP serving (FINDING-20261211-dcp-cost-is-collective-latency.md).
+
+The custom all-reduce in this tree is a peer-copy/pull kernel that is roughly an
+order of magnitude cheaper per exchange on gfx906, so we reuse it.
+
+Only a *sum* all-reduce is needed, and both primitives are **exact** rewrites:
+
+``all_gather(t, dim)``
+    Zero a buffer of ``world_size`` blocks along ``dim``, place this rank's block
+    in its own slot, and sum-reduce. Every other rank contributes zeros, so the
+    result is the concatenation, in rank order - identical to
+    ``GroupCoordinator.all_gather``.
+
+``reduce_scatter(t, dim)``
+    Sum-reduce the whole tensor (every rank gets the full sum) and take this
+    rank's chunk along ``dim``. ``reduce_scatter_tensor`` returns exactly that
+    chunk of exactly that sum, so the values are identical; the cost is that the
+    full sum is materialised on every rank, which is fine for these shapes.
+
+Correctness is verified offline against the RCCL path by
+``tests/gfx906_dcp_direct.py`` (exact match, then timing) before anything is
+allowed near a served boot.
+
+Gating
+------
+``VLLM_GFX906_DCP_DIRECT=1`` enables the path (default off). Even when enabled it
+falls back to RCCL unless *all* of these hold:
+
+* the platform is ROCm;
+* the DCP group's rank set is exactly the TP group's rank set, because the
+  custom all-reduce instance reduces over the TP group and using it for any
+  other rank set would silently combine the wrong ranks;
+* the group's custom all-reduce exists, is not disabled, and accepts the
+  payload (its pull kernel has a hard slot ceiling; larger payloads must go to
+  RCCL rather than to a slow-but-correct kernel).
+
+Every fallback is silent by design - a mixed set of steps must never change
+numerics. ``VLLM_GFX906_DCP_DIRECT_LOG=1`` prints a fast/fallback census at exit
+so a served run can prove which path actually ran.
+"""
+
+from __future__ import annotations
+
+import atexit
+import os
+
+import torch
+
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
+
+# ---------------------------------------------------------------------------
+# gating and the all-reduce instance
+# ---------------------------------------------------------------------------
+
+_AR_CACHE: dict[tuple, object | None] = {}
+_STATS = {"fast_ar": 0, "fast_rs": 0, "fallback": 0}
+_LOG_REGISTERED = False
+
+
+def enabled() -> bool:
+    """True when the caller asked for the fast DCP exchange."""
+    return os.environ.get("VLLM_GFX906_DCP_DIRECT", "0") == "1"
+
+
+def _register_stats_log() -> None:
+    global _LOG_REGISTERED
+    if _LOG_REGISTERED:
+        return
+    _LOG_REGISTERED = True
+    if os.environ.get("VLLM_GFX906_DCP_DIRECT_LOG", "0") != "1":
+        return
+
+    def _dump() -> None:
+        try:
+            logger.info(
+                "gfx906 DCP direct census: fast_all_gather=%d fast_reduce_scatter=%d "
+                "fallback=%d",
+                _STATS["fast_ar"],
+                _STATS["fast_rs"],
+                _STATS["fallback"],
+            )
+        except Exception:  # pragma: no cover - logging must never break exit
+            pass
+
+    atexit.register(_dump)
+
+
+def _group_all_reduce(group):
+    """The custom all-reduce covering exactly `group`, or None.
+
+    Returns None (never raises) whenever the fast path cannot be used for this
+    group, so callers simply fall back to RCCL.
+    """
+    key = (tuple(group.ranks), group.world_size)
+    if key in _AR_CACHE:
+        return _AR_CACHE[key]
+
+    ar = None
+    try:
+        from vllm.distributed.parallel_state import get_tp_group
+        from vllm.platforms import current_platform
+
+        if current_platform.is_rocm() and group.world_size > 1:
+            tp_group = get_tp_group()
+            if tuple(sorted(tp_group.ranks)) == tuple(sorted(group.ranks)):
+                dev = getattr(tp_group, "device_communicator", None)
+                cand = getattr(dev, "ca_comm", None) if dev is not None else None
+                if cand is not None and not getattr(cand, "disabled", True):
+                    ar = cand
+            else:
+                logger.warning_once(
+                    "gfx906 DCP direct disabled: DCP ranks %s != TP ranks %s; "
+                    "the custom all-reduce reduces over the TP group only.",
+                    tuple(group.ranks),
+                    tuple(tp_group.ranks),
+                )
+        elif not current_platform.is_rocm():
+            logger.warning_once(
+                "gfx906 DCP direct requested on a non-ROCm platform; using RCCL."
+            )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning_once("gfx906 DCP direct unavailable (%s); using RCCL.", exc)
+        ar = None
+
+    _AR_CACHE[key] = ar
+    return ar
+
+
+def _usable(ar, flat: torch.Tensor) -> bool:
+    if ar is None:
+        return False
+    try:
+        return bool(ar.should_custom_ar(flat))
+    except Exception:  # pragma: no cover - defensive
+        return False
+
+
+# ---------------------------------------------------------------------------
+# the two primitives
+# ---------------------------------------------------------------------------
+
+
+def all_gather(t, dim: int, group, ar=None) -> torch.Tensor | None:
+    """Exact equivalent of ``group.all_gather(t, dim)`` via a sum all-reduce.
+
+    Returns None when the fast path is unavailable or the payload does not fit
+    the custom all-reduce ceiling; the caller must then use RCCL.
+    """
+    if ar is None:
+        ar = _group_all_reduce(group)
+    if ar is None:
+        return None
+
+    world = group.world_size
+    src = t.movedim(dim, 0).contiguous()
+    blocks = torch.zeros(
+        (world,) + tuple(src.shape), dtype=src.dtype, device=src.device
+    )
+    blocks[group.rank_in_group].copy_(src)
+    flat = blocks.view(-1)
+    if not _usable(ar, flat):
+        return None
+    summed = ar.all_reduce(flat).view(blocks.shape)
+    # The world_size blocks must be *merged* along `dim`, not merely moved there.
+    # Blocks are stored rank-major along axis 0, so flattening axes 0..1 yields
+    # the concatenation GroupCoordinator.all_gather produces (which reshapes to
+    # (world,) + shape, movedim's, and reshapes the gather dim to world*size).
+    merged = summed.reshape((world * src.shape[0],) + tuple(src.shape[1:]))
+    out = merged.movedim(0, dim).contiguous()
+    assert out.shape == t.shape[:dim] + (world * t.shape[dim],) + t.shape[dim + 1 :], (
+        f"dcp_gfx906.all_gather shape bug: got {tuple(out.shape)} for dim={dim}"
+    )
+    return out
+
+
+def reduce_scatter(t, dim: int, group, ar=None) -> torch.Tensor | None:
+    """Exact equivalent of ``group.reduce_scatter(t, dim)``.
+
+    Materialises the full sum on every rank and slices this rank's chunk, which
+    is value-identical to ``reduce_scatter_tensor`` for a sum reduction.
+    """
+    if ar is None:
+        ar = _group_all_reduce(group)
+    if ar is None:
+        return None
+
+    src = t if t.is_contiguous() else t.contiguous()
+    if not _usable(ar, src):
+        return None
+    full = ar.all_reduce(src)
+    chunk = t.shape[dim] // group.world_size
+    rank = group.rank_in_group
+    return (
+        full.movedim(dim, 0)
+        .narrow(0, rank * chunk, chunk)
+        .movedim(0, dim)
+        .contiguous()
+    )
+
+
+# ---------------------------------------------------------------------------
+# fallback wrappers - these are what the attention path calls
+# ---------------------------------------------------------------------------
+
+
+def maybe_all_gather(t, dim: int, group) -> torch.Tensor:
+    """``group.all_gather(t, dim)``, via the custom all-reduce when possible."""
+    if enabled():
+        _register_stats_log()
+        got = all_gather(t, dim, group)
+        if got is not None:
+            _STATS["fast_ar"] += 1
+            return got
+        _STATS["fallback"] += 1
+    return group.all_gather(t, dim)
+
+
+def maybe_reduce_scatter(t, dim: int, group) -> torch.Tensor:
+    """``group.reduce_scatter(t, dim)``, via the custom all-reduce when possible."""
+    if enabled():
+        _register_stats_log()
+        got = reduce_scatter(t, dim, group)
+        if got is not None:
+            _STATS["fast_rs"] += 1
+            return got
+        _STATS["fallback"] += 1
+    return group.reduce_scatter(t, dim)
+
+
+def stats() -> dict[str, int]:
+    return dict(_STATS)
+
+
+def reset_cache() -> None:
+    """Test hook: forget cached all-reduce instances."""
+    _AR_CACHE.clear()
