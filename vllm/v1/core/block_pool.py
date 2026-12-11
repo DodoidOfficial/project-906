@@ -955,10 +955,11 @@ class BlockPool:
                     if block.ref_cnt == 0 and not block.is_null:
                         parent = self.large_block_metas[block.block_id // N]
                         parent.num_small_in_use -= 1
-                        # Recycle the parent only once every small is free AND
-                        # its cursor was fully consumed -- the anti-fragmentation
-                        # rule (smalls freed while partial are not recyclable).
-                        if parent.num_small_in_use == 0 and parent.next_small_idx == N:
+                        # Recycle the parent as soon as every small block in it
+                        # is free; waiting for next_small_idx == N permanently
+                        # leaks every partial parent (e.g. CircularBuffer 1-slot
+                        # parents and MLA tail parents).
+                        if parent.num_small_in_use == 0:
                             parent.next_small_idx = 0
                             recycle.append(parent.large_block)
             # LIFO reuse of whole parents for locality.
