@@ -477,6 +477,17 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
             assert spec_state_indices_tensor is not None
             assert spec_query_start_loc is not None
             spec_conv_indices = spec_state_indices_tensor[:, 0][: m.num_spec_decodes]
+            import os as _dbo
+            if _dbo.environ.get("VLLM_HYBRID_LARGE_BLOCK_DEBUG") == "1":
+                import sys as _dbs
+                _n_slots = recurrent_state.shape[0]
+                _all = spec_state_indices_tensor
+                print(f"[spec-state] num_spec_decodes={m.num_spec_decodes} "
+                      f"tensor shape={tuple(_all.shape)} "
+                      f"all_max={int(_all.max())} all_min={int(_all.min())} "
+                      f"col0_max={int(spec_conv_indices.max()) if _all.numel() else -1} "
+                      f"state_slots={_n_slots} "
+                      f"SPEC OOB={int(_all.max()) >= _n_slots}", file=_dbs, flush=True)
             spec_max_query_len = spec_state_indices_tensor.size(-1)
 
             # Sibling beta and, for full-rank gates, output-gate views remain
@@ -545,6 +556,13 @@ class KimiGatedDeltaNetAttention(GatedDeltaNetAttention):
                     state: torch.Tensor,
                     weight: torch.Tensor,
                 ) -> torch.Tensor:
+                    import os as _os
+                    if _os.environ.get("VLLM_HYBRID_LARGE_BLOCK_DEBUG") == "1":
+                        import sys as _sys
+                        _idx = non_spec_state_indices_tensor
+                        print(f"[kda-conv] cache_indices max={int(_idx.max())} "
+                              f"n={_idx.numel()} | conv_state slots={state.shape[0]} "
+                              f"shape={tuple(state.shape)}", file=_sys.stderr, flush=True)
                     return causal_conv1d_fn(
                         x.transpose(0, 1),
                         weight,
