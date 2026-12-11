@@ -1750,9 +1750,11 @@ def get_kv_cache_config_from_groups(
 
     return KVCacheConfig(
         num_blocks=num_blocks,
-        mamba_large_block_factor=(
+        mamba_large_block_factor=max(
+            _lbf,
             vllm_config.cache_config.mamba_large_block_factor
-            if vllm_config.cache_config is not None else 1),
+            if vllm_config.cache_config is not None else 1,
+        ),
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(
