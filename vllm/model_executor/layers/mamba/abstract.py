@@ -81,6 +81,7 @@ class MambaBase(AttentionLayerBase):
                 if vllm_config.cache_config.use_replayssm
                 else vllm_config.num_speculative_tokens
             ),
+            large_block_factor=vllm_config.cache_config.mamba_large_block_factor,
         )
 
     def get_attn_backend(self) -> type[AttentionBackend]:

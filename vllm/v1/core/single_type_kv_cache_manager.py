@@ -46,6 +46,10 @@ if TYPE_CHECKING:
 
 
 class SingleTypeKVCacheManager(ABC):
+    # Hierarchical allocation (upstream #46251): a mamba state spans N attention
+    # blocks, so its manager allocates WHOLE large blocks; attention managers
+    # allocate smalls and prefer to stay inside one parent.
+    _large_block_alloc: bool = False
     """An abstract base class for a manager that handle the kv cache management
     logic of one specific type of attention layer.
     """
@@ -359,12 +363,40 @@ class SingleTypeKVCacheManager(ABC):
 
         req_blocks = self.req_to_blocks[request_id]
         num_new_blocks = max(
-            0, cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
+            0, self._units_needed(num_total_computed_tokens) - len(req_blocks)
         )
-        allocated_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+        allocated_blocks = self.block_pool.get_new_blocks(
+            num_new_blocks,
+            large_block=self._large_block_alloc,
+            last_hit_block_id=(req_blocks[-1].block_id if req_blocks else None),
+        )
         req_blocks.extend(allocated_blocks)
         if self._record_new_block_ids and record_for_zeroing:
             self.new_block_ids.extend(b.block_id for b in allocated_blocks)
+
+    def _units_needed(self, num_tokens: int) -> int:
+        """Allocation units this manager needs to address ``num_tokens``.
+
+        Flat pools and attention managers count SMALL blocks. A mamba manager in
+        a hierarchical pool allocates WHOLE large blocks, and one large id
+        addresses ``N`` small blocks, so its count is ``cdiv(smalls, N)``. Both
+        the demand and ``len(req_blocks)`` are therefore in the same unit and
+        the subtraction stays meaningful.
+        """
+        n = getattr(self.block_pool, "large_block_factor", 1)
+        if self._large_block_alloc and n > 1:
+            # A mamba STATE is O(1) per request: it does not grow with tokens.
+            # Each state occupies exactly one parent, so the demand is the
+            # state count, not a function of the prompt length. (Deriving it
+            # from cdiv(tokens, block_size) under-allocated and the state-copy
+            # kernel wrote a 3rd state past the 2 allocated parents.)
+            return max(
+                1,
+                1
+                + getattr(self, "num_speculative_blocks", 0)
+                + getattr(self, "num_prefill_checkpoint_blocks", 0),
+            )
+        return cdiv(num_tokens, self.block_size)
 
     def allocate_new_blocks(
         self, request_id: str, num_tokens: int, num_tokens_main_model: int
@@ -391,7 +423,8 @@ class SingleTypeKVCacheManager(ABC):
             # correct; the extra block was reserved by
             # get_num_blocks_to_allocate.
             block_idx, source_block = self._partial_hit_reqs.pop(request_id)
-            cow_block = self.block_pool.get_new_blocks(1)[0]
+            cow_block = self.block_pool.get_new_blocks(
+                1, large_block=self._large_block_alloc)[0]
             self._apply_cow(request_id, block_idx, source_block, cow_block)
             self.new_block_ids.append(cow_block.block_id)
             cow_blocks.append(cow_block)
@@ -402,7 +435,11 @@ class SingleTypeKVCacheManager(ABC):
         if num_new_blocks <= 0:
             return cow_blocks
         else:
-            new_blocks = self.block_pool.get_new_blocks(num_new_blocks)
+            new_blocks = self.block_pool.get_new_blocks(
+                num_new_blocks,
+                large_block=self._large_block_alloc,
+                last_hit_block_id=(req_blocks[-1].block_id if req_blocks else None),
+            )
             req_blocks.extend(new_blocks)
             if self._record_new_block_ids:
                 self.new_block_ids.extend(b.block_id for b in new_blocks)
@@ -586,7 +623,10 @@ class SingleTypeKVCacheManager(ABC):
 
         """
         # Free blocks in reverse order so that the tail blocks are freed first.
-        self.block_pool.free_blocks(reversed(self.pop_blocks_for_free(request_id)))
+        self.block_pool.free_blocks(
+            reversed(self.pop_blocks_for_free(request_id)),
+            large_block=self._large_block_alloc,
+        )
 
     @classmethod
     @abstractmethod
@@ -667,7 +707,8 @@ class SingleTypeKVCacheManager(ABC):
             freed.append(blocks[i])
             blocks[i] = self._null_block
         if freed:
-            self.block_pool.free_blocks(freed)
+            self.block_pool.free_blocks(
+                freed, large_block=self._large_block_alloc)
 
     def remove_skipped_blocks(
         self,
@@ -1413,6 +1454,7 @@ class ChunkedLocalAttentionManager(SingleTypeKVCacheManager):
 
 
 class MambaManager(SingleTypeKVCacheManager):
+    _large_block_alloc = True
     supports_fine_grained_hash_lookup: ClassVar[bool] = True
 
     @property

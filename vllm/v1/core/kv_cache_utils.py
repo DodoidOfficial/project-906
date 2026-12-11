@@ -243,6 +243,28 @@ class KVCacheBlockCopy(NamedTuple):
     dst_block_id: int
 
 
+@dataclass
+class LargeBlockMeta:
+    """Hierarchical block-pool metadata (upstream #46251 semantics).
+
+    One ``large_block`` owns N consecutive ``small_blocks`` with ids
+    ``[L*N .. L*N+N-1]``. ``num_small_in_use`` counts ref-held smalls; when it
+    reaches 0 *and* the cursor ``next_small_idx`` has been fully consumed, the
+    parent is recycled to the free-large queue. Smalls freed while the meta is
+    still partial stay inaccessible until that recycle -- the anti-fragmentation
+    guarantee ("a fresh large block per request").
+
+    A mamba STATE spans all N smalls of its parent, so those N ids are always
+    consecutive, which is what makes the state contiguous in memory for the
+    mamba kernels.
+    """
+
+    large_block: "KVCacheBlock"
+    small_blocks: list["KVCacheBlock"]
+    num_small_in_use: int = 0
+    next_small_idx: int = 0
+
+
 class FreeKVCacheBlockQueue:
     """This class organizes a list of KVCacheBlock objects to a doubly linked
     list of free blocks. We implement this class instead of using Python
@@ -1639,8 +1661,42 @@ def get_kv_cache_config_from_groups(
     bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
     interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
 
+    import os as _os, sys as _sys
+    if _os.environ.get("VLLM_HYBRID_LARGE_BLOCK_DEBUG") == "1":
+        print(f"[kv-size] bytes_per_block={bytes_per_block:,} "
+              f"layout={getattr(layout,'name',layout)} "
+              f"avg_mem={available_memory:,}", file=_sys.stderr, flush=True)
+        for _gi,_gg in enumerate(kv_cache_groups):
+            _sp=_gg.kv_cache_spec
+            try: _pg=_sp.page_size_bytes
+            except Exception: _pg=-1
+            try: _al=_sp.get_block_stride_alignment()
+            except Exception: _al=-1
+            try: _ls=round_up(_pg,_al) if _al>0 else _pg
+            except Exception: _ls=-1
+            print(f"[kv-size]   g{_gi} {type(_sp).__name__} layers={len(_gg.layer_names)} "
+                  f"page={_pg:,} align={_al:,} layer_stride={_ls:,}", file=_sys.stderr, flush=True)
     num_blocks = available_memory // bytes_per_block
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+    # Hierarchical allocation groups small blocks into parents of N, and a
+    # leftover tail (< N) can never form a parent. Floor it here, once, so every
+    # downstream consumer (pool metas, KV views) sees a multiple of N.
+    # Read the factor from the GROUP SPECS, not cache_config: the engine sets it
+    # during _align_hybrid_block_size but this function also runs in processes
+    # where the config copy predates that (measured: the floor was a no-op and a
+    # 5,684-block config reached the views with N=263).
+    _lbf = 1
+    for _g in kv_cache_groups:
+        _lbf = max(_lbf, int(getattr(_g.kv_cache_spec, "large_block_factor", 1) or 1))
+        for _sp in getattr(_g.kv_cache_spec, "kv_cache_specs", {}).values():
+            _lbf = max(_lbf, int(getattr(_sp, "large_block_factor", 1) or 1))
+    if _lbf > 1 and num_blocks >= _lbf:
+        _floored = (num_blocks // _lbf) * _lbf
+        if _floored != num_blocks:
+            logger.info_once(
+                "Hierarchical allocation: floor num_blocks %d -> %d "
+                "(multiple of N=%d)", num_blocks, _floored, _lbf)
+        num_blocks = _floored
     size = bytes_per_block * num_blocks
 
     # Groups alias from byte 0. Spec regions are laid out differently:
@@ -1694,6 +1750,9 @@ def get_kv_cache_config_from_groups(
 
     return KVCacheConfig(
         num_blocks=num_blocks,
+        mamba_large_block_factor=(
+            vllm_config.cache_config.mamba_large_block_factor
+            if vllm_config.cache_config is not None else 1),
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(

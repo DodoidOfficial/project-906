@@ -31,6 +31,12 @@ from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 logger = init_logger(__name__)
 
 
+def _spec_large_block_factor(kvcache_spec: KVCacheSpec) -> int:
+    if isinstance(kvcache_spec, UniformTypeKVCacheSpecs):
+        kvcache_spec = kvcache_spec.first_spec
+    return int(getattr(kvcache_spec, "large_block_factor", 1) or 1)
+
+
 def _reserved_block_count(
     num_tokens: int,
     kvcache_spec: KVCacheSpec,
@@ -120,23 +126,60 @@ def run_mixed_prefill_decode_warmup(
         for decode, prefill in zip(decode_block_counts, decode_prefill_block_counts)
     ]
     prefill_block_counts = [block_count(prefill_len, s) for s in kv_cache_specs]
+    spec_lbfs = [_spec_large_block_factor(s) for s in kv_cache_specs]
+    max_lbf = max(spec_lbfs, default=1)
     required_blocks = sum(decode_block_counts) + sum(prefill_block_counts)
-    if model_runner.kv_cache_config.num_blocks <= required_blocks:
-        logger.warning(
-            "Skipping V2 mixed prefill+decode warmup because only %d KV blocks "
-            "are available for %d required warmup blocks.",
-            model_runner.kv_cache_config.num_blocks,
-            required_blocks,
+    if max_lbf > 1:
+        n_large = model_runner.kv_cache_config.num_blocks // max_lbf
+        req_large = sum(
+            d + p
+            for d, p, lbf in zip(decode_block_counts, prefill_block_counts, spec_lbfs)
+            if lbf > 1
         )
-        return False
+        req_small = sum(
+            d + p
+            for d, p, lbf in zip(decode_block_counts, prefill_block_counts, spec_lbfs)
+            if lbf == 1
+        )
+        attn_large_reserve = cdiv(req_small, max_lbf) if req_small > 0 else 0
+        if n_large - 1 < req_large + attn_large_reserve:
+            logger.warning(
+                "Skipping V2 mixed prefill+decode warmup because only %d large "
+                "KV blocks are available for %d mamba + %d attn-reserve blocks.",
+                n_large,
+                req_large,
+                attn_large_reserve,
+            )
+            return False
+        next_large_id = 1
+        next_small_id = (n_large - attn_large_reserve) * max_lbf
 
-    next_block_id = 1
+        def _alloc_blocks(num_blocks: int, lbf: int) -> list[int]:
+            nonlocal next_large_id, next_small_id
+            if lbf > 1:
+                block_ids = list(range(next_large_id, next_large_id + num_blocks))
+                next_large_id += num_blocks
+                return block_ids
+            block_ids = list(range(next_small_id, next_small_id + num_blocks))
+            next_small_id += num_blocks
+            return block_ids
+    else:
+        if model_runner.kv_cache_config.num_blocks <= required_blocks:
+            logger.warning(
+                "Skipping V2 mixed prefill+decode warmup because only %d KV blocks "
+                "are available for %d required warmup blocks.",
+                model_runner.kv_cache_config.num_blocks,
+                required_blocks,
+            )
+            return False
 
-    def _alloc_blocks(num_blocks: int) -> list[int]:
-        nonlocal next_block_id
-        block_ids = list(range(next_block_id, next_block_id + num_blocks))
-        next_block_id += num_blocks
-        return block_ids
+        next_block_id = 1
+
+        def _alloc_blocks(num_blocks: int, lbf: int = 1) -> list[int]:
+            nonlocal next_block_id
+            block_ids = list(range(next_block_id, next_block_id + num_blocks))
+            next_block_id += num_blocks
+            return block_ids
 
     sampling_params = SamplingParams(
         max_tokens=2,
@@ -155,7 +198,10 @@ def run_mixed_prefill_decode_warmup(
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=tuple(_alloc_blocks(n) for n in decode_prefill_block_counts),
+            block_ids=tuple(
+                _alloc_blocks(n, lbf)
+                for n, lbf in zip(decode_prefill_block_counts, spec_lbfs)
+            ),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=decode_token_ids,
@@ -166,7 +212,9 @@ def run_mixed_prefill_decode_warmup(
     }
     decode_prefill_output.total_num_scheduled_tokens = decode_prompt_len
 
-    decode_new_blocks = tuple(_alloc_blocks(n) for n in decode_block_deltas)
+    decode_new_blocks = tuple(
+        _alloc_blocks(n, lbf) for n, lbf in zip(decode_block_deltas, spec_lbfs)
+    )
     cached_decode_req = CachedRequestData.make_empty()
     cached_decode_req.req_ids = [decode_req_id]
     cached_decode_req.num_computed_tokens = [decode_prompt_len]
@@ -185,7 +233,10 @@ def run_mixed_prefill_decode_warmup(
             mm_features=[],
             sampling_params=sampling_params,
             pooling_params=None,
-            block_ids=tuple(_alloc_blocks(n) for n in prefill_block_counts),
+            block_ids=tuple(
+                _alloc_blocks(n, lbf)
+                for n, lbf in zip(prefill_block_counts, spec_lbfs)
+            ),
             num_computed_tokens=0,
             lora_request=None,
             prefill_token_ids=prefill_token_ids,
@@ -289,6 +340,8 @@ def _warmup_kernels(
     # Compute per-request block counts for each KV cache group.
     block_count = _warmup_block_counter(model_runner)
     kv_cache_specs = [g.kv_cache_spec for g in kv_cache_groups]
+    spec_lbfs = [_spec_large_block_factor(s) for s in kv_cache_specs]
+    max_lbf = max(spec_lbfs, default=1)
     prefill_block_counts = [block_count(prompt_len, s) for s in kv_cache_specs]
     decode_block_counts = [block_count(decode_len, s) for s in kv_cache_specs]
     max_blocks_per_req = sum(decode_block_counts)
@@ -302,7 +355,30 @@ def _warmup_kernels(
     null_blocks = block_tables is not None and (
         block_tables.redirect_writes_to_null_block
     )
-    if max_blocks_per_req > 0 and not null_blocks:
+    if max_lbf > 1 and not null_blocks:
+        n_large = model_runner.kv_cache_config.num_blocks // max_lbf
+        max_large_per_req = sum(
+            n for n, lbf in zip(decode_block_counts, spec_lbfs) if lbf > 1
+        )
+        max_small_per_req = sum(
+            n for n, lbf in zip(decode_block_counts, spec_lbfs) if lbf == 1
+        )
+        attn_large_reserve = (
+            cdiv(max_small_per_req * num_reqs, max_lbf)
+            if max_small_per_req > 0
+            else 0
+        )
+        if max_large_per_req > 0:
+            num_reqs = min(
+                num_reqs,
+                max(1, (n_large - 1 - attn_large_reserve) // max_large_per_req),
+            )
+            attn_large_reserve = (
+                cdiv(max_small_per_req * num_reqs, max_lbf)
+                if max_small_per_req > 0
+                else 0
+            )
+    elif max_blocks_per_req > 0 and not null_blocks:
         # Reserve block 0 (null block) and ensure we have enough blocks.
         # Encoder-only models allocate no KV blocks, so this cap doesn't apply.
         num_reqs = min(
@@ -325,11 +401,36 @@ def _warmup_kernels(
         pooling_params = None
 
     # Assign distinct block IDs per request per group. 0 null block, start from 1.
-    next_block_id = 1
+    if max_lbf > 1:
+        n_large = model_runner.kv_cache_config.num_blocks // max_lbf
+        max_small_per_req = sum(
+            n for n, lbf in zip(decode_block_counts, spec_lbfs) if lbf == 1
+        )
+        attn_large_reserve = (
+            cdiv(max_small_per_req * num_reqs, max_lbf)
+            if max_small_per_req > 0
+            else 0
+        )
+        next_large_id = 1
+        next_small_id = (n_large - attn_large_reserve) * max_lbf
 
-    def _alloc_blocks(num_blocks: int) -> list[int]:
-        nonlocal next_block_id
-        return list(range(next_block_id, next_block_id := next_block_id + num_blocks))
+        def _alloc_blocks(num_blocks: int, lbf: int) -> list[int]:
+            nonlocal next_large_id, next_small_id
+            if lbf > 1:
+                return list(
+                    range(next_large_id, next_large_id := next_large_id + num_blocks)
+                )
+            return list(
+                range(next_small_id, next_small_id := next_small_id + num_blocks)
+            )
+    else:
+        next_block_id = 1
+
+        def _alloc_blocks(num_blocks: int, lbf: int = 1) -> list[int]:
+            nonlocal next_block_id
+            return list(
+                range(next_block_id, next_block_id := next_block_id + num_blocks)
+            )
 
     # The KV-block zeroing kernel is driven by the scheduler's
     # new_block_ids_to_zero, so none of the steps below reach it.
@@ -346,7 +447,10 @@ def _warmup_kernels(
                 pooling_params,
                 mm_features=warmup_mm_features,
             ),
-            block_ids=tuple(_alloc_blocks(n) for n in prefill_block_counts),
+            block_ids=tuple(
+                _alloc_blocks(n, lbf)
+                for n, lbf in zip(prefill_block_counts, spec_lbfs)
+            ),
             prefill_token_ids=prompt_token_ids,
         )
         for i in range(num_reqs)
@@ -402,7 +506,11 @@ def _warmup_kernels(
                     for spec, held in zip(kv_cache_specs, req_blocks[i])
                 ]
                 cached_req_data.new_block_ids.append(
-                    tuple(_alloc_blocks(n) for n in deltas) if any(deltas) else None
+                    tuple(
+                        _alloc_blocks(n, lbf) for n, lbf in zip(deltas, spec_lbfs)
+                    )
+                    if any(deltas)
+                    else None
                 )
                 req_blocks[i] = [
                     held + delta for held, delta in zip(req_blocks[i], deltas)

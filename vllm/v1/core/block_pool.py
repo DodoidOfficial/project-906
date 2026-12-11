@@ -19,6 +19,7 @@ from vllm.v1.core.kv_cache_utils import (
     ExternalBlockHash,
     FreeKVCacheBlockQueue,
     KVCacheBlock,
+    LargeBlockMeta,
     generate_block_hash_extra_keys,
     get_block_hash,
     get_group_id,
@@ -162,12 +163,22 @@ class BlockPool:
         enable_kv_cache_events: bool = False,
         metrics_collector: KVCacheMetricsCollector | None = None,
         medium: str = MEDIUM_GPU,
+        large_block_factor: int = 1,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
+        assert isinstance(large_block_factor, int) and large_block_factor >= 1
         self.num_gpu_blocks = num_gpu_blocks
         self.medium = medium
         self.enable_caching = enable_caching
         self.hash_block_size = hash_block_size
+        self.large_block_factor = large_block_factor
+        # Hierarchical mode is a measurement port of upstream #46251. Prefix
+        # caching interacts with small-block recycling inside a still-partial
+        # parent and is NOT implemented here -- refuse rather than corrupt.
+        assert large_block_factor == 1 or not enable_caching, (
+            "hierarchical block allocation (large_block_factor > 1) requires "
+            "prefix caching to be disabled; enable it there before turning "
+            "caching back on")
         # All kv-cache blocks.
         self.blocks: list[KVCacheBlock] = [
             KVCacheBlock(idx, pool=self) for idx in range(num_gpu_blocks)
@@ -175,7 +186,33 @@ class BlockPool:
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
-        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        if large_block_factor == 1:
+            self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+            self.large_block_metas: list[LargeBlockMeta] = []
+            self.free_large_block_queue: FreeKVCacheBlockQueue | None = None
+        else:
+            n_large = num_gpu_blocks // large_block_factor
+            assert n_large >= 2, (
+                "hierarchical block pool needs >= 2 large blocks (one hosts the "
+                f"null block); got {n_large} from {num_gpu_blocks} blocks / N="
+                f"{large_block_factor}")
+            self.large_block_metas = [
+                LargeBlockMeta(
+                    large_block=KVCacheBlock(L, pool=self),
+                    small_blocks=self.blocks[
+                        L * large_block_factor : (L + 1) * large_block_factor
+                    ],
+                )
+                for L in range(n_large)
+            ]
+            # Large block 0 hosts the null small block; it never enters a queue.
+            meta0 = self.large_block_metas[0]
+            meta0.num_small_in_use = large_block_factor
+            meta0.next_small_idx = large_block_factor
+            self.free_block_queue = FreeKVCacheBlockQueue([])
+            self.free_large_block_queue = FreeKVCacheBlockQueue(
+                [m.large_block for m in self.large_block_metas[1:]]
+            )
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap()
@@ -184,8 +221,12 @@ class BlockPool:
         # To represent a placeholder block with block_id=0.
         # The ref_cnt of null_block is not maintained, needs special care to
         # avoid freeing it.
-        self.null_block = self.free_block_queue.popleft()
-        self.null_block.is_null = True
+        if large_block_factor == 1:
+            self.null_block = self.free_block_queue.popleft()
+            self.null_block.is_null = True
+        else:
+            self.null_block = self.large_block_metas[0].small_blocks[0]
+            self.null_block.is_null = True
 
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
@@ -663,18 +704,53 @@ class BlockPool:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
 
-    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+    def get_new_blocks(
+        self,
+        num_blocks: int,
+        large_block: bool = False,
+        last_hit_block_id: int | None = None,
+    ) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
 
         Note that we do not check block cache in this function.
 
         Args:
             num_blocks: The number of blocks to allocate.
+            large_block: hierarchical mode only -- allocate whole large blocks
+                (the returned ids are LARGE ids, which index a meta).
+            last_hit_block_id: hierarchical mode only -- small-block id of this
+                request's last prefix-cache hit; the allocator prefers to keep
+                allocating inside the same parent large block.
 
         Returns:
-            A list of new block.
+            A list of new blocks.
 
         """
+        if num_blocks == 0:
+            return []
+        if self.large_block_factor != 1:
+            if large_block:
+                assert self.free_large_block_queue is not None
+                if num_blocks > self.get_num_free_large_blocks():
+                    raise ValueError(
+                        f"Cannot get {num_blocks} free large blocks from the pool")
+                ret = list(self.free_large_block_queue.popleft_n(num_blocks))
+                for blk in ret:
+                    meta = self.large_block_metas[blk.block_id]
+                    meta.num_small_in_use = self.large_block_factor
+                    meta.next_small_idx = self.large_block_factor
+            else:
+                if num_blocks > self.get_num_free_blocks():
+                    raise ValueError(
+                        f"Cannot get {num_blocks} free blocks from the pool")
+                ret = self._dispense_small_blocks(num_blocks, last_hit_block_id)
+            for block in ret:
+                assert block.ref_cnt == 0
+                block.ref_cnt += 1
+                if self.metrics_collector:
+                    self.metrics_collector.on_block_allocated(block)
+            return ret
+
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
@@ -726,6 +802,54 @@ class BlockPool:
                 released.append(block)
         self.free_block_queue.append_n(released)
 
+    def _dispense_small_blocks(
+        self, num_blocks: int, last_hit_block_id: int | None
+    ) -> list[KVCacheBlock]:
+        """Hierarchical small-block dispensing.
+
+        Continues inside the partial parent of ``last_hit_block_id`` when it has
+        room, then opens fresh large blocks one at a time. Keeping a request's
+        smalls inside one parent is the anti-fragmentation guarantee, and it is
+        what makes a mamba state's N ids CONSECUTIVE -- the property the KDA
+        kernels rely on for the state to be contiguous in memory.
+        """
+        assert self.free_large_block_queue is not None
+        N = self.large_block_factor
+        ret: list[KVCacheBlock] = []
+        remaining = num_blocks
+
+        if last_hit_block_id is not None:
+            parent_L = last_hit_block_id // N
+            if 0 <= parent_L < len(self.large_block_metas):
+                meta = self.large_block_metas[parent_L]
+                if 0 < meta.next_small_idx < N:
+                    take = min(N - meta.next_small_idx, remaining)
+                    for j in range(take):
+                        ret.append(meta.small_blocks[meta.next_small_idx + j])
+                    meta.next_small_idx += take
+                    meta.num_small_in_use += take
+                    remaining -= take
+
+        while remaining > 0:
+            large_blk = self.free_large_block_queue.popleft()
+            meta = self.large_block_metas[large_blk.block_id]
+            assert meta.next_small_idx == 0, (
+                f"large block {large_blk.block_id} opened for smalls while its "
+                f"cursor is {meta.next_small_idx}")
+            take = min(N, remaining)
+            for j in range(take):
+                ret.append(meta.small_blocks[j])
+            meta.next_small_idx = take
+            meta.num_small_in_use = take
+            remaining -= take
+
+        return ret
+
+    def get_num_free_large_blocks(self) -> int:
+        """Free whole large blocks (hierarchical mode)."""
+        assert self.free_large_block_queue is not None
+        return self.free_large_block_queue.num_free_blocks
+
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
         metadata and evict it from the cache.
@@ -758,6 +882,32 @@ class BlockPool:
             blocks: A list of blocks to touch.
 
         """
+        if self.large_block_factor != 1:
+            assert self.free_large_block_queue is not None
+            N = self.large_block_factor
+            for block in blocks:
+                if block.ref_cnt == 0 and not block.is_null:
+                    if block.block_id < len(self.large_block_metas) and \
+                            self.large_block_metas[block.block_id].large_block is block:
+                        # Whole-large-block re-touch (mamba).
+                        self.free_large_block_queue.remove(block)
+                        meta = self.large_block_metas[block.block_id]
+                        meta.num_small_in_use = N
+                        meta.next_small_idx = N
+                    else:
+                        parent = self.large_block_metas[block.block_id // N]
+                        if parent.num_small_in_use == 0 and parent.next_small_idx == 0:
+                            # Parent was recycled; pull it back out of free-large.
+                            self.free_large_block_queue.remove(parent.large_block)
+                        slot = (block.block_id % N) + 1
+                        if parent.next_small_idx < slot:
+                            parent.next_small_idx = slot
+                        parent.num_small_in_use += 1
+                block.ref_cnt += 1
+                if self.metrics_collector:
+                    self.metrics_collector.on_block_accessed(block)
+            return
+
         for block in blocks:
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
@@ -771,15 +921,50 @@ class BlockPool:
         """Return whether a block can be mutated by its sole owner."""
         return not block.is_null and block.ref_cnt == 1 and block.block_hash is None
 
-    def free_blocks(self, ordered_blocks: Iterable[KVCacheBlock]) -> None:
+    def free_blocks(
+        self,
+        ordered_blocks: Iterable[KVCacheBlock],
+        large_block: bool = False,
+    ) -> None:
         """Free a list of blocks. The blocks should be ordered by their
         eviction priority, where the first block will be evicted first.
 
         Args:
             ordered_blocks: A list of blocks to free ordered by their eviction
                 priority.
+            large_block: hierarchical mode only -- the ids are LARGE ids and each
+                corresponding parent is reset wholesale.
 
         """
+        if self.large_block_factor != 1:
+            assert self.free_large_block_queue is not None
+            N = self.large_block_factor
+            recycle: list[KVCacheBlock] = []
+            for block in ordered_blocks:
+                if block.pool is not None and block.pool is not self:
+                    block.pool.free_blocks([block], large_block=large_block)
+                    continue
+                block.ref_cnt -= 1
+                if large_block:
+                    if block.ref_cnt == 0 and not block.is_null:
+                        meta = self.large_block_metas[block.block_id]
+                        meta.num_small_in_use = 0
+                        meta.next_small_idx = 0
+                        recycle.append(block)
+                else:
+                    if block.ref_cnt == 0 and not block.is_null:
+                        parent = self.large_block_metas[block.block_id // N]
+                        parent.num_small_in_use -= 1
+                        # Recycle the parent only once every small is free AND
+                        # its cursor was fully consumed -- the anti-fragmentation
+                        # rule (smalls freed while partial are not recyclable).
+                        if parent.num_small_in_use == 0 and parent.next_small_idx == N:
+                            parent.next_small_idx = 0
+                            recycle.append(parent.large_block)
+            # LIFO reuse of whole parents for locality.
+            self.free_large_block_queue.prepend_n(recycle)
+            return
+
         # Identify blocks with hash (LRU cache) and without it (never match APC)
         blocks_to_evict_last = []
         blocks_to_evict_first = []
@@ -872,7 +1057,17 @@ class BlockPool:
             The number of free blocks.
 
         """
-        return self.free_block_queue.num_free_blocks
+        if self.large_block_factor == 1:
+            return self.free_block_queue.num_free_blocks
+        N = self.large_block_factor
+        free = self.get_num_free_large_blocks() * N
+        for meta in self.large_block_metas:
+            # Small blocks beyond the cursor in a partial parent are still
+            # reachable; smalls freed inside a partial parent are NOT (the
+            # anti-fragmentation trade documented on LargeBlockMeta).
+            if 0 < meta.next_small_idx < N:
+                free += N - meta.next_small_idx
+        return free
 
     def get_usage(self) -> float:
         """Get the KV cache usage.
