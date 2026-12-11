@@ -355,6 +355,14 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             return groups > 0 and (K // groups) % 32 == 0
         if os.environ.get("VLLM_GFX906_MOE_G1V2", "")[:1] == "0":
             return False
+        if (
+            block_size_m == 8
+            and os.environ.get("VLLM_GFX906_MOE_PREFILL_NOKSPLIT", "")[:1] == "1"
+            and os.environ.get("VLLM_GFX906_MOE_NPT", "")[:1] != "4"
+            and K % 64 == 0
+            and N % 128 == 0
+        ):
+            return True
         if block_size_m != 1:
             # gemm1 v2 fires for the whole block_size_m==1 bucket (em<=32, i.e.
             # M<=4 at topk=8 -- includes MTP-on M=3 verify). The v2 kernel's
@@ -418,13 +426,19 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             return False
         g2_k = self.adjust_N_for_activation(N, activation)  # gemm2 contraction
         g2_n = K                                            # gemm2 output
+        max_g2_k = (
+            512
+            if M == 1
+            and os.environ.get("VLLM_GFX906_MOE_FUSED2_TP4", "")[:1] == "1"
+            else 256
+        )
         if os.environ.get("VLLM_GFX906_MOE_FUSED2_V2", "")[:1] in ("1", "2"):
-            if g2_k < 32 or g2_k > 256 or g2_k % 32 != 0:
+            if g2_k < 32 or g2_k > max_g2_k or g2_k % 32 != 0:
                 return False
             if g2_n % 64 != 0:
                 return False
         else:
-            if g2_k < 32 or g2_k > 256 or g2_k % 32 != 0:
+            if g2_k < 32 or g2_k > max_g2_k or g2_k % 32 != 0:
                 return False
             npt = 4 if os.environ.get("VLLM_GFX906_MOE_NPT", "")[:1] == "4" else 2
             if g2_n % (64 * npt) != 0:
