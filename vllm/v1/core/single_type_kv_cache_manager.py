@@ -214,7 +214,9 @@ class SingleTypeKVCacheManager(ABC):
             The number of blocks to allocate.
 
         """
-        num_required_blocks = cdiv(num_tokens, self.block_size)
+        num_required_blocks = self._units_needed(num_tokens)
+        n = getattr(self.block_pool, "large_block_factor", 1)
+        unit_scale = n if (self._large_block_alloc and n > 1) else 1
         if apply_admission_cap and self.max_admission_blocks_per_request is not None:
             # Recycling-aware specs (SWA, chunked-local) cap the per-request
             # reservation here so admission matches the startup pool sizer
@@ -236,7 +238,7 @@ class SingleTypeKVCacheManager(ABC):
             # NOTE: With speculative decoding, request's blocks may be allocated
             # for draft tokens which are later rejected. In this case,
             # num_required_blocks may be smaller than num_req_blocks.
-            return max(num_required_blocks - num_req_blocks, 0)
+            return max(num_required_blocks - num_req_blocks, 0) * unit_scale
 
         num_skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens)
         num_local_computed_blocks = len(new_computed_blocks) + num_req_blocks
@@ -266,7 +268,7 @@ class SingleTypeKVCacheManager(ABC):
             # Reserve the extra block that allocate_new_blocks pulls for the
             # partial-hit CoW redirect.
             num_new_blocks += 1
-        return num_new_blocks + num_evictable_blocks
+        return (num_new_blocks + num_evictable_blocks) * unit_scale
 
     def add_local_computed_blocks(
         self,
@@ -430,7 +432,7 @@ class SingleTypeKVCacheManager(ABC):
             cow_blocks.append(cow_block)
 
         req_blocks = self.req_to_blocks[request_id]
-        num_required_blocks = cdiv(num_tokens, self.block_size)
+        num_required_blocks = self._units_needed(num_tokens)
         num_new_blocks = num_required_blocks - len(req_blocks)
         if num_new_blocks <= 0:
             return cow_blocks
