@@ -139,6 +139,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
                 &mla_sparse_paged_decode_gfx906);
 
   rocm_ops.def(
+      "fp8_paged_mqa_logits_gfx906(Tensor q, Tensor kv_cache, Tensor weights, Tensor context_lens, Tensor block_tables, Tensor! out, bool preshuffle) -> ()");
+  rocm_ops.impl("fp8_paged_mqa_logits_gfx906", torch::kCUDA,
+                &fp8_paged_mqa_logits_gfx906);
+
+  rocm_ops.def(
       "mhc_post_gfx906(Tensor x, Tensor residual, Tensor post_layer_mix, Tensor comb_res_mix) -> Tensor");
   rocm_ops.impl("mhc_post_gfx906", torch::kCUDA, &mhc_post_gfx906);
 

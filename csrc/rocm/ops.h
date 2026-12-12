@@ -159,3 +159,8 @@ std::tuple<torch::Tensor, torch::Tensor> kda_fg_b_proj_gfx906(
 torch::Tensor rms_norm_gated_gfx906(
     torch::Tensor x, torch::Tensor g, std::optional<torch::Tensor> weight,
     double eps, bool is_sigmoid);
+
+void fp8_paged_mqa_logits_gfx906(
+    torch::Tensor q, torch::Tensor kv_cache, torch::Tensor weights,
+    torch::Tensor context_lens, torch::Tensor block_tables,
+    torch::Tensor out, bool preshuffle);

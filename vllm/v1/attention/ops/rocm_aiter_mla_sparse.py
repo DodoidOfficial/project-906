@@ -446,6 +446,7 @@ def fp8_paged_mqa_logits_torch(
     block_tables: torch.Tensor,
     max_model_len: int,
 ):
+    import os
     from vllm.utils.math_utils import cdiv
 
     batch_size, next_n, _, dim = q.size()
@@ -1091,6 +1092,7 @@ def fp8_paged_mqa_logits_tiled(
     context lengths are read on-device, and the output comes from the workspace
     manager, so the call is capture-legal.
     """
+    import os
     from vllm.utils.math_utils import cdiv
 
     batch, next_n, heads, dim = q.shape
@@ -1118,13 +1120,34 @@ def fp8_paged_mqa_logits_tiled(
     (out,) = current_workspace_manager().get_simultaneous(
         ((m_rows, max_model_len), torch.float32),
     )
-    out.fill_(float("-inf"))
     if m_rows == 0 or batch == 0:
+        out.fill_(float("-inf"))
         return out
 
+    use_preshuffle = (block_size > 1) if preshuffle is None else bool(preshuffle)
+    if (
+        os.environ.get("VLLM_GFX906_PAGED_MQA_HIP", "1") != "0"
+        and dim == 128
+        and heads <= 64
+        and block_size in (16, 32, 64, 128, 256)
+        and kv_cache.dim() == 4
+        and kv_cache.shape[3] == 132
+        and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906")
+    ):
+        torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906(
+            q.view(torch.uint8),
+            kv_cache,
+            weights.reshape(-1, heads),
+            ctx.reshape(-1),
+            block_tables.contiguous(),
+            out,
+            use_preshuffle,
+        )
+        return out
+
+    out.fill_(float("-inf"))
     block_mh = triton.next_power_of_2(max(next_n * heads, 16))
     block_nn = triton.next_power_of_2(next_n)
-    use_preshuffle = (block_size > 1) if preshuffle is None else bool(preshuffle)
     grid = (batch, cdiv(max_model_len, block_size))
     _mqa_logits_paged_tiled_kernel[grid](
         q, kv_val, kv_scale, block_tables, weights, ctx, out,

@@ -4757,3 +4757,240 @@ std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_decode_gfx906(
 
   return std::make_tuple(out, lse);
 }
+
+namespace {
+
+__device__ __forceinline__ uint16_t e4m3fn_to_fp16_bits(uint8_t x) {
+  const uint32_t s = (x >> 7) & 1u;
+  const uint32_t e = (x >> 3) & 15u;
+  const uint32_t m = x & 7u;
+  if (e == 15u && m == 7u) return 0x7e00u;
+  if (e == 0u) {
+    if (m == 0u) return static_cast<uint16_t>(s << 15);
+    uint32_t mm = m;
+    uint32_t exp16 = 9u;
+    while ((mm & 8u) == 0u) {
+      mm <<= 1;
+      --exp16;
+    }
+    return static_cast<uint16_t>((s << 15) | (exp16 << 10) | ((mm & 7u) << 7));
+  }
+  return static_cast<uint16_t>((s << 15) | ((e + 8u) << 10) | (m << 7));
+}
+
+__device__ __forceinline__ half2 lut_u16_to_half2(uint16_t lo, uint16_t hi) {
+  union {
+    uint32_t u;
+    half2 h;
+  } v;
+  v.u = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+  return v.h;
+}
+
+template <int TILE_N, bool PRESHUFFLE>
+__global__ void __launch_bounds__(TILE_N * 8)
+fp8_paged_mqa_logits_gfx906_kernel(
+    const uint8_t* __restrict__ q_ptr,
+    const uint8_t* __restrict__ kv_ptr,
+    const int32_t* __restrict__ bt_ptr,
+    const float* __restrict__ w_ptr,
+    const int32_t* __restrict__ ctx_ptr,
+    float* __restrict__ out_ptr,
+    const int64_t stride_qm,
+    const int64_t stride_bt,
+    const int64_t stride_om,
+    const int32_t next_n,
+    const int32_t H,
+    const int32_t block_size,
+    const int32_t max_model_len,
+    const int32_t num_blocks) {
+  const int32_t seq = blockIdx.x;
+  const int32_t tile = blockIdx.y;
+  const int32_t tid = threadIdx.x;
+  const int32_t tile_start = tile * TILE_N;
+
+  // Quick max_ke scan to skip out-of-context tiles early.
+  int32_t max_ke = 0;
+  for (int j = 0; j < next_n; ++j) {
+    const int32_t ke = ctx_ptr[seq * next_n + j];
+    if (ke > max_ke) max_ke = ke;
+  }
+
+  if (tile_start >= max_ke) {
+    for (int j = 0; j < next_n; ++j) {
+      float* out_row = out_ptr + (int64_t)(seq * next_n + j) * stride_om + tile_start;
+      for (int t = tid; t < TILE_N; t += TILE_N * 8) {
+        if (tile_start + t < max_model_len) {
+          out_row[t] = -INFINITY;
+        }
+      }
+    }
+    return;
+  }
+
+  __shared__ uint16_t s_lut[256];
+  __shared__ half2 s_q[64][64];
+  __shared__ float s_w[64];
+
+  for (int i = tid; i < 256; i += TILE_N * 8) {
+    s_lut[i] = e4m3fn_to_fp16_bits(static_cast<uint8_t>(i));
+  }
+  __syncthreads();
+
+  const int32_t tok_in_tile = tid >> 3;
+  const int32_t dg = tid & 7;
+  const int32_t n_idx = tile_start + tok_in_tile;
+  const bool n_valid = (n_idx < max_model_len);
+
+  const int32_t page_idx = n_idx / block_size;
+  const int32_t tok_in_page = n_idx - page_idx * block_size;
+  const int32_t page = n_valid ? bt_ptr[(int64_t)seq * stride_bt + page_idx] : -1;
+
+  half2 k_vec[8];
+  float sc = 0.0f;
+  if (n_valid && page >= 0 && page < num_blocks) {
+    const int64_t page_bytes = (int64_t)block_size * 132;
+    const uint8_t* page_base = kv_ptr + (int64_t)page * page_bytes;
+    const int64_t k_off = PRESHUFFLE
+        ? (((int64_t)(tok_in_page >> 4) << 11) + (int64_t)dg * 256 + ((tok_in_page & 15) << 4))
+        : ((int64_t)tok_in_page * 128 + (int64_t)dg * 16);
+    union {
+      uint4 u;
+      uint8_t b[16];
+    } k_raw;
+    k_raw.u = *reinterpret_cast<const uint4*>(page_base + k_off);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      k_vec[i] = lut_u16_to_half2(s_lut[k_raw.b[2 * i]], s_lut[k_raw.b[2 * i + 1]]);
+    }
+    sc = *reinterpret_cast<const float*>(
+        page_base + (int64_t)block_size * 128 + (int64_t)tok_in_page * 4);
+  } else {
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) k_vec[i] = __float2half2_rn(0.0f);
+  }
+
+  for (int j = 0; j < next_n; ++j) {
+    const int32_t m_idx = seq * next_n + j;
+    const uint8_t* q_row = q_ptr + (int64_t)m_idx * stride_qm;
+    const int32_t total_q_pairs = H * 64;
+    for (int p = tid; p < total_q_pairs; p += TILE_N * 8) {
+      const int h = p >> 6;
+      const int d2 = p & 63;
+      const int64_t q_off = (int64_t)h * 128 + d2 * 2;
+      s_q[h][d2] = lut_u16_to_half2(s_lut[q_row[q_off]], s_lut[q_row[q_off + 1]]);
+    }
+    if (tid < H) {
+      s_w[tid] = w_ptr[(int64_t)m_idx * H + tid];
+    }
+    __syncthreads();
+
+    float acc = 0.0f;
+    for (int h = 0; h < H; ++h) {
+      float dot = 0.0f;
+      const half2* sq_ptr = &s_q[h][dg * 8];
+      #pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        dot = __ockl_fdot2(sq_ptr[i], k_vec[i], dot, true);
+      }
+      dot += __shfl_xor(dot, 4, 8);
+      dot += __shfl_xor(dot, 2, 8);
+      dot += __shfl_xor(dot, 1, 8);
+      const float r = dot * sc;
+      if (r > 0.0f) {
+        acc += r * s_w[h];
+      }
+    }
+
+    if (dg == 0 && n_valid) {
+      const int32_t ke_j = ctx_ptr[m_idx];
+      out_ptr[(int64_t)m_idx * stride_om + n_idx] = (n_idx < ke_j) ? acc : -INFINITY;
+    }
+    __syncthreads();
+  }
+}
+
+}  // namespace
+
+void fp8_paged_mqa_logits_gfx906(
+    torch::Tensor q,
+    torch::Tensor kv_cache,
+    torch::Tensor weights,
+    torch::Tensor context_lens,
+    torch::Tensor block_tables,
+    torch::Tensor out,
+    bool preshuffle) {
+  TORCH_CHECK(q.is_cuda() && kv_cache.is_cuda() && weights.is_cuda() &&
+                  context_lens.is_cuda() && block_tables.is_cuda() && out.is_cuda(),
+              "fp8_paged_mqa_logits_gfx906: all tensors must be CUDA");
+  TORCH_CHECK(q.dim() == 4 && kv_cache.dim() == 4 && weights.dim() == 2 &&
+                  context_lens.dim() == 1 && block_tables.dim() == 2 && out.dim() == 2,
+              "fp8_paged_mqa_logits_gfx906: unexpected tensor dims");
+  const int64_t B = q.size(0);
+  const int64_t next_n = q.size(1);
+  const int64_t H = q.size(2);
+  const int64_t D = q.size(3);
+  const int64_t block_size = kv_cache.size(1);
+  const int64_t max_model_len = out.size(1);
+
+  TORCH_CHECK(D == 128 && kv_cache.size(3) == 132,
+              "fp8_paged_mqa_logits_gfx906: expected head_dim=128 and cache width=132");
+  TORCH_CHECK(H >= 1 && H <= 64,
+              "fp8_paged_mqa_logits_gfx906: expected 1 <= H <= 64");
+  TORCH_CHECK(block_size == 16 || block_size == 32 || block_size == 64 ||
+                  block_size == 128 || block_size == 256,
+              "fp8_paged_mqa_logits_gfx906: block_size must be 16..256 power of two");
+  TORCH_CHECK(q.is_contiguous() && kv_cache.is_contiguous() && weights.is_contiguous() &&
+                  context_lens.is_contiguous() && block_tables.is_contiguous(),
+              "fp8_paged_mqa_logits_gfx906: inputs must be contiguous");
+
+  if (B == 0 || next_n == 0 || max_model_len == 0) {
+    return;
+  }
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+
+  const uint8_t* q_ptr = q.data_ptr<uint8_t>();
+  const uint8_t* kv_ptr = kv_cache.data_ptr<uint8_t>();
+  const int32_t* bt_ptr = block_tables.data_ptr<int32_t>();
+  const float* w_ptr = weights.data_ptr<float>();
+  const int32_t* ctx_ptr = context_lens.data_ptr<int32_t>();
+  float* out_ptr = out.data_ptr<float>();
+
+  if (block_size == 16) {
+    constexpr int TILE_N = 16;
+    dim3 grid((uint32_t)B, (uint32_t)((max_model_len + TILE_N - 1) / TILE_N), 1);
+    dim3 block(TILE_N * 8, 1, 1);
+    if (preshuffle) {
+      fp8_paged_mqa_logits_gfx906_kernel<TILE_N, true><<<grid, block, 0, stream>>>(
+          q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr,
+          q.stride(1), block_tables.stride(0), out.stride(0),
+          (int32_t)next_n, (int32_t)H, (int32_t)block_size,
+          (int32_t)max_model_len, (int32_t)kv_cache.size(0));
+    } else {
+      fp8_paged_mqa_logits_gfx906_kernel<TILE_N, false><<<grid, block, 0, stream>>>(
+          q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr,
+          q.stride(1), block_tables.stride(0), out.stride(0),
+          (int32_t)next_n, (int32_t)H, (int32_t)block_size,
+          (int32_t)max_model_len, (int32_t)kv_cache.size(0));
+    }
+  } else {
+    constexpr int TILE_N = 32;
+    dim3 grid((uint32_t)B, (uint32_t)((max_model_len + TILE_N - 1) / TILE_N), 1);
+    dim3 block(TILE_N * 8, 1, 1);
+    if (preshuffle) {
+      fp8_paged_mqa_logits_gfx906_kernel<TILE_N, true><<<grid, block, 0, stream>>>(
+          q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr,
+          q.stride(1), block_tables.stride(0), out.stride(0),
+          (int32_t)next_n, (int32_t)H, (int32_t)block_size,
+          (int32_t)max_model_len, (int32_t)kv_cache.size(0));
+    } else {
+      fp8_paged_mqa_logits_gfx906_kernel<TILE_N, false><<<grid, block, 0, stream>>>(
+          q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr,
+          q.stride(1), block_tables.stride(0), out.stride(0),
+          (int32_t)next_n, (int32_t)H, (int32_t)block_size,
+          (int32_t)max_model_len, (int32_t)kv_cache.size(0));
+    }
+  }
+}
