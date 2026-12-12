@@ -484,6 +484,24 @@ def cp_lse_ag_out_rs(
     """cp_attn_out: [ B, H, D ]
     cp_attn_lse: [ B, H ]
     """
+    # The fused path replaces BOTH collectives with ONE all-gather of the
+    # concatenated [lse | out] payload, computing the world-summed weighted
+    # combination locally. It is arithmetically identical (the reduce-scatter's
+    # sum over the world IS the weighted combination) and it halves the number
+    # of collectives on this path. Gated so it can be A/B'd.
+    if dcp_gfx906.fused_combine_enabled():
+        fused = dcp_gfx906.fused_lse_combine(
+            cp_attn_out, cp_attn_lse, cp_group
+        )
+        if fused is not None:
+            out, lse = fused
+            if return_lse:
+                cp_num_heads = lse.shape[1] // cp_group.world_size
+                cp_rank = cp_group.rank_in_group
+                lse = lse[:, cp_num_heads * cp_rank : cp_num_heads * (cp_rank + 1)]
+                return out, lse
+            return out
+
     out, lse = _cp_lse_common(
         cp_attn_out,
         cp_attn_lse,

@@ -78,6 +78,18 @@ _STATS = {"fast_ar": 0, "fast_rs": 0, "fast_allreduce": 0, "fallback": 0}
 _LOG_REGISTERED = False
 
 
+def fused_combine_enabled() -> bool:
+    """Whether to use the ONE-collective fused DCP combine.
+
+    Default off until its served A/B is done: the arithmetic is identical but
+    the summation order and the intermediate dtype differ from the
+    two-collective path (it sums in fp32 where the Triton kernel multiplies
+    in the output dtype), so it is a numerics change that must be measured,
+    not silently enabled.
+    """
+    return os.environ.get("VLLM_GFX906_DCP_FUSED_COMBINE", "0") == "1"
+
+
 def enabled() -> bool:
     """True when the caller asked for the fast DCP exchange."""
     return os.environ.get("VLLM_GFX906_DCP_DIRECT", "0") == "1"
@@ -317,6 +329,90 @@ def all_reduce(t, group, ar=None) -> torch.Tensor | None:
     if not _usable(ar, src):
         return None
     return ar.all_reduce(src)
+
+
+def fused_lse_combine(
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    group,
+    ar=None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fuse the DCP LSE combine into ONE collective instead of two.
+
+    The two-collective path is::
+
+        lses = all_gather(lse)                # collective 1
+        out' = correct_attn_out(out, lses)    # local Triton kernel
+        out  = reduce_scatter(out', dim=1)    # collective 2
+
+    and the arithmetic of the second step is a SUM over the world of each rank's
+    own partial, weighted by the world LSE::
+
+        result[b,h,:] = sum_w out_w[b,h,:] * exp(lse_w[b,h] - lse_final[b,h])
+
+    which is exactly the world-summed weighted combination. So one all-gather of
+    the concatenated ``[lse | out]`` payload carries everything the two
+    collectives carried (the LSE is ~1/1000 of the bytes, so it rides free), and
+    the weighted sum is then computed LOCALLY - no second collective, and no
+    full ``[B, H, D]`` round trip of the intermediate.
+
+    The gathered buffer is ``world x`` the per-rank payload, so at larger
+    batches it exceeds the pull kernel's staging slot; the gather is therefore
+    chunked over the batch dimension.
+
+    Returns ``(combined_out, combined_lse)`` where ``combined_out`` is the full
+    ``[B, H, D]`` result and ``combined_lse`` the global LSE, or None when the
+    fast path cannot be used (the caller then uses the two-collective path).
+    """
+    if ar is None:
+        ar = _group_all_reduce(group)
+    if ar is None:
+        return None
+    world = group.world_size
+    if world <= 1:
+        return None
+
+    B, H, D = out.shape
+    # pack [lse | out] into one fp32 payload: the LSE is fp32 and the
+    # weighting is done in fp32; the output is cast back at the end.
+    packed = torch.empty((B, H, D + 4), dtype=torch.float32, device=out.device)
+    packed[:, :, :D] = out.float()
+    packed[:, :, D] = lse.float()
+
+    # The gathered buffer is world x the per-rank payload, so it can exceed the
+    # pull kernel's staging slot. Chunk over the batch dimension so each
+    # exchange fits: the slot is 1 MiB.
+    per_row_bytes = H * (D + 4) * 4
+    max_rows = max(1, (1024 * 1024) // max(per_row_bytes * world, 1))
+    if max_rows < B:
+        # More than one exchange would be needed, and the measured crossover is
+        # at ~2 exchanges: at B=12 the chunked fused path measured 0.75x of the
+        # two-collective path (0.764 vs 0.574 ms). So decline rather than
+        # regress - the caller falls back to the two-collective path.
+        return None
+        parts = []
+        for start in range(0, B, max_rows):
+            g = gather_blocks(packed[start : start + max_rows], group, ar=ar)
+            if g is None:
+                return None
+            parts.append(g)
+        gathered = torch.cat(parts, dim=1)
+    else:
+        gathered = gather_blocks(packed, group, ar=ar)
+    if gathered is None:
+        return None
+    # gathered is [world, B, H, D+4]
+    g_lse = gathered[..., D]
+    g_out = gathered[..., :D]
+
+    lse_max = g_lse.max(dim=0, keepdim=True).values
+    lse_max = torch.where(lse_max == -float("inf"), torch.zeros_like(lse_max),
+                           lse_max)
+    w = torch.exp(g_lse - lse_max)
+    denom = w.sum(dim=0, keepdim=True)
+    lse_final = torch.log(denom) + lse_max
+    combined = (g_out * w.unsqueeze(-1)).sum(dim=0) / denom.unsqueeze(-1)
+    return combined.to(out.dtype), lse_final.reshape(B, H)
 
 
 def maybe_reduce_scatter(t, dim: int, group) -> torch.Tensor:
