@@ -183,6 +183,13 @@ class _StepTimer:
         # one of three measurements, not a verdict by itself.
         self.span = _flag("VLLM_GFX906_STEP_TIMER_SPAN", "1") == "1"
         self.span_ms: list[float] = []
+        # Per-region DEVICE spans. The step-level span says "the device took N
+        # ms" but not "which part"; a host-side region timer cannot answer that
+        # because the host runs ahead of the device. These record a CUDA event
+        # pair per region so the device time can be attributed to the region
+        # that caused it.
+        self.region_span_ms: dict[str, list[float]] = {}
+        self.region_span_pending: list[tuple[str, object, object]] = []
         self.span_skips: dict[str, int] = {}
         self._pending: list = []
         self.span_error = ""
@@ -262,11 +269,66 @@ class _StepTimer:
             yield
             return
         start = time.perf_counter()
+        pair = self._region_span_begin()
         try:
             yield
         finally:
             self.sums[name] = self.sums.get(name, 0.0) + (time.perf_counter() - start)
             self.calls[name] = self.calls.get(name, 0) + 1
+            self._region_span_end(name, pair)
+
+    def _region_span_begin(self):
+        """CUDA event pair bracketing a region, for device-side attribution."""
+        if not self.span:
+            return None
+        try:
+            import torch
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            ev0 = torch.cuda.Event(enable_timing=True)
+            ev1 = torch.cuda.Event(enable_timing=True)
+            ev0.record()
+            return (ev0, ev1, torch)
+        except Exception:
+            return None
+
+    def _region_span_end(self, name: str, pair) -> None:
+        if pair is None:
+            return
+        ev0, ev1, torch = pair
+        try:
+            ev1.record()
+        except Exception:
+            return
+        self.region_span_pending.append((name, ev0, ev1))
+        self._region_span_harvest(blocking=False)
+
+    def _region_span_harvest(self, blocking: bool) -> None:
+        if not self.region_span_pending:
+            return
+        if blocking:
+            try:
+                import torch
+                torch.cuda.synchronize()
+            except Exception:
+                pass
+        still = []
+        for name, ev0, ev1 in self.region_span_pending:
+            try:
+                if blocking or ev1.query():
+                    self.region_span_ms.setdefault(name, []).append(
+                        ev0.elapsed_time(ev1)
+                    )
+                else:
+                    still.append((name, ev0, ev1))
+            except Exception:
+                self.region_span_skips = getattr(self, "region_span_skips", {})
+                self.region_span_skips["elapsed-failed"] = (
+                    self.region_span_skips.get("elapsed-failed", 0) + 1
+                )
+        self.region_span_pending = still
+        if len(self.region_span_pending) >= 512:
+            self.region_span_pending = self.region_span_pending[-256:]
 
     @contextmanager
     def step(self) -> Iterator[None]:
@@ -332,6 +394,14 @@ class _StepTimer:
         # `span` is the device-side bracket, median over the window. A run with no span
         # samples must say why instead of printing nothing: a blind instrument and a cheap
         # step look identical otherwise.
+        for name, vals in self.region_span_ms.items():
+            if not vals:
+                continue
+            vs = sorted(vals)
+            med = vs[len(vs) // 2]
+            parts.append(f"dev:{name}={med:.2f}")
+        self.region_span_ms = {}
+        self.region_span_pending = []
         span_txt = ""
         if self.span_ms:
             v = sorted(self.span_ms)

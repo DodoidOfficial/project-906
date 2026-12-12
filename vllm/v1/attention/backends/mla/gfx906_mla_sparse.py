@@ -19,6 +19,7 @@ import torch
 
 from vllm import envs
 from vllm import gfx906_ablate as _ablate
+from vllm import gfx906_step_timer
 from vllm.distributed import get_dcp_group
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
@@ -709,13 +710,14 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
             bt = attn_metadata.block_table.index_select(
                 0, attn_metadata.req_id_per_token[:B]
             )
-            o, lse = torch.ops._rocm_C.mla_sparse_paged_decode_gfx906(
-                q.contiguous(),
-                kv_c_and_k_pe_cache,
-                topk_indices.contiguous(),
-                bt.contiguous(),
-                float(self.scale),
-            )
+            with gfx906_step_timer.region("attn_sparse_decode"):
+                o, lse = torch.ops._rocm_C.mla_sparse_paged_decode_gfx906(
+                    q.contiguous(),
+                    kv_c_and_k_pe_cache,
+                    topk_indices.contiguous(),
+                    bt.contiguous(),
+                    float(self.scale),
+                )
             return o, lse if self.dcp_world_size > 1 else lse.to(q.dtype)
 
         kv_rows, block_stride_rows = flat_kv_row_view(
