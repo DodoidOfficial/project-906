@@ -447,7 +447,21 @@ def fused_lse_combine(
     denom = w.sum(dim=0, keepdim=True)
     lse_final = torch.log(denom) + lse_max
     combined = (g_out * w.unsqueeze(-1)).sum(dim=0) / denom.unsqueeze(-1)
-    return combined.to(out.dtype), lse_final.reshape(B, H)
+    # The two-collective path returns this rank's HEAD SLICE, not the whole
+    # [B, H, D]: the reduce-scatter splits the head dim across the DCP ranks.
+    # Returning the full tensor here would give the caller a different shape
+    # than the path it replaces - and, worse, would make the collective
+    # SEQUENCE differ between ranks (one collective here, two there), which
+    # deadlocks the decode step.
+    hpr = H // world
+    my_slice = slice(group.rank_in_group * hpr, (group.rank_in_group + 1) * hpr)
+    # `combined` is [B, 1, H, D] (the weight broadcast keeps a singleton axis);
+    # squeeze it before slicing the head dim.
+    combined = combined.reshape(B, H, D)
+    # The LSE is returned in FULL: the caller slices it exactly as it slices the
+    # two-collective path's LSE (cp_lse_ag_out_rs does the same). Returning it
+    # pre-sliced would double-slice.
+    return combined[:, my_slice].to(out.dtype), lse_final.reshape(B, H)
 
 
 def maybe_reduce_scatter(t, dim: int, group) -> torch.Tensor:
