@@ -411,7 +411,12 @@ class _StepTimer:
                 continue
             vs = sorted(vals)
             med = vs[len(vs) // 2]
-            parts.append(f"dev:{name}={med:.2f}")
+            n_calls = self.calls.get(name, 0)
+            # Per-call median AND the per-step total (median x calls/step).
+            # Without the call count the dev: numbers cannot be compared with
+            # the step's span, because a region called once per layer is
+            # multiplied by the layer count.
+            parts.append(f"dev:{name}={med:.2f}x{n_calls // max(window, 1)}")
         self.region_span_ms = {}
         self.region_span_pending = []
         span_txt = ""
