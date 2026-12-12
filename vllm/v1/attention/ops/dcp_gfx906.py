@@ -372,6 +372,20 @@ def fused_lse_combine(
     if world <= 1:
         return None
 
+    # NOT CAPTURE-SAFE YET. The custom all-reduce is only capture-safe for
+    # buffers it has registered itself; a fresh payload (which is what an
+    # all-gather builds) faults inside a graph capture with an illegal memory
+    # access. The decode combine runs INSIDE the captured model forward, so
+    # this path must decline while capture is in progress.
+    #
+    # Measured: ar_capture_test.py -> "graph capture: FAILED AcceleratorError:
+    # CUDA error: an illegal memory access was encountered".
+    #
+    # The shipped two-collective path is unaffected because its collectives run
+    # EAGERLY, outside the captured graph.
+    if torch.cuda.is_current_stream_capturing():
+        return None
+
     B, H, D = out.shape
     # pack [lse | out] into one fp32 payload: the LSE is fp32 and the
     # weighting is done in fp32; the output is cast back at the end.
