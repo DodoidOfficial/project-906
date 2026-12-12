@@ -752,11 +752,11 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
             os.environ.get("VLLM_GFX906_MLA_SPARSE_DECODE_HIP", "0") == "1"
             and self.kv_lora_rank == 512
             and (H in (4, 8) or (H >= 16 and H % 16 == 0))
-            and D == 576
+            and D in (512, 576)
             and q.dtype == torch.float16
             and kv_c_and_k_pe_cache.dtype == torch.float16
             and kv_c_and_k_pe_cache.dim() == 3
-            and kv_c_and_k_pe_cache.shape[2] == 576
+            and kv_c_and_k_pe_cache.shape[2] == D
             and not _ablate.on("attn_sparse_decode")
         ):
             bt = attn_metadata.block_table.index_select(

@@ -342,8 +342,9 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         csrc/rocm/moe_q_gemm_gfx906.cu (case 1 / output_topk==0). Default-safe:
         any uncertainty returns False so the zero is kept (correct, slower).
         """
+        g1v3 = os.environ.get("VLLM_GFX906_MOE_G1V3", "")[:1]
         if (
-            os.environ.get("VLLM_GFX906_MOE_G1V3", "")[:1] in ("1", "2")
+            (g1v3 in ("1", "2") or (g1v3 == "m" and M >= 2))
             and block_size_m == 1
             and K == 4096
             and N % 64 == 0

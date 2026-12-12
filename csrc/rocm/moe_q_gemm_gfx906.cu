@@ -1288,10 +1288,12 @@ void dispatch_moe_gemm_q4(
         const bool g1_v3_shape_ok =
             size_k == 4096 && size_n % 64 == 0 && groups > 0 &&
             (size_k / groups) % 32 == 0;
-        if (g1v3_env != nullptr &&
-            (g1v3_env[0] == '1' || g1v3_env[0] == '2') && g1_v3_shape_ok) {
+        const bool g1_v3_enabled = g1v3_env != nullptr &&
+            (g1v3_env[0] == '1' || g1v3_env[0] == '2' ||
+             (g1v3_env[0] == 'm' && size_m >= 2));
+        if (g1_v3_enabled && g1_v3_shape_ok) {
           moe_m1_dispatch_path.store(8);      // path 8: g1v2 NPT=1 (BN=64)
-          if (g1v3_env[0] == '1') {
+          if (g1v3_env[0] == '1' || g1v3_env[0] == 'm') {
             launch_moe_gemm_q4_v2<256, 1, 1024>(
                 a, c, b_q_weight, b_scales, b_qzeros, topk_weights,
                 sorted_token_ids, expert_ids, num_tokens_post_padded,

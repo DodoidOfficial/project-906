@@ -3852,7 +3852,7 @@ void paged_attention(
 
 namespace {
 
-template <int NUM_WAVES, int HEADS_PER_WAVE, int BLOCK_N = 8>
+template <int NUM_WAVES, int HEADS_PER_WAVE, int BLOCK_N = 8, bool HAS_ROPE = true>
 __global__ void __launch_bounds__(NUM_WAVES * 64)
 mla_sparse_paged_prefill_gfx906_kernel(
     const half* __restrict__ q_ptr,
@@ -4339,7 +4339,7 @@ std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_prefill_lse_gfx906(
 
 namespace {
 
-template <int NUM_WAVES, int HEADS_PER_WAVE, int BLOCK_N = 8>
+template <int NUM_WAVES, int HEADS_PER_WAVE, int BLOCK_N = 8, bool HAS_ROPE = true>
 __global__ void __launch_bounds__(NUM_WAVES * 64)
 mla_sparse_paged_decode_stage1_kernel(
     const half* __restrict__ q_ptr,
@@ -4390,15 +4390,20 @@ mla_sparse_paged_decode_stage1_kernel(
     const half* qh =
         q_ptr + (int64_t)b * stride_q_b + (int64_t)head * stride_q_h;
     q_nope[hi].u = *reinterpret_cast<const uint4*>(qh + tl * 8);
-    q_pe[hi] = (tl < 32) ? *reinterpret_cast<const half2*>(qh + 512 + tl * 2)
-                         : __float2half2_rn(0.0f);
+    if constexpr (HAS_ROPE) {
+      q_pe[hi] = (tl < 32) ? *reinterpret_cast<const half2*>(qh + 512 + tl * 2)
+                           : __float2half2_rn(0.0f);
+    } else {
+      q_pe[hi] = __float2half2_rn(0.0f);
+    }
     max_val[hi] = -INFINITY;
     norm[hi] = 0.0f;
     #pragma unroll
     for (int e = 0; e < 8; ++e) acc[hi][e] = 0.0f;
   }
 
-  __shared__ uint4 kv_lds[BLOCK_N][73];
+  constexpr int ROW_U4 = HAS_ROPE ? 72 : 64;
+  __shared__ uint4 kv_lds[BLOCK_N][ROW_U4 + 1];
   __shared__ const half* s_k_ptrs[BLOCK_N];
 
   const int BLOCK_THREADS = NUM_WAVES * 64;
@@ -4427,9 +4432,9 @@ mla_sparse_paged_decode_stage1_kernel(
     }
     __syncthreads();
 
-    for (int i = tid; i < BLOCK_N * 72; i += BLOCK_THREADS) {
-      const int n = i / 72;
-      const int u4 = i - n * 72;
+    for (int i = tid; i < BLOCK_N * ROW_U4; i += BLOCK_THREADS) {
+      const int n = i / ROW_U4;
+      const int u4 = i - n * ROW_U4;
       const half* ptr = s_k_ptrs[n];
       uint4 val = make_uint4(0, 0, 0, 0);
       if (ptr != nullptr) {
@@ -4451,9 +4456,12 @@ mla_sparse_paged_decode_stage1_kernel(
       }
       Vec8 k_nope;
       k_nope.u = kv_lds[n][tl];
-      const half2 k_pe =
-          (tl < 32) ? reinterpret_cast<const half2*>(&kv_lds[n][64])[tl]
-                    : __float2half2_rn(0.0f);
+      half2 k_pe = __float2half2_rn(0.0f);
+      if constexpr (HAS_ROPE) {
+        k_pe = (tl < 32)
+                   ? reinterpret_cast<const half2*>(&kv_lds[n][64])[tl]
+                   : __float2half2_rn(0.0f);
+      }
 
       #pragma unroll
       for (int hi = 0; hi < HEADS_PER_WAVE; ++hi) {
@@ -4462,7 +4470,9 @@ mla_sparse_paged_decode_stage1_kernel(
         for (int i = 0; i < 4; ++i) {
           dot = __ockl_fdot2(q_nope[hi].h[i], k_nope.h[i], dot, true);
         }
-        dot = __ockl_fdot2(q_pe[hi], k_pe, dot, true);
+        if constexpr (HAS_ROPE) {
+          dot = __ockl_fdot2(q_pe[hi], k_pe, dot, true);
+        }
         #pragma unroll
         for (int off = 32; off >= 1; off >>= 1) {
           dot += __shfl_xor(dot, off, 64);
@@ -4650,8 +4660,10 @@ std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_decode_gfx906(
   const int64_t head_dim = q.size(2);
   const int64_t topk = topk_indices.size(1);
 
-  TORCH_CHECK(head_dim == 576,
-              "mla_sparse_paged_decode_gfx906: expected head_dim == 576");
+  TORCH_CHECK(head_dim == 576 || head_dim == 512,
+              "mla_sparse_paged_decode_gfx906: expected head_dim == 576 or 512");
+  TORCH_CHECK(kv_c_cache.size(2) == head_dim,
+              "mla_sparse_paged_decode_gfx906: kv_c_cache dim 2 must match q head_dim");
   TORCH_CHECK(num_heads == 4 || num_heads == 8 ||
                   (num_heads >= 16 && num_heads % 16 == 0),
               "mla_sparse_paged_decode_gfx906: num_heads must be 4, 8, or a multiple of 16");
@@ -4689,35 +4701,44 @@ std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_decode_gfx906(
 
   const float scale_log2 = static_cast<float>(scale) * 1.4426950408889634f;
 
-  dim3 grid_s1((uint32_t)B, (uint32_t)num_splits, 1);
-  if (num_heads == 4) {
-    mla_sparse_paged_decode_stage1_kernel<4, 1, 8>
-        <<<grid_s1, dim3(256, 1, 1), 0, stream>>>(
-            q_ptr, kv_ptr, idx_ptr, bt_ptr, po_ptr, plse_ptr, q.stride(0),
-            q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
-            topk_indices.stride(0), block_table.stride(0),
-            (int32_t)kv_c_cache.size(0), (int32_t)topk,
-            (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1),
-            num_splits, (int32_t)num_heads, scale_log2);
-  } else if (num_heads == 8) {
-    mla_sparse_paged_decode_stage1_kernel<4, 2, 8>
-        <<<grid_s1, dim3(256, 1, 1), 0, stream>>>(
-            q_ptr, kv_ptr, idx_ptr, bt_ptr, po_ptr, plse_ptr, q.stride(0),
-            q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
-            topk_indices.stride(0), block_table.stride(0),
-            (int32_t)kv_c_cache.size(0), (int32_t)topk,
-            (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1),
-            num_splits, (int32_t)num_heads, scale_log2);
+  auto launch_stage1 = [&](auto has_rope_tag) {
+    constexpr bool HAS_ROPE = decltype(has_rope_tag)::value;
+    dim3 grid_s1((uint32_t)B, (uint32_t)num_splits, 1);
+    if (num_heads == 4) {
+      mla_sparse_paged_decode_stage1_kernel<4, 1, 8, HAS_ROPE>
+          <<<grid_s1, dim3(256, 1, 1), 0, stream>>>(
+              q_ptr, kv_ptr, idx_ptr, bt_ptr, po_ptr, plse_ptr, q.stride(0),
+              q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
+              topk_indices.stride(0), block_table.stride(0),
+              (int32_t)kv_c_cache.size(0), (int32_t)topk,
+              (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1),
+              num_splits, (int32_t)num_heads, scale_log2);
+    } else if (num_heads == 8) {
+      mla_sparse_paged_decode_stage1_kernel<4, 2, 8, HAS_ROPE>
+          <<<grid_s1, dim3(256, 1, 1), 0, stream>>>(
+              q_ptr, kv_ptr, idx_ptr, bt_ptr, po_ptr, plse_ptr, q.stride(0),
+              q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
+              topk_indices.stride(0), block_table.stride(0),
+              (int32_t)kv_c_cache.size(0), (int32_t)topk,
+              (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1),
+              num_splits, (int32_t)num_heads, scale_log2);
+    } else {
+      dim3 grid_s1_16((uint32_t)B, (uint32_t)num_splits, (uint32_t)(num_heads / 16));
+      mla_sparse_paged_decode_stage1_kernel<8, 2, 8, HAS_ROPE>
+          <<<grid_s1_16, dim3(512, 1, 1), 0, stream>>>(
+              q_ptr, kv_ptr, idx_ptr, bt_ptr, po_ptr, plse_ptr, q.stride(0),
+              q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
+              topk_indices.stride(0), block_table.stride(0),
+              (int32_t)kv_c_cache.size(0), (int32_t)topk,
+              (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1),
+              num_splits, (int32_t)num_heads, scale_log2);
+    }
+  };
+
+  if (head_dim == 576) {
+    launch_stage1(std::true_type{});
   } else {
-    dim3 grid_s1_16((uint32_t)B, (uint32_t)num_splits, (uint32_t)(num_heads / 16));
-    mla_sparse_paged_decode_stage1_kernel<8, 2, 8>
-        <<<grid_s1_16, dim3(512, 1, 1), 0, stream>>>(
-            q_ptr, kv_ptr, idx_ptr, bt_ptr, po_ptr, plse_ptr, q.stride(0),
-            q.stride(1), kv_c_cache.stride(0), kv_c_cache.stride(1),
-            topk_indices.stride(0), block_table.stride(0),
-            (int32_t)kv_c_cache.size(0), (int32_t)topk,
-            (int32_t)kv_c_cache.size(1), (int32_t)block_table.size(1),
-            num_splits, (int32_t)num_heads, scale_log2);
+    launch_stage1(std::false_type{});
   }
 
   dim3 grid_red((uint32_t)B, (uint32_t)num_heads, 1);
