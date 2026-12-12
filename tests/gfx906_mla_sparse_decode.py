@@ -104,6 +104,31 @@ def check_correctness():
             )
             if not ok:
                 failures += 1
+
+    # DCP=4 25%-density accuracy check (interleave=64, keeping (idx // 64) % 4 == 0)
+    scale = 1.0 / (512.0 ** 0.5)
+    for B in (1, 3):
+        q, kv_cache, topk_indices, block_table = make_inputs(
+            B, 16, 2176, 2051, D=512, page_size=128, extra_stride=64, empty_last=False, seed=200 + B
+        )
+        dcp_mask = (topk_indices >= 0) & (((topk_indices // 64) % 4) == 0)
+        topk_dcp = torch.where(dcp_mask, topk_indices, torch.full_like(topk_indices, -1))
+        out_hip, lse_hip = torch.ops._rocm_C.mla_sparse_paged_decode_gfx906(
+            q, kv_cache, topk_dcp, block_table, scale
+        )
+        out_ref, lse_ref = ref_dense_fp32(q, kv_cache, topk_dcp, block_table, scale)
+        out_hip_f = out_hip.float()
+        max_abs = (out_hip_f - out_ref).abs().max().item()
+        rel_l2 = (out_hip_f - out_ref).norm().item() / max(out_ref.norm().item(), 1e-6)
+        lse_diff = (lse_hip - lse_ref).abs().max().item()
+        ok = (max_abs < 5e-3) and (rel_l2 < 1e-3) and (lse_diff < 5e-3)
+        status = "PASS" if ok else "FAIL"
+        print(
+            f"[acc] D=512 DCP4-25% B={B} H=16 topk=2176: "
+            f"max_abs={max_abs:.6f} rel_L2={rel_l2:.6f} lse_diff={lse_diff:.6f} -> {status}"
+        )
+        if not ok:
+            failures += 1
     return failures
 
 
@@ -226,6 +251,82 @@ def check_hip_graph_and_bench():
         if times_hip[3] >= times_ref[3]:
             print(f"[bench] FAIL: HIP kernel did not beat baseline at D={D}, B=3, H=16")
             failures += 1
+
+    # DCP=4 25%-density benchmark at D=512 (matching production interleave=64)
+    scale = 1.0 / (512.0 ** 0.5)
+    times_dcp_hip = {}
+    times_dcp_ref = {}
+    for B in (1, 3):
+        q, kv_cache, topk_indices, block_table = make_inputs(
+            B, H, TOPK, VALID_K, D=512, page_size=128, extra_stride=0, empty_last=False, seed=300 + B
+        )
+        dcp_mask = (topk_indices >= 0) & (((topk_indices // 64) % 4) == 0)
+        topk_dcp = torch.where(dcp_mask, topk_indices, torch.full_like(topk_indices, -1))
+
+        g_hip = torch.cuda.CUDAGraph()
+        torch.ops._rocm_C.mla_sparse_paged_decode_gfx906(q, kv_cache, topk_dcp, block_table, scale)
+        with torch.cuda.graph(g_hip):
+            torch.ops._rocm_C.mla_sparse_paged_decode_gfx906(q, kv_cache, topk_dcp, block_table, scale)
+
+        page_size = kv_cache.shape[1]
+        flat_kv = kv_cache.view(-1, 512)
+        valid = topk_dcp >= 0
+        safe_idx = torch.where(valid, topk_dcp, 0)
+        phys_blk = torch.gather(block_table, 1, safe_idx // page_size)
+        physical_topk = torch.where(valid, phys_blk * page_size + (safe_idx % page_size), -1)
+        idx_long = physical_topk.long().clamp(0, flat_kv.shape[0] - 1)
+        max_kv_splits = sparse_attn_kv_splits(B * H, TOPK, _cu_count(0))
+        attn_logits = torch.empty((B, H, max_kv_splits, 513), dtype=torch.float32, device="cuda")
+        attn_lse = torch.zeros((B, H), dtype=q.dtype, device="cuda")
+        o_ref = torch.zeros((B, H, 512), dtype=q.dtype, device="cuda")
+        b_seq_len = valid.sum(dim=1).to(torch.int32)
+        req_to_tokens = torch.arange(B * TOPK, dtype=torch.int32, device="cuda").view(B, TOPK)
+
+        def run_dcp_baseline():
+            compact = flat_kv.index_select(0, idx_long.reshape(-1)).view(B * TOPK, 1, 512)
+            decode_attention_fwd(
+                q, compact, compact, o_ref, attn_lse, req_to_tokens, b_seq_len,
+                attn_logits, max_kv_splits, scale, 1, k_scale=None, v_scale=None, is_mla=True,
+            )
+
+        run_dcp_baseline()
+        g_ref = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g_ref):
+            run_dcp_baseline()
+
+        iters = 200
+        for _ in range(20):
+            g_hip.replay()
+            g_ref.replay()
+        torch.cuda.synchronize()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        for _ in range(iters):
+            g_hip.replay()
+        end.record()
+        torch.cuda.synchronize()
+        t_hip_us = start.elapsed_time(end) * 1000.0 / iters
+
+        start.record()
+        for _ in range(iters):
+            g_ref.replay()
+        end.record()
+        torch.cuda.synchronize()
+        t_ref_us = start.elapsed_time(end) * 1000.0 / iters
+        times_dcp_hip[B] = t_hip_us
+        times_dcp_ref[B] = t_ref_us
+        print(
+            f"[bench] D=512 DCP4-25% B={B} H={H} TOPK={TOPK}: "
+            f"baseline={t_ref_us:.1f} us, hip={t_hip_us:.1f} us, speedup={t_ref_us / t_hip_us:.2f}x"
+        )
+
+    cycle_dcp_ref_ms = (11 * times_dcp_ref[3] + 2 * times_dcp_ref[1]) / 1000.0
+    cycle_dcp_hip_ms = (11 * times_dcp_hip[3] + 2 * times_dcp_hip[1]) / 1000.0
+    print(
+        f"[cycle] D=512 DCP4-25% 11xM3 + 2xM1: baseline={cycle_dcp_ref_ms:.3f} ms, hip={cycle_dcp_hip_ms:.3f} ms, "
+        f"saved={cycle_dcp_ref_ms - cycle_dcp_hip_ms:.3f} ms/cycle"
+    )
     return failures
 
 

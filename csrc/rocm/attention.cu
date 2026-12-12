@@ -4405,42 +4405,52 @@ mla_sparse_paged_decode_stage1_kernel(
   constexpr int ROW_U4 = HAS_ROPE ? 72 : 64;
   __shared__ uint4 kv_lds[BLOCK_N][ROW_U4 + 1];
   __shared__ const half* s_k_ptrs[BLOCK_N];
+  __shared__ int32_t s_any_valid;
 
   const int BLOCK_THREADS = NUM_WAVES * 64;
 
   for (int32_t t0 = split_start; t0 < split_end; t0 += BLOCK_N) {
-    if (tid < BLOCK_N) {
-      const int32_t tok_idx = t0 + tid;
+    if (w == 0) {
       const half* ptr = nullptr;
-      if (tok_idx < split_end) {
-        const int32_t logical_tok =
-            topk_indices_ptr[(int64_t)b * stride_idx_b + tok_idx];
-        if (logical_tok >= 0) {
-          const int32_t page_id = logical_tok / page_size;
-          const int32_t page_off = logical_tok - page_id * page_size;
-          if (page_id >= 0 && page_id < page_table_width) {
-            const int32_t phys_block =
-                block_table_ptr[(int64_t)b * stride_bt_b + page_id];
-            if (phys_block >= 0 && phys_block < num_cache_blocks) {
-              ptr = kv_cache_ptr + (int64_t)phys_block * stride_kv_block +
-                    (int64_t)page_off * stride_kv_token;
+      if (tl < BLOCK_N) {
+        const int32_t tok_idx = t0 + tl;
+        if (tok_idx < split_end) {
+          const int32_t logical_tok =
+              topk_indices_ptr[(int64_t)b * stride_idx_b + tok_idx];
+          if (logical_tok >= 0) {
+            const int32_t page_id = logical_tok / page_size;
+            const int32_t page_off = logical_tok - page_id * page_size;
+            if (page_id >= 0 && page_id < page_table_width) {
+              const int32_t phys_block =
+                  block_table_ptr[(int64_t)b * stride_bt_b + page_id];
+              if (phys_block >= 0 && phys_block < num_cache_blocks) {
+                ptr = kv_cache_ptr + (int64_t)phys_block * stride_kv_block +
+                      (int64_t)page_off * stride_kv_token;
+              }
             }
           }
         }
+        s_k_ptrs[tl] = ptr;
       }
-      s_k_ptrs[tid] = ptr;
+      const uint64_t valid_mask = __ballot(ptr != nullptr);
+      if (tl == 0) {
+        s_any_valid = (valid_mask != 0ULL) ? 1 : 0;
+      }
     }
     __syncthreads();
+
+    if (!s_any_valid) {
+      __syncthreads();
+      continue;
+    }
 
     for (int i = tid; i < BLOCK_N * ROW_U4; i += BLOCK_THREADS) {
       const int n = i / ROW_U4;
       const int u4 = i - n * ROW_U4;
       const half* ptr = s_k_ptrs[n];
-      uint4 val = make_uint4(0, 0, 0, 0);
       if (ptr != nullptr) {
-        val = *reinterpret_cast<const uint4*>(ptr + u4 * 8);
+        kv_lds[n][u4] = *reinterpret_cast<const uint4*>(ptr + u4 * 8);
       }
-      kv_lds[n][u4] = val;
     }
     __syncthreads();
 
