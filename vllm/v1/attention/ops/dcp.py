@@ -1593,7 +1593,9 @@ class MLADCPManager:
         return self._gather_query
 
     def _gather_query(self, query: torch.Tensor) -> torch.Tensor:
-        query = self.group.all_gather(query, dim=1)
+        # Hot path: once per attention layer per decode step. RCCL costs ~285 us
+        # per collective on this box regardless of payload.
+        query = dcp_gfx906.maybe_all_gather(query, 1, self.group)
         if self.padded_num_heads is not None:
             query = reserve_query_head_storage(query, self.padded_num_heads)
         return query

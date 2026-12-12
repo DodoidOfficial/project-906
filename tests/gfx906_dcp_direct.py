@@ -127,23 +127,49 @@ def worker(rank: int, results):
 
     for B in (3, 12):
         cases = {
-            # name: (tensor, dim, kind, tolerance)
-            "lse_allgather": (torch.randn(B, H, device=dev), 0, "gather", 0.0),
+            # name: (tensor, dim, kind)
+            # "gather" -> all_gather along dim; "rs" -> reduce_scatter along dim;
+            # "ar" -> all_reduce (the decode combine).
+            "lse_allgather": (torch.randn(B, H, device=dev), 0, "gather"),
             "out_reduce_scatter": (
                 torch.randn(B, H, D, device=dev, dtype=torch.float16),
                 1,
                 "rs",
-                0.0,
             ),
             "topk_allgather": (
                 torch.randn(B, TOPK, 2, device=dev),
                 1,
                 "gather",
-                0.0,
+            ),
+            # the DECODE query gather: [B, H_local, D] gathered along the head dim
+            "query_allgather": (
+                torch.randn(B, H // WORLD, 576, device=dev, dtype=torch.float16),
+                1,
+                "gather",
+            ),
+            # The DECODE combine. With q_replicate the query is REPLICATED
+            # across DCP ranks, so each rank computes the FULL head set and the
+            # combine is a plain all-reduce of [B, H, D] (no head scatter). With
+            # q_scatter each rank owns H/world heads, so the combine is an
+            # all-reduce of [B, H/world, D] and the result is head-scattered.
+            # q_replicate is what GLM selects (models/config.py), so that is the
+            # case measured here; the scattered case is measured on the local
+            # head count so the payload matches production either way.
+            "out_all_reduce": (
+                torch.randn(B, H // WORLD, D, device=dev, dtype=torch.float16),
+                1,
+                "ar",
             ),
         }
-        for name, (t, dim, kind, tol) in cases.items():
-            ref = grp.reduce_scatter(t, dim) if kind == "rs" else grp.all_gather(t, dim)
+        for name, (t, dim, kind) in cases.items():
+            tol = 0.0
+            if kind == "rs":
+                ref = grp.reduce_scatter(t, dim)
+            elif kind == "ar":
+                ref = t.clone()
+                dist.all_reduce(ref, group=None)  # in-place, same shape
+            else:
+                ref = grp.all_gather(t, dim)
             ref = ref.clone()
             torch.cuda.synchronize()
             dist.barrier()
@@ -151,6 +177,8 @@ def worker(rank: int, results):
             fast = (
                 dcp_gfx906.reduce_scatter(t, dim, grp, ar=ar)
                 if kind == "rs"
+                else dcp_gfx906.all_reduce(t, grp, ar=ar)
+                if kind == "ar"
                 else dcp_gfx906.all_gather(t, dim, grp, ar=ar)
             )
             if fast is None:
@@ -168,7 +196,7 @@ def worker(rank: int, results):
                 f"{name}: fast path returned {tuple(fast.shape)}, "
                 f"RCCL returns {tuple(ref.shape)}"
             )
-            if kind == "rs":
+            if kind in ("rs", "ar"):
                 # the reference is a sum; both must agree to fp16 rounding of the
                 # same mathematical value, so compare in fp32 with a scale-aware tol
                 diff = (fast.float() - ref.float()).abs().max().item()
@@ -188,6 +216,8 @@ def worker(rank: int, results):
                 lambda: (
                     dcp_gfx906.reduce_scatter(t, dim, grp, ar=ar)
                     if kind == "rs"
+                    else dcp_gfx906.all_reduce(t, grp, ar=ar)
+                    if kind == "ar"
                     else dcp_gfx906.all_gather(t, dim, grp, ar=ar)
                 )
             )

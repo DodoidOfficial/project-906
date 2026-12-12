@@ -71,7 +71,7 @@ logger = init_logger(__name__)
 # ---------------------------------------------------------------------------
 
 _AR_CACHE: dict[tuple, object | None] = {}
-_STATS = {"fast_ar": 0, "fast_rs": 0, "fallback": 0}
+_STATS = {"fast_ar": 0, "fast_rs": 0, "fast_allreduce": 0, "fallback": 0}
 _LOG_REGISTERED = False
 
 
@@ -92,9 +92,10 @@ def _register_stats_log() -> None:
         try:
             logger.info(
                 "gfx906 DCP direct census: fast_all_gather=%d fast_reduce_scatter=%d "
-                "fallback=%d",
+                "fast_all_reduce=%d fallback=%d",
                 _STATS["fast_ar"],
                 _STATS["fast_rs"],
+                _STATS["fast_allreduce"],
                 _STATS["fallback"],
             )
         except Exception:  # pragma: no cover - logging must never break exit
@@ -231,6 +232,43 @@ def maybe_all_gather(t, dim: int, group) -> torch.Tensor:
             return got
         _STATS["fallback"] += 1
     return group.all_gather(t, dim)
+
+
+def maybe_all_reduce(t, group, ar=None) -> torch.Tensor:
+    """``group.all_reduce(t)``, via the custom all-reduce when possible.
+
+    This is the DECODE combine: every DCP rank needs the full sum, so unlike
+    the reduce-scatter case there is no slicing to do and the custom kernel's
+    result is used directly. ``group.all_reduce`` returns a new tensor; the
+    custom path does too.
+    """
+    if enabled():
+        _register_stats_log()
+        if ar is None:
+            ar = _group_all_reduce(group)
+        if ar is not None:
+            src = t if t.is_contiguous() else t.contiguous()
+            if _usable(ar, src):
+                _STATS["fast_allreduce"] += 1
+                return ar.all_reduce(src)
+        _STATS["fallback"] += 1
+    return group.all_reduce(t)
+
+
+def all_reduce(t, group, ar=None) -> torch.Tensor | None:
+    """Exact equivalent of ``group.all_reduce(t)`` (which is in-place upstream).
+
+    The custom all-reduce is out-of-place, so this returns a new tensor with the
+    same values. Returns None when the fast path cannot be used.
+    """
+    if ar is None:
+        ar = _group_all_reduce(group)
+    if ar is None:
+        return None
+    src = t if t.is_contiguous() else t.contiguous()
+    if not _usable(ar, src):
+        return None
+    return ar.all_reduce(src)
 
 
 def maybe_reduce_scatter(t, dim: int, group) -> torch.Tensor:
