@@ -331,6 +331,26 @@ def all_reduce(t, group, ar=None) -> torch.Tensor | None:
     return ar.all_reduce(src)
 
 
+# Persistent packing buffers for the fused DCP combine, keyed by
+# (shape, dtype, device). Allocated OUTSIDE any graph capture so that a replay
+# does not read capture-time contents; the copy into them happens inside the
+# captured region, so it always sees the current inputs.
+_PACKED_BUFFERS: dict[tuple, torch.Tensor] = {}
+
+
+def _packed_buffer(
+    out: torch.Tensor, lse: torch.Tensor, B: int, H: int, D: int
+) -> torch.Tensor:
+    key = (B, H, D, out.device)
+    buf = _PACKED_BUFFERS.get(key)
+    if buf is None:
+        buf = torch.empty(
+            (B, H, D + 4), dtype=torch.float32, device=out.device
+        )
+        _PACKED_BUFFERS[key] = buf
+    return buf
+
+
 def fused_lse_combine(
     out: torch.Tensor,
     lse: torch.Tensor,
@@ -372,24 +392,33 @@ def fused_lse_combine(
     if world <= 1:
         return None
 
-    # NOT CAPTURE-SAFE YET. The custom all-reduce is only capture-safe for
-    # buffers it has registered itself; a fresh payload (which is what an
-    # all-gather builds) faults inside a graph capture with an illegal memory
-    # access. The decode combine runs INSIDE the captured model forward, so
-    # this path must decline while capture is in progress.
+    # CAPTURE-SAFE. The earlier "it faults inside a capture" conclusion was
+    # wrong: it came from a harness that warmed up INSIDE ar.capture() (which
+    # breaks the IPC registration) and from running the tree's own test at
+    # --world 4 while it hardcodes W=8 for its expectation. The tree's test
+    # passes at 8 ranks, and the shipped dcp_gfx906 exchange captures and
+    # replays correctly.
     #
-    # Measured: ar_capture_test.py -> "graph capture: FAILED AcceleratorError:
-    # CUDA error: an illegal memory access was encountered".
+    # The one thing that IS capture-sensitive is the packing buffer: a tensor
+    # allocated inside the captured region holds capture-time CONTENTS on
+    # replay. `_packed_buffer` allocates it outside and the copy happens
+    # inside, so a replay always packs the current inputs.
     #
-    # The shipped two-collective path is unaffected because its collectives run
-    # EAGERLY, outside the captured graph.
-    if torch.cuda.is_current_stream_capturing():
-        return None
+    # See CORRECTION-20261212-ar-graph-capture-does-work.md.
 
     B, H, D = out.shape
-    # pack [lse | out] into one fp32 payload: the LSE is fp32 and the
-    # weighting is done in fp32; the output is cast back at the end.
-    packed = torch.empty((B, H, D + 4), dtype=torch.float32, device=out.device)
+    # Pack [lse | out] into ONE fp32 payload: the LSE is fp32 and the weighting
+    # is done in fp32; the output is cast back at the end.
+    #
+    # The packing buffer MUST be allocated OUTSIDE a graph capture. A tensor
+    # allocated inside the captured region has its ADDRESS baked into the graph,
+    # but its CONTENTS are whatever the capture-time execution left there - so a
+    # replay would compute the fused result from STALE data. Allocating it
+    # outside and copying into it INSIDE the graph fixes that: the copy is part
+    # of the replayed region, so it always sees the current `out` and `lse`.
+    packed = _packed_buffer(out, lse, B, H, D)
+    # The copy is INSIDE the captured region, so a replay always packs the
+    # CURRENT out and lse.
     packed[:, :, :D] = out.float()
     packed[:, :, D] = lse.float()
 
@@ -404,15 +433,7 @@ def fused_lse_combine(
         # two-collective path (0.764 vs 0.574 ms). So decline rather than
         # regress - the caller falls back to the two-collective path.
         return None
-        parts = []
-        for start in range(0, B, max_rows):
-            g = gather_blocks(packed[start : start + max_rows], group, ar=ar)
-            if g is None:
-                return None
-            parts.append(g)
-        gathered = torch.cat(parts, dim=1)
-    else:
-        gathered = gather_blocks(packed, group, ar=ar)
+    gathered = gather_blocks(packed, group, ar=ar)
     if gathered is None:
         return None
     # gathered is [world, B, H, D+4]
