@@ -331,6 +331,28 @@ class DraftModelSpeculator(BaseSpeculator):
                 if not attn_group.supports_draft_decode_metadata_update
             }
         )
+        # WHICH group refuses matters: the fused-draft path is enabled only if
+        # EVERY group can refresh its metadata in place, so naming the refuser
+        # is what tells us the scope of the DCP work.
+        try:
+            from vllm import gfx906_step_timer as _gst
+            _gst.TIMER.counts["dcp_groups_total"] = sum(
+                len(g) for g in self.attn_groups
+            )
+            _gst.TIMER.counts["dcp_groups_unsupported"] = sum(
+                1
+                for attn_groups in self.attn_groups
+                for attn_group in attn_groups
+                if not attn_group.supports_draft_decode_metadata_update
+            )
+            _gst.TIMER.counts["dcp_unsupported_names"] = "|".join(
+                f"{g.backend.get_name()}"
+                for attn_groups in self.attn_groups
+                for g in attn_groups
+                if not g.supports_draft_decode_metadata_update
+            )
+        except Exception:
+            pass
         self.supports_decode_metadata_update = not unsupported_backends
         if unsupported_backends:
             logger.info_once(

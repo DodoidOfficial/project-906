@@ -190,6 +190,8 @@ class _StepTimer:
         # that caused it.
         self.region_span_ms: dict[str, list[float]] = {}
         self.region_span_pending: list[tuple[str, object, object]] = []
+        # Event counters (which path ran, how often).
+        self.counts: dict[str, int] = {}
         self.span_skips: dict[str, int] = {}
         self._pending: list = []
         self.span_error = ""
@@ -359,6 +361,16 @@ class _StepTimer:
             self.last_report_step = self.steps
             self.last_report_wall = now
 
+    def count(self, name: str, n: int = 1) -> None:
+        """Count an event occurrence (e.g. which draft path ran).
+
+        Used to answer questions a timer cannot: which code path the engine
+        actually took, and how often.
+        """
+        if not self.enabled:
+            return
+        self.counts[name] = self.counts.get(name, 0) + n
+
     def report(self, final: bool = False) -> None:
         if not self.enabled or self.steps == 0:
             return
@@ -415,6 +427,11 @@ class _StepTimer:
                 f"{k}={v}" for k, v in sorted(self.span_skips.items())) + ")"
         if self.span_error:
             span_txt += f" span-disabled({self.span_error})"
+        counts_txt = ""
+        if self.counts:
+            counts_txt = " counts=" + ",".join(
+                f"{k}:{v}" for k, v in sorted(self.counts.items())
+            )
         logger.info(
             "gfx906 steptimer: steps=%d window=%d wall=%.2f ms/step"
             + span_txt + " mode=%s%s  %s",
@@ -425,6 +442,8 @@ class _StepTimer:
             " final=1" if final else "",
             " ".join(parts),
         )
+        if counts_txt:
+            logger.info("gfx906 steptimer counters:%s", counts_txt)
         # The window restarts so a long run keeps reporting recent behaviour.
         self.sums.clear()
         self.calls.clear()
@@ -464,6 +483,11 @@ def enabled() -> bool:
 def region(name: str):
     """Time a named region. No-op unless ``VLLM_GFX906_STEP_TIMER=1``."""
     return TIMER.region(name)
+
+
+def count(name: str, n: int = 1) -> None:
+    """Count an event occurrence. No-op unless ``VLLM_GFX906_STEP_TIMER=1``."""
+    TIMER.count(name, n)
 
 
 def step():

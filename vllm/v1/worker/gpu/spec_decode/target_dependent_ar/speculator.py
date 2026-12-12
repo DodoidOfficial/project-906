@@ -571,6 +571,11 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
                         self.block_tables.input_block_tables[group.kv_cache_group_id]
                     )
             assert self.decode_cudagraph_manager is not None
+            try:
+                from vllm import gfx906_step_timer as _gst
+                _gst.count("draft_replay_fullgraph")
+            except Exception:
+                pass
             self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
 
@@ -614,6 +619,7 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
     ) -> None:
+        gfx906_step_timer.count("draft_path_fused")
         with gfx906_step_timer.region("mtp_drafts"):
             self._generate_fused_drafts_inner(
                 num_reqs,
@@ -663,6 +669,28 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             )
 
     def _generate_draft(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode,
+        num_speculative_steps: int,
+    ) -> None:
+        gfx906_step_timer.count("draft_path_unfused")
+        with gfx906_step_timer.region("mtp_draft_unfused"):
+            self._generate_draft_inner(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+                num_speculative_steps,
+            )
+
+    def _generate_draft_inner(
         self,
         num_reqs: int,
         num_tokens_padded: int,
