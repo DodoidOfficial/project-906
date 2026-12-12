@@ -19,6 +19,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm import gfx906_step_timer
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
@@ -590,14 +591,16 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
 
-            attn_output = self.self_attn(
-                hidden_states=hidden_states,
-                positions=positions,
-            )
+            with gfx906_step_timer.region("layer_attn"):
+                attn_output = self.self_attn(
+                    hidden_states=hidden_states,
+                    positions=positions,
+                )
             hidden_states, residual = self.post_attention_layernorm(
                 attn_output, residual=residual
             )
-            hidden_states = self.mlp(hidden_states)
+            with gfx906_step_timer.region("layer_moe"):
+                hidden_states = self.mlp(hidden_states)
             if self.is_mtp_layer:
                 # Return the unsummed pair: the MTP caller feeds it straight
                 # into shared_head's fused_add_rms_norm (one kernel instead of

@@ -630,6 +630,16 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
         attn_metadata: SparseMLACommonMetadata,
         layer: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        with gfx906_step_timer.region("attn_forward_mqa"):
+            return self._forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
+
+    def _forward_mqa(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: SparseMLACommonMetadata,
+        layer: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if isinstance(q, tuple):
             q = torch.cat(q, dim=-1)  # [B, H, kv_lora_rank + qk_rope_head_dim]
         B, H, D = q.shape

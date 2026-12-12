@@ -1794,7 +1794,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampler_output = None
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
-            sampler_output = self.sampler(logits, input_batch)
+            with gfx906_step_timer.region("sampler"):
+                sampler_output = self.sampler(logits, input_batch)
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
@@ -2198,7 +2199,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    with gfx906_step_timer.region("model_forward"):
+                        model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
 
@@ -2404,6 +2406,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # gfx906 mark 2/3: drafter starts.
             gfx906_step_split.mark("draft_start")
             with use_workspace_lane(self._draft_workspace_lane):
+              with gfx906_step_timer.region("mtp_propose"):
                 draft_tokens = self.speculator.propose(
                     input_batch,
                     attn_metadata,
