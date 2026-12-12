@@ -378,6 +378,28 @@ def _time_sparse_prefill_shape(call, q, logical_indices, head_dim):
     return out
 
 
+@triton.jit
+def _filter_dcp_logical_indices_kernel(
+    in_ptr,
+    out_ptr,
+    N,
+    dcp_rank,
+    dcp_world_size,
+    cp_interleave,
+    BLOCK_SIZE: tl.constexpr,
+):
+    offs = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < N
+    idx = tl.load(in_ptr + offs, mask=mask, other=-1)
+    valid = idx >= 0
+    safe = tl.where(valid, idx, 0)
+    chunk = safe // cp_interleave
+    is_local = valid & ((chunk % dcp_world_size) == dcp_rank)
+    local_idx = (chunk // dcp_world_size) * cp_interleave + (safe % cp_interleave)
+    out = tl.where(is_local, local_idx, -1).to(in_ptr.dtype.element_ty)
+    tl.store(out_ptr + offs, out, mask=mask)
+
+
 def _filter_dcp_logical_indices(
     indices: torch.Tensor,
     dcp_rank: int,
@@ -385,6 +407,26 @@ def _filter_dcp_logical_indices(
     cp_interleave: int,
 ) -> torch.Tensor:
     """Filter global logical indices to this DCP rank's local shard."""
+    import os
+
+    if indices.is_cuda and os.environ.get("VLLM_GFX906_DCP_TRITON_FILTER", "1") != "0":
+        src = indices if indices.is_contiguous() else indices.contiguous()
+        out = torch.empty_like(src)
+        n = src.numel()
+        if n > 0:
+            block_size = 512
+            grid = (triton.cdiv(n, block_size),)
+            _filter_dcp_logical_indices_kernel[grid](
+                src,
+                out,
+                n,
+                dcp_rank,
+                dcp_world_size,
+                cp_interleave,
+                BLOCK_SIZE=block_size,
+            )
+        return out
+
     valid = indices >= 0
     safe = indices.clamp(min=0)
     chunk = safe // cp_interleave
