@@ -1000,6 +1000,28 @@ def dcp_a2a_lse_reduce(
         query_start_loc=query_start_loc,
     )
 
+    # The a2a is one RCCL call per attention layer, and RCCL costs ~285 us per
+    # collective on this box regardless of payload. On gfx906 the custom
+    # all-reduce is 5-7x cheaper, and the a2a can be reproduced EXACTLY by an
+    # all-gather plus a local slice:
+    #
+    #   send_buffer[dst] holds my head chunk `dst`, addressed to peer `dst`.
+    #   The a2a gives rank r, from each peer src, that peer's head chunk r.
+    #   An all-gather of send_buffer gives rank r every peer's send_buffer, so
+    #   the chunk addressed to r is g[src][r] - a free local slice.
+    #
+    # The packing kernel is reused unchanged, so the empty-shard mask (which
+    # zeroes the LSE of rows whose local shard is empty) is preserved exactly.
+    # The values are verified numerically by dcp_a2a_semantics.py, which
+    # compares the a2a receive buffer against the gathered-and-sliced one.
+    if dcp_gfx906.enabled():
+        gathered = dcp_gfx906.gather_blocks(send_buffer, cp_group)
+        if gathered is not None:
+            recv_buffer = gathered[:, cp_group.rank_in_group].contiguous()
+            return _dcp_a2a_unpack_combine(
+                recv_buffer, D, lse_pack_dim, return_lse, is_lse_base_on_e
+            )
+
     work = dist.all_to_all_single(
         recv_buffer.view(-1),
         send_buffer.view(-1),

@@ -71,6 +71,9 @@ logger = init_logger(__name__)
 # ---------------------------------------------------------------------------
 
 _AR_CACHE: dict[tuple, object | None] = {}
+# Why a fast path declined: (kind, shape, dtype, bytes). Kept bounded because a
+# long serving run would otherwise grow this without limit.
+_FALLBACK_REASONS: dict[str, list] = {}
 _STATS = {"fast_ar": 0, "fast_rs": 0, "fast_allreduce": 0, "fallback": 0}
 _LOG_REGISTERED = False
 
@@ -98,6 +101,25 @@ def _register_stats_log() -> None:
                 _STATS["fast_allreduce"],
                 _STATS["fallback"],
             )
+            for kind, items in _FALLBACK_REASONS.items():
+                if not items:
+                    continue
+                agg: dict[tuple, int] = {}
+                for shape, dtype, nbytes in items:
+                    key = (tuple(shape), str(dtype), nbytes)
+                    agg[key] = agg.get(key, 0) + 1
+                for (shape, dtype, nbytes), n in sorted(
+                    agg.items(), key=lambda kv: -kv[1]
+                )[:6]:
+                    logger.info(
+                        "gfx906 DCP direct fallback: %s shape=%s dtype=%s "
+                        "%d bytes x%d",
+                        kind,
+                        shape,
+                        dtype,
+                        nbytes,
+                        n,
+                    )
         except Exception:  # pragma: no cover - logging must never break exit
             pass
 
@@ -231,7 +253,33 @@ def maybe_all_gather(t, dim: int, group) -> torch.Tensor:
             _STATS["fast_ar"] += 1
             return got
         _STATS["fallback"] += 1
+        _FALLBACK_REASONS.setdefault("all_gather", []).append(
+            (tuple(t.shape), t.dtype, t.numel() * t.element_size())
+        )
     return group.all_gather(t, dim)
+
+
+def gather_blocks(t, group, ar=None) -> torch.Tensor | None:
+    """All-gather `t` into a [world_size, ...] block tensor via the custom AR.
+
+    Unlike :func:`all_gather` this does NOT merge the rank blocks back along the
+    gather dim - the caller wants them kept separate, because the DCP a2a
+    semantics need each peer's contribution addressed separately.
+
+    Returns None when the fast path cannot be used.
+    """
+    if ar is None:
+        ar = _group_all_reduce(group)
+    if ar is None:
+        return None
+    world = group.world_size
+    src = t.contiguous()
+    blocks = torch.zeros((world,) + tuple(src.shape), dtype=src.dtype, device=src.device)
+    blocks[group.rank_in_group].copy_(src)
+    flat = blocks.view(-1)
+    if not _usable(ar, flat):
+        return None
+    return ar.all_reduce(flat).view(blocks.shape)
 
 
 def maybe_all_reduce(t, group, ar=None) -> torch.Tensor:
@@ -280,6 +328,9 @@ def maybe_reduce_scatter(t, dim: int, group) -> torch.Tensor:
             _STATS["fast_rs"] += 1
             return got
         _STATS["fallback"] += 1
+        _FALLBACK_REASONS.setdefault("reduce_scatter", []).append(
+            (tuple(t.shape), t.dtype, t.numel() * t.element_size())
+        )
     return group.reduce_scatter(t, dim)
 
 

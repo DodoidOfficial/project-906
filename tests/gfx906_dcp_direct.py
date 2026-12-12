@@ -266,15 +266,66 @@ def worker(rank: int, results):
                     flush=True,
                 )
 
+    # ---- phase 3: the DECODE a2a end-to-end ----
+    # GLM selects dcp_comm_backend="a2a", so the decode combine is
+    # dcp_a2a_lse_reduce: one all_to_all_single per attention layer. The
+    # replacement exchanges the PACKED send buffer with a custom-AR all-gather
+    # and slices the head chunk addressed to this rank. This compares the two
+    # end to end through the real functions, including the LSE weighting.
+    if rank == 0:
+        print("\ndecode a2a end-to-end (packed buffer, real functions):", flush=True)
+    from vllm.v1.attention.ops import dcp as dcp_mod
+
+    class CPG:
+        """Minimal GroupCoordinator surface for dcp_a2a_lse_reduce."""
+        def __init__(self, r, w, dev):
+            self.rank_in_group = r
+            self.world_size = w
+            self.device = dev
+            self.ranks = list(range(w))
+            self.device_group = None
+
+    for B in (3, 12):
+        cpg = CPG(rank, WORLD, dev)
+        out = torch.randn(B, H, D, device=dev, dtype=torch.float16)
+        lse = torch.randn(B, H, device=dev, dtype=torch.float32)
+
+        # reference: force the RCCL path
+        import vllm.v1.attention.ops.dcp_gfx906 as dg
+        was = dg.enabled
+        dg.enabled = lambda: False
+        try:
+            ref = dcp_mod.dcp_a2a_lse_reduce(out, lse, cpg, return_lse=True)
+        finally:
+            dg.enabled = was
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        dg.enabled = lambda: True
+        try:
+            got = dcp_mod.dcp_a2a_lse_reduce(out, lse, cpg, return_lse=True)
+        finally:
+            dg.enabled = was
+        torch.cuda.synchronize()
+
+        same_o = torch.allclose(got[0].float(), ref[0].float(), atol=2e-2, rtol=2e-2)
+        same_l = torch.allclose(got[1].float(), ref[1].float(), atol=2e-2, rtol=2e-2)
+        if rank == 0:
+            print(f"  B={B:<3} out.shape={tuple(got[0].shape)} "
+                  f"out_match={same_o} lse_match={same_l} "
+                  f"max|diff_o|={(got[0].float()-ref[0].float()).abs().max().item():.3e}",
+                  flush=True)
+        rows[f"B{B}:a2a_end_to_end"] = {
+            "fits": True,
+            "exact": bool(same_o and same_l),
+        }
+
     if rank == 0:
         results["rows"] = rows
-        total_fast = sum(
-            v["fast_ms"] for k, v in rows.items() if k.startswith("B3:") and v["fits"]
-        )
-        total_rccl = sum(
-            v["rccl_ms"] for k, v in rows.items() if k.startswith("B3:") and v["fits"]
-        )
-        n_fit = sum(1 for k, v in rows.items() if k.startswith("B3:") and v["fits"])
+        timed = [v for k, v in rows.items() if k.startswith("B3:") and "fast_ms" in v]
+        total_fast = sum(v["fast_ms"] for v in timed)
+        total_rccl = sum(v["rccl_ms"] for v in timed)
+        n_fit = len(timed)
         print(
             f"\nB=3 per-call sum over the {n_fit} path(s) that fit: "
             f"fast={total_fast:.3f} ms vs rccl={total_rccl:.3f} ms "
