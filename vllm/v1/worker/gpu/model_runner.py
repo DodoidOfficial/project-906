@@ -335,6 +335,14 @@ def _gc_maybe_collect() -> None:
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        # FALSIFICATION PROBE: drain the device before the attn_metadata timer
+        # so the region measures its own host work rather than a blocking wait
+        # on the previous chunk's GPU work. Enabled by env so it costs nothing
+        # when off.
+        import os as _os
+        self._gfx906_sync_before_metadata = (
+            _os.environ.get("VLLM_GFX906_SYNC_BEFORE_METADATA", "0") == "1"
+        )
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
@@ -2069,6 +2077,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
+            # DIAGNOSTIC ONLY, and OFF by default: draining the device before
+            # the timer makes the region measure its own host work instead of a
+            # blocking wait on the previous chunk's GPU work.
+            #
+            # This matters because a host-side region timer measures the host's
+            # WAITING: with a prefill chunk in flight, the `.item()` calls in the
+            # DCP metadata build (local_cu_seq_lens[-1].item()) block the host
+            # for the whole of the previous chunk's GPU work, and the region
+            # then bills that GPU compute to itself. Measured: attn_metadata
+            # reads 1248 ms per prefill step without the drain and 4.18 ms with
+            # it, with the device span and the TTFT unchanged.
+            #
+            # A sync in the step path is a real cost, so this is never enabled
+            # in production; it exists so a measurement can tell work from
+            # waiting.
+            if self._gfx906_sync_before_metadata:
+                if not torch.cuda.is_current_stream_capturing():
+                    torch.cuda.synchronize()
             with gfx906_step_timer.region("attn_metadata"):
                 attn_metadata = self.model_state.prepare_attn(
                     input_batch,
