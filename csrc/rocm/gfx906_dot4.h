@@ -58,21 +58,24 @@ __device__ __forceinline__ int32_t gfx906_dot4_i8(
 // The weight word here is already the int8 operand (i.e. (q - zero) packed
 // into four int8 lanes); the activation word is the int8 activation.
 __device__ __forceinline__ void gfx906_dot4_i8_ilp4(
-    int32_t wa, int32_t wb, int32_t& acc0, int32_t& acc1,
-    int32_t& acc2, int32_t& acc3) {
+    int32_t wa0, int32_t wb0, int32_t wa1, int32_t wb1,
+    int32_t wa2, int32_t wb2, int32_t wa3, int32_t wb3,
+    int32_t& acc0, int32_t& acc1, int32_t& acc2, int32_t& acc3) {
+  // FOUR DIFFERENT data pairs, FOUR accumulators. That is what ILP means: the
+  // four dots are independent, so they can issue concurrently.
+  //
+  // (An earlier version of this helper issued four dots on the SAME (a, b)
+  // pair, which computes the same product FOUR TIMES - a 4x wrong value and 4x
+  // the instructions. The bench caught it: got -5280, expected -1320.)
   int32_t r0, r1, r2, r3;
   asm volatile("v_dot4_i32_i8 %0, %1, %2, %3"
-               : "=v"(r0)
-               : "v"(wa), "v"(wb), "v"(0));
+               : "=v"(r0) : "v"(wa0), "v"(wb0), "v"(0));
   asm volatile("v_dot4_i32_i8 %0, %1, %2, %3"
-               : "=v"(r1)
-               : "v"(wa), "v"(wb), "v"(0));
+               : "=v"(r1) : "v"(wa1), "v"(wb1), "v"(0));
   asm volatile("v_dot4_i32_i8 %0, %1, %2, %3"
-               : "=v"(r2)
-               : "v"(wa), "v"(wb), "v"(0));
+               : "=v"(r2) : "v"(wa2), "v"(wb2), "v"(0));
   asm volatile("v_dot4_i32_i8 %0, %1, %2, %3"
-               : "=v"(r3)
-               : "v"(wa), "v"(wb), "v"(0));
+               : "=v"(r3) : "v"(wa3), "v"(wb3), "v"(0));
   acc0 += r0;
   acc1 += r1;
   acc2 += r2;
