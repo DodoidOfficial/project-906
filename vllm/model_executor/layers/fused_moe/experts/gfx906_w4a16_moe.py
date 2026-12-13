@@ -22,6 +22,7 @@ import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
 from vllm import envs
 from vllm import gfx906_ablate as _ablate
+from vllm import gfx906_step_timer
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEActivationFormat,
     FusedMoEExpertsModular,
@@ -602,7 +603,8 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         )
         if not self._gemm1_v2_direct_store(M, N, K, block_size_m):
             w1_out.zero_()
-        ops.moe_gptq_gemm_gfx906(
+        with gfx906_step_timer.region("moe_gemm1"):
+          ops.moe_gptq_gemm_gfx906(
             hidden_states,
             w1_out,
             w1,
@@ -640,7 +642,8 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             or self._gemm2_v3_direct_store(M, N, K, block_size_m, activation)
         ):
             output.zero_()
-        ops.moe_gptq_gemm_gfx906(
+        with gfx906_step_timer.region("moe_gemm2"):
+          ops.moe_gptq_gemm_gfx906(
             act_out,
             output,
             w2,

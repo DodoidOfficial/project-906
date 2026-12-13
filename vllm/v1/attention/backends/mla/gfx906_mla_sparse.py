@@ -621,25 +621,27 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
                     self.dcp_world_size,
                     attn_metadata.cp_kv_cache_interleave_size,
                 )
-                sdpa_o, lse = mla_sparse_paged_prefill(
-                    ql_nope,
-                    kv_c_and_k_pe_cache[..., :D],
-                    local_indices,
-                    attn_metadata.block_table,
-                    req_ids,
-                    return_lse=True,
-                )
+                with gfx906_step_timer.region("attn_sparse_prefill"):
+                    sdpa_o, lse = mla_sparse_paged_prefill(
+                        ql_nope,
+                        kv_c_and_k_pe_cache[..., :D],
+                        local_indices,
+                        attn_metadata.block_table,
+                        req_ids,
+                        return_lse=True,
+                    )
                 sdpa_o = cp_lse_ag_out_rs(
                     sdpa_o, lse, get_dcp_group(), is_lse_base_on_e=True
                 )
             else:
-                sdpa_o = mla_sparse_paged_prefill(
-                    ql_nope,
-                    kv_c_and_k_pe_cache[..., :D],
-                    logical_indices,
-                    attn_metadata.block_table,
-                    req_ids,
-                )  # [Sq, N, D]
+                with gfx906_step_timer.region("attn_sparse_prefill"):
+                    sdpa_o = mla_sparse_paged_prefill(
+                        ql_nope,
+                        kv_c_and_k_pe_cache[..., :D],
+                        logical_indices,
+                        attn_metadata.block_table,
+                        req_ids,
+                    )  # [Sq, N, D]
             attn_out = torch.bmm(
                 sdpa_o.transpose(0, 1), W_UV.permute(1, 0, 2)
             ).transpose(0, 1)

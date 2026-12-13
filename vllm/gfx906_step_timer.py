@@ -374,6 +374,15 @@ class _StepTimer:
     def report(self, final: bool = False) -> None:
         if not self.enabled or self.steps == 0:
             return
+        # Harvest the per-region device events BEFORE reporting them. Without
+        # this, a region that fires once (and then stops) never gets its device
+        # time read - the non-blocking harvest during the run only picks up
+        # regions whose events have completed by the next step - and the
+        # region's DEVICE time lands in the "unaccounted" bucket instead.
+        #
+        # This syncs once per REPORT WINDOW (every N steps, or every T seconds),
+        # not per step, so it costs one pipeline bubble per window.
+        self._region_span_harvest(blocking=True)
         window = self.steps - self.last_report_step
         if window <= 0:
             return
