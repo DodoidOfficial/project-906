@@ -130,3 +130,33 @@ __device__ __forceinline__ void gfx906_unpack4_to_i8(
   w_hi = gfx906_pack4_i8(lane(qw, zw, 16), lane(qw, zw, 20), lane(qw, zw, 24),
                          lane(qw, zw, 28));
 }
+
+// ---------------------------------------------------------------------------
+// v_dot8_i32_i4: int4 x int4.
+//
+// Verified on an MI50: same-lane, signed. nibbles [5,6,7,-8,1,2,3,4] x ones
+// gives 20, i.e. the sum of the signed nibbles.
+//
+// dot8 consumes EIGHT int4 lanes, which is TWO int32 words: the low word holds
+// nibbles 0..3 (k+0..k+3) and the high word nibbles 4..7 (k+4..k+7).
+__device__ __forceinline__ int32_t gfx906_dot8_i4(int32_t a, int32_t b,
+                                                  int32_t acc) {
+  int32_t r;
+  asm volatile("v_dot8_i32_i4 %0, %1, %2, %3"
+               : "=v"(r) : "v"(a), "v"(b), "v"(0));
+  return r + acc;
+}
+
+// FOUR independent dot8 accumulators (the ILP requirement).
+__device__ __forceinline__ void gfx906_dot8_i4_ilp4(
+    int32_t wa0, int32_t wb0, int32_t wa1, int32_t wb1,
+    int32_t wa2, int32_t wb2, int32_t wa3, int32_t wb3,
+    int32_t& acc0, int32_t& acc1, int32_t& acc2, int32_t& acc3) {
+  // FOUR DIFFERENT data pairs, four accumulators (see the dot4 note).
+  int32_t r0, r1, r2, r3;
+  asm volatile("v_dot8_i32_i4 %0, %1, %2, %3" : "=v"(r0) : "v"(wa0), "v"(wb0), "v"(0));
+  asm volatile("v_dot8_i32_i4 %0, %1, %2, %3" : "=v"(r1) : "v"(wa1), "v"(wb1), "v"(0));
+  asm volatile("v_dot8_i32_i4 %0, %1, %2, %3" : "=v"(r2) : "v"(wa2), "v"(wb2), "v"(0));
+  asm volatile("v_dot8_i32_i4 %0, %1, %2, %3" : "=v"(r3) : "v"(wa3), "v"(wb3), "v"(0));
+  acc0 += r0; acc1 += r1; acc2 += r2; acc3 += r3;
+}
