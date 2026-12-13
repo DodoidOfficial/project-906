@@ -25,7 +25,20 @@
 
 #pragma once
 
+// The gfx906 dot4 primitives need HIP's device attributes. __forceinline__ is
+// a torch/all.h macro in the .cu files, so define the HIP equivalents here and
+// keep the header self-contained: it is also compiled standalone by
+// tests/gfx906_dot4_primitives.py, which does not put torch on the include path.
+#include <hip/hip_runtime.h>
+
 #include <cstdint>
+
+#if !defined(__forceinline__)
+#define __forceinline__ inline __attribute__((always_inline))
+#endif
+#if !defined(__device__)
+#define __device__ __attribute__((device))
+#endif
 
 // One dot4: r += sum_i a[i]*b[i] over the four int8 lanes of a and b.
 // The 4th operand (src0) is an addend.
@@ -64,4 +77,56 @@ __device__ __forceinline__ void gfx906_dot4_i8_ilp4(
   acc1 += r1;
   acc2 += r2;
   acc3 += r3;
+}
+
+// ---------------------------------------------------------------------------
+// Converting the checkpoint's packed int4 weights into int8 dot operands.
+//
+// The checkpoint stores int4b8: each int32 holds EIGHT 4-bit values, nibble i
+// at bits 4i..4i+3, little-endian within the word (i.e. nibble i is K-element
+// w*8 + i). The dequantised value is `q * scale - zero * scale`, so the int8
+// operand for the dot is `(q - zero)`, which lies in -15..15 and therefore fits
+// int8 EXACTLY - the int8 path reproduces the fp16 dequant bitwise.
+//
+// The result is two int32 words per 8 weights:
+//     word_lo = lanes for k+0..k+3
+//     word_hi = lanes for k+4..k+7
+// and the nibble order inside each word is the same as the source word, so the
+// activation word must be built in the SAME order (see gfx906_pack4_i8).
+//
+// The zero point is stored in the same packed layout (`b_qzeros`), so the
+// subtraction is a nibble-wise subtract of two packed words.
+// Pack four int8 values into one int32 (little-endian lanes).
+__device__ __forceinline__ int32_t gfx906_pack4_i8(int32_t v0, int32_t v1,
+                                                     int32_t v2, int32_t v3) {
+  return (v0 & 0xFF) | ((v1 & 0xFF) << 8) | ((v2 & 0xFF) << 16) |
+         ((v3 & 0xFF) << 24);
+}
+
+__device__ __forceinline__ void gfx906_unpack4_to_i8(
+    uint32_t qw, uint32_t zw, int32_t& w_lo, int32_t& w_hi) {
+  // A packed int32 holds EIGHT 4-bit weights:
+  //     bits  0-3  weight 0      bits 16-19 weight 4
+  //     bits  4-7  weight 1      bits 20-23 weight 5
+  //     bits  8-11 weight 2      bits 24-27 weight 6
+  //     bits 12-15 weight 3      bits 28-31 weight 7
+  // and the ZERO point is stored in the same packed layout.
+  //
+  // dot4 consumes FOUR int8 lanes per word, so the eight weights split into
+  // two words:
+  //     word_lo lanes = weights 0,1,2,3
+  //     word_hi lanes = weights 4,5,6,7
+  //
+  // Each nibble must be extracted individually: nibbles 0 and 1 share byte 0
+  // (low nibble, high nibble), so a byte is NOT one 4-bit field. The value is
+  // (q - zero), which is -15..15 and fits int8 exactly.
+  auto lane = [](uint32_t q, uint32_t z, int shift) -> int32_t {
+    int qn = (int)((q >> shift) & 0xF);
+    int zn = (int)((z >> shift) & 0xF);
+    return (int32_t)(qn - zn);
+  };
+  w_lo = gfx906_pack4_i8(lane(qw, zw, 0), lane(qw, zw, 4), lane(qw, zw, 8),
+                         lane(qw, zw, 12));
+  w_hi = gfx906_pack4_i8(lane(qw, zw, 16), lane(qw, zw, 20), lane(qw, zw, 24),
+                         lane(qw, zw, 28));
 }
