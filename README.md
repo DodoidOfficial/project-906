@@ -1,6 +1,6 @@
-# vLLM for gfx906
+# Project 906
 
-This repository is a gfx906-focused fork of vLLM, developed on top of
+Project 906 is a gfx906-focused fork of vLLM, developed on top of
 [KIntegrated/vllm-gfx906-mobydick](https://github.com/KIntegrated/vllm-gfx906-mobydick),
 which in turn builds on the original gfx906 port
 [ai-infos/vllm-gfx906-mobydick](https://github.com/ai-infos/vllm-gfx906-mobydick)
