@@ -6,7 +6,7 @@ shape (rows=2048, heads=16 per rank under TP4), because the offline bench's
 old shape (rows=1152, heads=64) is not a shape the model runs.
 
 Run:
-    source ~/vllm-native-env.sh
+    source tools/gfx906_debian/env.sh
     .venv/bin/python benchmarks/kernels/gfx906/bench_sparse_prefill_v2.py
 """
 from __future__ import annotations

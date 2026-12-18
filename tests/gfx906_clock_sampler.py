@@ -18,8 +18,7 @@ import importlib.util
 import json
 from pathlib import Path
 
-_CANDS = [Path("/home/user/vllm-gfx906-mobydick/tools/gfx906_fence/clock_sampler.py"),
-          Path("/home/user/vllm-native/clock_sampler.py")]
+_CANDS = [Path(__file__).resolve().parent.parent / "tools" / "gfx906_fence" / "clock_sampler.py"]
 _path = next((p for p in _CANDS if p.exists()), None)
 if _path is None:
     pytest_skip = True

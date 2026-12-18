@@ -8,7 +8,7 @@ in-span residue is left for the "billed kernels are slower in situ" hypothesis.
 Two measured inputs, both offline, no boot:
 
   1. COUNTS per kernel name, per layer-pass, from a capture probe run on a ONE-layer model of a chosen layer
-     class (`~/vllm-native/run_class_probe.sh kda_moe`). One layer, so the count per graph IS the count per
+     class (`tools/gfx906_fence/run_class_probe.sh kda_moe`). One layer, so the count per graph IS the count per
      layer: the divisor comes from mHC pairs (2 per layer) and is cross-checked by the KDA and MoE markers.
      A mixed multi-layer graph cannot do this -- a captured graph's node list is not in execution order (all
      8 `_mix_sink` nodes precede all 3 KDA nodes in the real-hidden 4-layer graph), so it cannot be cut into
@@ -21,12 +21,13 @@ Kernels that a §5 row already prices (gemm, attention, mhc, moe, kda, all-reduc
 priced twice.
 
 Usage:
-  python tools/gfx906_fence/unbilled_bill.py --trace-dir ~/vllm-native/capture_probe/cls_kda_moe/traces \
-      --config ~/vllm-native/capture_probe/cls_kda_moe/tiny/config.json --layers-target 45
+  python tools/gfx906_fence/unbilled_bill.py --trace-dir capture_probe/cls_kda_moe/traces \
+      --config capture_probe/cls_kda_moe/tiny/config.json --layers-target 45
 """
 from __future__ import annotations
 
 import argparse
+import os
 import collections
 import importlib.util
 import re
@@ -92,8 +93,8 @@ def bench_prices(py: str) -> tuple[dict[str, float], float]:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--trace-dir", default=str(Path.home() / "vllm-native/capture_probe/cls_kda_moe/traces"))
-    ap.add_argument("--config", default=str(Path.home() / "vllm-native/capture_probe/cls_kda_moe/tiny/config.json"))
+    ap.add_argument("--trace-dir", default=str(Path(os.environ.get("GFX906_PROBE_DIR", str(Path.cwd() / "capture_probe"))) / "cls_kda_moe" / "traces"))
+    ap.add_argument("--config", default=str(Path(os.environ.get("GFX906_PROBE_DIR", str(Path.cwd() / "capture_probe"))) / "cls_kda_moe" / "tiny" / "config.json"))
     ap.add_argument("--phase", default="target_capture",
                     help="which capture phase to read the layer from (target_capture or spec_decode)")
     ap.add_argument("--layers-target", type=int, default=45, help="layers in the served target model")
@@ -151,7 +152,7 @@ def main() -> int:
               f"({skipped_multi} graph(s) of that phase were skipped as multi-layer or unattributable).")
         print("  A mixed multi-layer graph cannot be averaged into a per-layer rate: a captured graph's node "
               f"list is not in execution order, so per-CLASS counts need a one-layer model of that class "
-              f"(~/vllm-native/run_class_probe.sh kda_moe). No bench run was spent to find this out.")
+              f"(tools/gfx906_fence/run_class_probe.sh kda_moe). No bench run was spent to find this out.")
         return 2
 
     def collect(trace_dir: str, cfg_path: str, expect: int = 1):

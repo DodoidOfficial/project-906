@@ -17,7 +17,7 @@ import tempfile
 import time
 from pathlib import Path
 
-WAITER = Path("/home/user/vllm-gfx906-mobydick/docs/gfx906/_wait_for.py")
+WAITER = Path(__file__).resolve().parents[2] / "docs" / "gfx906" / "_wait_for.py"
 ok = fail = 0
 
 

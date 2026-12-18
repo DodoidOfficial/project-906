@@ -13,9 +13,11 @@
 #
 # Offline: one GPU, no boot, no window, seconds.
 set -uo pipefail
-SO=${SO:-/home/user/build/libgfx906_hip_trace.so}
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+SO=${SO:-$HERE/libgfx906_hip_trace.so}
 WORK=${WORK:-$HOME/probe_seg}
-PYB=/home/user/vllm-gfx906-mobydick/.venv/bin/python
+PYB="$REPO/.venv/bin/python"
 [ -e "$SO" ] || { echo "FAIL: $SO missing -- run build_hip_trace.sh"; exit 1; }
 mkdir -p "$WORK" && cd "$WORK" || exit 1     # never /tmp: a stray /tmp/torch.py shadows torch
 
@@ -52,7 +54,7 @@ PY
 
 TRACE="$WORK/seg_trace.txt"
 rm -f "$TRACE"
-source ~/vllm-native-env.sh >/dev/null 2>&1
+[ -f "$REPO/tools/gfx906_debian/env.sh" ] && source "$REPO/tools/gfx906_debian/env.sh" >/dev/null 2>&1
 LD_PRELOAD="$SO${LD_PRELOAD:+:$LD_PRELOAD}" GFX906_HIP_TRACE_FILE="$TRACE" \
   GFX906_HIP_TRACE_GRAPHS=1 GFX906_HIP_TRACE_SEG=1 GFX906_HIP_TRACE_SEG_EVERY=8 \
   GFX906_HIP_TRACE_SEG_MIN=16 GFX906_HIP_TRACE_EVERYSEC=0 \

@@ -33,7 +33,7 @@ import re
 import struct
 import sys
 
-CKPT = "/llm/vllm/GLM-5.3-Flash-W4A16-MTP"
+CKPT = os.environ.get("GFX906_MODEL", "/llm/vllm/GLM-5.3-Flash-W4A16-MTP")
 GIB = 2**30
 
 # Measured indexer score-GEMM cost per (layer, token) on this box, 2026-11-23:

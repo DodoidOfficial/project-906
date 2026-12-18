@@ -35,12 +35,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT_MODEL = "/llm/vllm/GLM-5.3-Flash-W4A16-MTP"
+DEFAULT_MODEL = os.environ.get("GFX906_MODEL", "/llm/vllm/GLM-5.3-Flash-W4A16-MTP")
 
 # (label, file, regex for a site that issues one collective per forward, per-layer or per-model)
 SITES = [

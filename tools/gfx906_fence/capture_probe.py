@@ -11,7 +11,7 @@ point it passed anyway, and pays for a measurement we do not want.
 
 So: reach capture, write the inventory, die. No serving, no benchmark, no timings -- and
 therefore no requirement for a quiet box. A window exists to produce *timings*, which is why it
-must stop llama-server on port 8000 and be supervised. This produces a node list from dummy
+may have to stop other GPU services. This produces a node list from dummy
 weights, where the tensor CONTENTS are irrelevant because a CUDA graph is captured from shapes.
 It runs beside a live session.
 
@@ -20,7 +20,7 @@ What it does not fake
 * Real weights are 177.7 GiB, i.e. 22.2 GiB of the 32 GiB cards, and llama-server already holds
   ~25 GiB per card. So the full 45-layer model cannot be allocated beside it, dummy or not --
   allocation is allocation. This probe therefore runs the tiny-config model produced by
-  ~/vllm-native/_glm53_tiny_model.py: identical architecture (mHC, KDA, MLA, indexer, MoE, MTP),
+  tools/gfx906_fence/glm53_tiny_model.py: identical architecture (mHC, KDA, MLA, indexer, MoE, MTP),
   4 layers instead of 45, 8 experts instead of 288, `index_topk` 64 instead of 2048. It keeps the
   real W4A16 quantization config (`--quant`) so the captured GEMMs are the serving GEMMs. The
   result is a PER-LAYER bill of materials plus the once-per-step pieces; it is NOT a whole-step
@@ -58,14 +58,15 @@ import sys
 import time
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent.parent
-NATIVE = Path("/home/user/vllm-native")
-TINY_GEN = NATIVE / "_glm53_tiny_model.py"
-REAL_MODEL = "/llm/vllm/GLM-5.3-Flash-W4A16-MTP"
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent.parent
+TINY_GEN = HERE / "glm53_tiny_model.py"
+REAL_MODEL = os.environ.get("GFX906_MODEL", "/llm/vllm/GLM-5.3-Flash-W4A16-MTP")
 VLLM = REPO / ".venv/bin/vllm"
 PY = REPO / ".venv/bin/python"
-HIP_TRACE_SO = Path("/home/user/build/libgfx906_hip_trace.so")
+HIP_TRACE_SO = Path(os.environ.get("GFX906_HIP_TRACE_SO", str(HERE / "libgfx906_hip_trace.so")))
 HEALTH = "http://127.0.0.1:8000/health"
+ENV_SCRIPT = REPO / "tools" / "gfx906_debian" / "env.sh"
 
 # The serving environment, as promoted. These choose which kernels get captured, so a probe that
 # omitted them would inventory a different model than the one we serve.
@@ -151,17 +152,6 @@ def refuse(reason: str) -> int:
 
 def preflight(args) -> int | None:
     """Safety gates, all of them cheap and all of them about the box hazard."""
-    pid = NATIVE / "window.pid"
-    if pid.exists():
-        try:
-            w = int(pid.read_text().strip())
-            os.kill(w, 0)
-            return refuse(f"a supervised window is running (pid {w} from window.pid). This probe "
-                          "takes all 8 GPUs for its capture phase; do not overlap it with a "
-                          "timing window -- the window's numbers would be garbage and its "
-                          "anchor would look wedged.")
-        except (ValueError, ProcessLookupError, PermissionError):
-            pass                      # stale pid file: not a running window
     if not HIP_TRACE_SO.exists():
         return refuse(f"{HIP_TRACE_SO} missing -- run tools/gfx906_fence/build_hip_trace.sh. "
                       "Without the shim there is no inventory, only a boot.")
@@ -541,7 +531,7 @@ def main() -> int:
     ap.add_argument("--min-free-gib", type=float, default=2.0)
     ap.add_argument("--min-nodes", type=int, default=8,
                     help="a captured decode graph must hold at least this many kernel nodes")
-    ap.add_argument("--out", default=str(NATIVE / "capture_probe"))
+    ap.add_argument("--out", default=os.environ.get("GFX906_PROBE_DIR", str(Path.cwd() / "capture_probe")))
     ap.add_argument("--index-topk", type=int, default=None,
                     help="DSA sparse-attention fan-out (real checkpoint: 2048)")
     ap.add_argument("--quant", action="store_true", default=True,
@@ -593,7 +583,7 @@ def main() -> int:
         # so samples arrive without serving a single request.
         env["VLLM_GFX906_REGION_TIMER"] = "1"
         env["VLLM_GFX906_REGION_EVERY"] = str(args.region_every)
-    # APPEND. ~/vllm-native-env.sh preloads the NCCL shim that libtorch_hip resolves
+    # APPEND. The environment script preloads the NCCL shim that libtorch_hip resolves
     # ncclCommResume from; replacing LD_PRELOAD makes torch fail to import and the run looks
     # like a broken probe instead of a broken command line.
     env["LD_PRELOAD"] = " ".join(dict.fromkeys(
@@ -614,7 +604,8 @@ def main() -> int:
     log = open(out / "probe_server.log", "w")
     # The env script must be SOURCED (it sets LD_LIBRARY_PATH for rccl-gfx906 and LD_PRELOAD);
     # run through bash -lc so the child inherits exactly the serving environment.
-    shell = "source ~/vllm-native-env.sh >/dev/null 2>&1; " + " ".join(
+    env_src = f"source {shlex.quote(str(ENV_SCRIPT))} >/dev/null 2>&1; " if ENV_SCRIPT.exists() else ""
+    shell = env_src + " ".join(
         [shlex.quote(str(VLLM))] + [shlex.quote(a) for a in argv])
     t0 = time.time()
     proc = subprocess.Popen(["bash", "-lc", shell], stdout=log, stderr=subprocess.STDOUT,

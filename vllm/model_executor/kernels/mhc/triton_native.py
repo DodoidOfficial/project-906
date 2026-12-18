@@ -59,7 +59,7 @@ _SINKHORN_ITERS = 20  # hc_sinkhorn_iters from the checkpoint; passed in per cal
 
 def _flag() -> bool:
     # Default ON since 2026-11-24, because a GO is an instruction rather than a note:
-    # promote_verdict.py adjudicated window 20261123-0048 as GO for this kernel
+    # Promoting this kernel requires a served A/B gate for the current topology.
     # (decode 15.34 -> 19.96 t/s = +30.1%, anchors 3.6% apart, 3/3 whole reps on all
     # three arms, acceptance comparable to 1.3%, zero freezes; independently, the
     # device-synced step went 154.8 -> 117.8 ms on 20261123-0048's timer).

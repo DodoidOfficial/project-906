@@ -1,10 +1,10 @@
 # ATT (thread-trace) collector for gfx906 — working, with content gate
 
 Status: **works on this MI60/MI50 (gfx906) box.** `att_gate.sh` prints decoded wave records with
-nonzero device durations, in both eager and CUDA-graph modes, while llama-server on :8000 stays 200.
+nonzero device durations, in both eager and CUDA-graph modes.
 
 ```
-$ cd /home/user/vllm-native/rocprof_gate && ./att_gate.sh eager 0   # or: ./att_gate.sh graph 0
+$ tools/gfx906_fence/att/att_gate.sh eager 0   # or: att_gate.sh graph 0
 ...
 [att] TOTALS: 1792 wave record(s), 1792 with nonzero duration, longest=1609908 gfx-clock units
 [gate] wave/kernel records printed: 400 ; with nonzero duration: 400
@@ -12,18 +12,17 @@ $ cd /home/user/vllm-native/rocprof_gate && ./att_gate.sh eager 0   # or: ./att_
 [gate] GATE PASS: 400 record(s) with nonzero device duration   (exit 0)
 ```
 
-Verified deterministic: eager x2 and graph x2 in a row all `GATE PASS`, workload exit 0,
-llama-server health 200 before **and** after.
+Verified deterministic: eager x2 and graph x2 in a row all `GATE PASS`, workload exit 0.
 
 ## Files
 
 | path | role |
 |---|---|
-| `/home/user/vllm-native/rocprof_gate/att_gate.sh` | content gate. Passes **only** on a `RECORD ... dur>0` row. Health-checks llama-server before/after, aborts if it stops being 200. |
-| `/home/user/vllm-native/rocprof_gate/att_work.py` | bounded toy workload (8× matmul+relu+sum on one GPU, `eager` or `graph`). |
-| `/home/user/local/att/att_collector.cpp` / `.so` | the collector (LD_PRELOAD shim, C API: `att_init/att_begin/att_end`). Gate rebuilds it if the source is newer. |
-| `/home/user/local/att/step0_version.c` + `step0_out.txt` | Step 0 version/reconciliation evidence (see below). |
-| `/home/user/local/att/rtd-build/lib/librocprof-trace-decoder.so` | decoder built from `/home/user/local/rocm-systems-sparse/projects/rocprof-trace-decoder` (0.2.3, `DISABLE_COMGR=ON`). |
+| `tools/gfx906_fence/att/att_gate.sh` | content gate. Passes **only** on a `RECORD ... dur>0` row. |
+| `tools/gfx906_fence/att/att_work.py` | bounded toy workload (8× matmul+relu+sum on one GPU, `eager` or `graph`). |
+| `tools/gfx906_fence/att/att_collector.cpp` / `.so` | the collector (LD_PRELOAD shim, C API: `att_init/att_begin/att_end`). Gate rebuilds it if the source is newer. |
+| `tools/gfx906_fence/att/step0_version.c` | Step 0 version/reconciliation evidence (see below). |
+| `librocprof-trace-decoder.so` | decoder built from `ROCm/rocm-systems`' rocprof-trace-decoder (0.2.3, `DISABLE_COMGR=ON`); set `ROCPROF_TRACE_DECODER_SRC` / `ROCPROF_TRACE_DECODER_LIB` or place it under `$ATT_DIR/rtd-build/lib`. |
 
 Run: `./att_gate.sh [eager|graph] [queue_index]`, knobs `SE_MASK`, `TARGET_CU`, `ATT_BUFFER_MB`,
 `ATT_MAX_RECORDS` (records printed per SE; all are still counted).
@@ -32,7 +31,7 @@ Run: `./att_gate.sh [eager|graph] [queue_index]`, knobs `SE_MASK`, `TARGET_CU`, 
 
 * producer aqlprofile `1.0.0`, header `AQLPROFILE_VERSION_STRING 1.0.0`, `hsa_ven_amd_aqlprofile_version_major/minor 2.0`;
 * producer writes gfx9 software header `legacy_version=0x11`, `gfx9_version2=4`
-  (`/home/user/local/aqlprofile-src/src/core/threadtrace.cpp:77-84,157-160`);
+  (`aqlprofile` source `src/core/threadtrace.cpp:77-84,157-160`);
 * decoder accepts `legacy_version ∈ {0x0,0x11}` and `gfx9_version2 ∈ [4,6]`
   (`.../rocprof-trace-decoder/source/trace_parser.cpp:161-162,204-206`,
   `include/rocprof_trace_decoder/trace_decoder_instrument.h:43-57`);
@@ -46,7 +45,7 @@ Run: `./att_gate.sh [eager|graph] [queue_index]`, knobs `SE_MASK`, `TARGET_CU`, 
 2. **Queue submission recipe**: copy all but the first dword, release-store the header last, advance
    with `hsa_queue_add_write_index_relaxed`, then ring `queue->doorbell_signal` with
    `hsa_signal_store_screlease`. `hsa_queue_store_write_index_release` alone leaves the packet
-   unconsumed. (`/home/user/local/aqlprofile-src/test/integration/agent.cpp:192-212`.)
+   unconsumed. (`aqlprofile` source `test/integration/agent.cpp:192-212`.)
 3. **The PM4 trace packet does not deliver its completion signal here.** The collector proves the CP
    consumed it with an in-order *alive-probe* barrier behind it (`queue-alive=1`).
 4. **The header's DCU must equal the CU field the tokens carry — and that is not 0.** With
@@ -67,7 +66,7 @@ Run: `./att_gate.sh [eager|graph] [queue_index]`, knobs `SE_MASK`, `TARGET_CU`, 
    occupancy is also flushed *after* the wave record, so waves must be buffered and resolved after
    the stream is parsed.
 9. `LD_PRELOAD` must **append** — torch needs `/usr/local/lib/libgfx906-nccl-shim.so`
-   (supplied by sourcing `/home/user/vllm-native-env.sh` first).
+   (supplied by sourcing `tools/gfx906_debian/env.sh` first).
 
 ## Evidence produced
 

@@ -3,10 +3,13 @@
 # This is the axis the sparse-attention split-K tuning turns on, so it is the one config axis that can add or
 # remove graph nodes in the 11 MLA layers. Usage: run_topk_probe.sh <class-spec> <index-topk>
 set -uo pipefail
-REPO=/home/user/vllm-gfx906-mobydick
-NATIVE=/home/user/vllm-native
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+GEN=$HERE/glm53_tiny_model.py
 PY=$REPO/.venv/bin/python
-source ~/vllm-native-env.sh
+MODEL=${GFX906_MODEL:-/llm/vllm/GLM-5.3-Flash-W4A16-MTP}
+PROBE_ROOT=${GFX906_PROBE_DIR:-$PWD/capture_probe}
+source "$REPO/tools/gfx906_debian/env.sh"
 SPEC=${1:-kda_moe}; TOPK=${2:-2048}
 NAME=$(echo "$SPEC" | tr '+' '_')
 IFS='+' read -r -a CLS <<< "$SPEC"
@@ -19,9 +22,9 @@ for c in "${CLS[@]}"; do
     *) echo "unknown class $c"; exit 2 ;;
   esac
 done
-OUT=$NATIVE/capture_probe/tk${TOPK}_$NAME
+OUT=$PROBE_ROOT/tk${TOPK}_$NAME
 rm -rf "$OUT"; mkdir -p "$OUT/tiny"
-$PY $NATIVE/_glm53_tiny_model.py "$OUT/tiny" --real /llm/vllm/GLM-5.3-Flash-W4A16-MTP --real-mla-dims \
+$PY "$GEN" "$OUT/tiny" --real "$MODEL" --real-mla-dims \
    --quant --mtp --layers ${#CLS[@]} --experts 8 --real-hidden --index-topk "$TOPK" > "$OUT/gen.log" 2>&1 || {
     echo "gen failed"; tail -5 "$OUT/gen.log"; exit 1; }
 $PY - "$OUT/tiny/config.json" "$LT" "$MLP" <<'PY'
@@ -40,4 +43,3 @@ echo "=== tk${TOPK} $NAME rc=$? ==="
 sed -n '/captured-graph composition/,/bill of materials/p' "$OUT/probe.log" | head -8
 $PY $REPO/tools/gfx906_fence/symbolize_trace.py "$OUT/traces" --config "$OUT/tiny/config.json" \
    --layers ${#CLS[@]} --top 0 2>&1 | grep -E "target_capture:|kernel_nodes/graph" | head -4
-curl -s -o /dev/null -w "port8000=%{http_code}\n" --max-time 8 http://127.0.0.1:8000/v1/models

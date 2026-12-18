@@ -42,7 +42,7 @@ llama-server. Timing next to a busy GPU is still a LIE for absolute numbers —
 read it as a ratio between the rows, or run it on idle cards.
 
 Usage (fork venv, env sourced, ONE gpu):
-  source ~/vllm-native-env.sh
+  source tools/gfx906_debian/env.sh
   CUDA_VISIBLE_DEVICES=0 python benchmarks/kernels/gfx906/bench_moe_glm_m1.py
   ... bench_moe_glm_m1.py --ms 1,3 --iters 50 --graph
   ... bench_moe_glm_m1.py --arms baseline,g2v3        # env-flip the dispatch

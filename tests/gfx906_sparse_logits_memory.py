@@ -34,7 +34,7 @@ import time
 
 import torch
 
-CFG = "/llm/vllm/GLM-5.3-Flash-W4A16-MTP/config.json"
+CFG = os.path.join(os.environ.get("GFX906_MODEL", "/llm/vllm/GLM-5.3-Flash-W4A16-MTP"), "config.json")
 N_LONG = 32768          # the context that OOMed
 M_PRODUCTION = 4096     # max_num_batched_tokens: the biggest chunked-prefill row count
 HEADROOM = 1 << 30      # never probe closer than 1 GiB to the edge

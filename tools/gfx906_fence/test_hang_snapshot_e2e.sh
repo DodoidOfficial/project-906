@@ -22,7 +22,9 @@ ENG=$!
 printf '(Worker_TP0 pid=%s) INFO 11-22 02:00:00 [kv_cache_utils.py:1]\n' "$SPIN" >> $D/server.log
 printf '(EngineCore pid=%s) INFO 11-22 02:00:01 [core.py:1]\n' "$ENG" >> $D/server.log
 
-/home/user/vllm-gfx906-mobydick/.venv/bin/python /home/user/vllm-native/hang_snapshot.py \
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="$(cd "$HERE/../.." && pwd)"
+"$REPO/.venv/bin/python" "$HERE/hang_snapshot.py" \
   --log $D/server.log --stall-after 4 --interval 2 --out $D/cap > $D/wd.log 2>&1 &
 WD=$!
 sleep 4

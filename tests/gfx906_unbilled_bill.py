@@ -13,6 +13,7 @@ fallback.
 """
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import sys
@@ -22,9 +23,9 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "gfx906_fence" / "unbilled_bill.py"
 PY = REPO / ".venv" / "bin" / "python"
-NATIVE = Path.home() / "vllm-native"
-ONE_LAYER = NATIVE / "capture_probe" / "cls_kda_moe"
-MIXED_TRACE = NATIVE / "capture_probe" / "traces"
+NATIVE = Path(os.environ.get("GFX906_PROBE_DIR", str(Path.cwd() / "capture_probe")))
+ONE_LAYER = NATIVE / "cls_kda_moe"
+MIXED_TRACE = NATIVE / "traces"
 
 fails: list[str] = []
 
@@ -63,7 +64,7 @@ def main() -> int:
     tr = ONE_LAYER / "traces"
     cfg = ONE_LAYER / "tiny" / "config.json"
     if not tr.exists() or not cfg.exists():
-        print(f"  NOTE  no one-layer probe artifact at {ONE_LAYER}; run ~/vllm-native/run_class_probe.sh "
+        print(f"  NOTE  no one-layer probe artifact at {ONE_LAYER}; run tools/gfx906_fence/run_class_probe.sh "
               f"kda_moe to restore it -- the per-layer census cannot be re-derived without one")
     else:
         r = subprocess.run([str(PY), str(TOOL), "--trace-dir", str(tr), "--config", str(cfg),

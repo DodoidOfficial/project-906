@@ -8,8 +8,8 @@
 # Keep this script so that when an AQL-profiling-capable HSA runtime exists, the SDK side is a
 # one-liner rather than an afternoon.
 set -euo pipefail
-PREFIX=${PREFIX:-/home/user/local/rocprofiler-sdk}
-SRC=${SRC:-/home/user/build}
+PREFIX=${PREFIX:-$HOME/local/rocprofiler-sdk}
+SRC=${SRC:-$HOME/build}
 TAG=${TAG:-rocm-7.2.4}
 mkdir -p "$SRC" "$PREFIX/include/hsakmt" "$PREFIX/lib/cmake/hsakmt"
 [ -f "$SRC/rsdk/CMakeLists.txt" ] || git clone --depth 1 --branch "$TAG" https://github.com/ROCm/rocprofiler-sdk.git "$SRC/rsdk"

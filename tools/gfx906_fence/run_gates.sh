@@ -17,7 +17,7 @@
 # THE FAST PATH, USE IT. A full sweep costs minutes and is the wrong tool while you are fixing one
 # gate. Pass file names (or basenames) to run a subset:
 #
-#   tools/gfx906_fence/run_gates.sh tests/gfx906_window_spec.py   # one gate, seconds
+#   tools/gfx906_fence/run_gates.sh tests/gfx906_ceilings.py   # one gate, seconds
 #   tools/gfx906_fence/run_gates.sh --cached                      # full sweep, skipping gates that last
 #                                                                 # PASSED on this exact code
 #   tools/gfx906_fence/run_gates.sh --list                        # what a sweep would cover
@@ -45,7 +45,8 @@ set -uo pipefail
 START_NS=$(date +%s%N)
 SELF=$(readlink -f "${BASH_SOURCE[0]}")
 
-REPO=${REPO:-/home/user/vllm-gfx906-mobydick}
+REPO=${REPO:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
+ENV_SCRIPT="$REPO/tools/gfx906_debian/env.sh"
 # GATE_PY runs the gates with a specific interpreter. It exists for the runner's own gate
 # (tests/gfx906_gate_runner.py), which builds a throwaway repo to test the runner against -- and
 # a symlinked .venv/bin/python there is useless, because a venv resolves its site-packages from
@@ -70,10 +71,10 @@ done
 set -- ${SUBSET[@]+"${SUBSET[@]}"}
 
 cd "$REPO" || { echo "no repo at $REPO"; exit 2; }
-[ -x "$PY" ] || { echo "no venv at $PY (source ~/vllm-native-env.sh elsewhere)"; exit 2; }
+[ -x "$PY" ] || { echo "no venv at $PY (source tools/gfx906_debian/env.sh elsewhere)"; exit 2; }
 
 # Environment before verdicts. The venv's torch resolves RCCL symbols out of
-# /usr/lib/x86_64-linux-gnu, which ~/vllm-native-env.sh is what puts on
+# /usr/lib/x86_64-linux-gnu, which tools/gfx906_debian/env.sh is what puts on
 # LD_LIBRARY_PATH. Run this without it and `import torch` fails with
 # `libtorch_hip.so: undefined symbol: ncclCommResume` -- which presents as ~23 red
 # gates across unrelated files, indistinguishable on screen from having broken 23
@@ -84,14 +85,14 @@ cd "$REPO" || { echo "no repo at $REPO"; exit 2; }
 if [ "$ONE_MODE" = 1 ]; then
   # A child of a parallel dispatch: the parent already proved the environment, and paying the
   # `import torch` probe per child would make parallelism slower than the serial sweep it replaces.
-  [ -f "$HOME/vllm-native-env.sh" ] && . "$HOME/vllm-native-env.sh"
+  [ -f "$ENV_SCRIPT" ] && . "$ENV_SCRIPT"
 elif ! "$PY" -c "import torch" >/dev/null 2>&1; then
-  [ -f "$HOME/vllm-native-env.sh" ] && . "$HOME/vllm-native-env.sh"
+  [ -f "$ENV_SCRIPT" ] && . "$ENV_SCRIPT"
 fi
 if [ "$ONE_MODE" = 0 ] && ! "$PY" -c "import torch" >/dev/null 2>&1; then
   echo "NOT MEASURED: torch does not import here, so no gate result below would mean anything." >&2
   "$PY" -c "import torch" 2>&1 | tail -3 >&2
-  echo "Fix the environment (source ~/vllm-native-env.sh) and re-run. Nothing here is a code result." >&2
+  echo "Fix the environment (source tools/gfx906_debian/env.sh) and re-run. Nothing here is a code result." >&2
   exit 3
 fi
 

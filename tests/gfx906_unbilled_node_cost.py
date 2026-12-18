@@ -42,7 +42,7 @@ def main() -> int:
         print(f"SKIP: no bench at {BENCH}")
         return 0
     if not PY.exists():
-        print("SKIP: no venv python; the bench needs torch, which needs ~/vllm-native-env.sh sourced")
+        print("SKIP: no venv python; the bench needs torch, which needs tools/gfx906_debian/env.sh sourced")
         return 0
     probe = subprocess.run([str(PY), "-c", "import torch"], capture_output=True, text=True)
     if probe.returncode != 0:

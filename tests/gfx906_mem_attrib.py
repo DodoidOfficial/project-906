@@ -6,7 +6,7 @@ the replay arithmetic, which is where a wrong answer would be silent.
 
 Run standalone (the repo conftest imports tblib, which is not installed):
 
-    source ~/vllm-native-env.sh
+    source tools/gfx906_debian/env.sh
     .venv/bin/pytest -q --noconftest tests/gfx906_mem_attrib.py
 """
 from __future__ import annotations

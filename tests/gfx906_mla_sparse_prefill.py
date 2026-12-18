@@ -19,7 +19,7 @@ Why this gate exists
 
 Run standalone (the repo conftest imports tblib, which is not installed):
 
-    source ~/vllm-native-env.sh
+    source tools/gfx906_debian/env.sh
     .venv/bin/pytest -q --noconftest tests/gfx906_mla_sparse_prefill.py
 """
 from __future__ import annotations

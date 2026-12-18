@@ -11,11 +11,13 @@
 # Each run: generate a 1-layer real-dims config, patch its layer_types/mlp_layer_types to the class wanted,
 # run the capture probe against that directory, then symbolise with the patched config as provenance.
 set -uo pipefail
-REPO=/home/user/vllm-gfx906-mobydick
-NATIVE=/home/user/vllm-native
-GEN=$NATIVE/_glm53_tiny_model.py
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+GEN=$HERE/glm53_tiny_model.py
 PY=$REPO/.venv/bin/python
-source ~/vllm-native-env.sh
+MODEL=${GFX906_MODEL:-/llm/vllm/GLM-5.3-Flash-W4A16-MTP}
+PROBE_ROOT=${GFX906_PROBE_DIR:-$PWD/capture_probe}
+source "$REPO/tools/gfx906_debian/env.sh"
 
 CLASS=${1:-kda_moe}
 case "$CLASS" in
@@ -27,8 +29,8 @@ case "$CLASS" in
 esac
 
 # Optional dispatch regime, so a captured graph can be A/B'd against the same tiny model:
-#   VLLM_GFX906_GEMVM_KC_NOSPLIT=1 ~/vllm-native/run_class_probe.sh kda_moe
-# Forwarded EXPLICITLY and re-exported after `source ~/vllm-native-env.sh` rather than left to
+#   VLLM_GFX906_GEMVM_KC_NOSPLIT=1 tools/gfx906_fence/run_class_probe.sh kda_moe
+# Forwarded EXPLICITLY and re-exported after sourcing the repo environment rather than left to
 # inheritance -- that script exports its own environment, and `capture_probe.py` spawns the serve,
 # so a var that merely survives the shell is not a var you have proven reached the engine. The
 # output directory is suffixed so the baseline run is never overwritten: an A/B where the second
@@ -37,9 +39,9 @@ NOSPLIT=${VLLM_GFX906_GEMVM_KC_NOSPLIT:-}
 SFX=""
 if [ "$NOSPLIT" = "1" ]; then SFX="_nosplit"; fi
 
-OUT=$NATIVE/capture_probe/cls_$CLASS$SFX
+OUT=$PROBE_ROOT/cls_$CLASS$SFX
 rm -rf "$OUT"; mkdir -p "$OUT/tiny"
-$PY "$GEN" "$OUT/tiny" --real /llm/vllm/GLM-5.3-Flash-W4A16-MTP --real-mla-dims --quant --mtp \
+$PY "$GEN" "$OUT/tiny" --real "$MODEL" --real-mla-dims --quant --mtp \
    --layers 1 --experts 8 --real-hidden > "$OUT/gen.log" 2>&1 || { echo "gen failed"; tail -5 "$OUT/gen.log"; exit 1; }
 
 $PY - "$OUT/tiny/config.json" "$LT" "$MLP" <<'PY'
@@ -64,4 +66,3 @@ echo "=== $CLASS: probe rc=$RC ==="
 sed -n '/captured-graph composition/,/bill of materials/p' "$OUT/probe.log" | head -12
 $PY "$REPO/tools/gfx906_fence/symbolize_trace.py" "$OUT/traces" --config "$OUT/tiny/config.json" \
    --layers 1 --top 0 2>&1 | sed -n '/per-graph class census/,$p' | head -30
-curl -s -o /dev/null -w "port8000=%{http_code}\n" --max-time 8 http://127.0.0.1:8000/v1/models

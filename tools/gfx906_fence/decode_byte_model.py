@@ -74,7 +74,7 @@ def classify(name: str) -> str:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--model", default="/llm/vllm/GLM-5.3-Flash-W4A16-MTP")
+    ap.add_argument("--model", default=os.environ.get("GFX906_MODEL", "/llm/vllm/GLM-5.3-Flash-W4A16-MTP"))
     ap.add_argument("--rows", type=int, nargs="+", default=[1, 3, 5])
     ap.add_argument("--bw-gbps", type=float, default=751.0,
                     help="measured unidirectional copy rate on this box (751 GB/s)")

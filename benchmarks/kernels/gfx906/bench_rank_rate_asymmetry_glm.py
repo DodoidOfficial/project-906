@@ -41,7 +41,7 @@ import queue
 import sys
 import time
 
-sys.path.insert(0, os.path.expanduser("~/vllm-native"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 def _width_for_busid(busid):

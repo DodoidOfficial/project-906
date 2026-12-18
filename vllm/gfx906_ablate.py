@@ -21,7 +21,7 @@ WHY THIS EXISTS
 
     The same argument kills any *runtime* toggle of a seam: whether a kernel
     runs is decided at capture time, so the mask is parsed ONCE, at import, and
-    each arm needs its own boot + capture. ``tools/gfx906_fence/_glm53_ablate.py``
+    each arm needs its own boot + capture. an external per-arm boot driver
     already boots one server per arm, so arms cost ~10 min each and there is no
     cheaper honest option.
 

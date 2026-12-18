@@ -95,7 +95,8 @@ A/B tested or disabled without rebuilding. Commonly relevant settings:
   `VLLM_GFX906_PP_PHASE_PACK=2`.
 
 Diagnostic and profiling instrumentation is off unless explicitly enabled; see
-[`docs/gfx906/diagnostics.md`](docs/gfx906/diagnostics.md).
+[`docs/gfx906/diagnostics.md`](docs/gfx906/diagnostics.md) and the developer tools
+reference [`docs/gfx906/tools.md`](docs/gfx906/tools.md).
 
 ## Status and scope
 

@@ -4,7 +4,7 @@
 Run with the repo env sourced. ``--noconftest`` is needed on this host because
 tests/conftest.py imports tblib, which is not installed here:
 
-    source ~/vllm-native-env.sh
+    source tools/gfx906_debian/env.sh
     .venv/bin/python -m pytest tests/test_gfx906_mhc_pre_op.py -q --noconftest
 """
 

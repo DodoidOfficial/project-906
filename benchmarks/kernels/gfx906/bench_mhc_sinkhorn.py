@@ -29,7 +29,7 @@ METHOD (per .agents/skills/kernel-microbenchmark and docs/gfx906/dvfs-mi50.md)
   * Correctness before timing: the loop must match the reference within tolerance.
 
   Run alongside llama-server (needs one GPU and <1 GiB):
-    source ~/vllm-native-env.sh
+    source tools/gfx906_debian/env.sh
     HIP_VISIBLE_DEVICES=7 .venv/bin/python \
         benchmarks/kernels/gfx906/bench_mhc_sinkhorn.py
 """

@@ -47,3 +47,9 @@ effect when the corresponding environment variables are unset.
   kernel census tooling (see `docs/gfx906/` findings for scope and caveats:
   ATT/rocprofv3 coverage on this stack is limited and not a performance verdict
   by itself).
+
+## Developer tools
+
+Reusable gfx906 diagnostic and offline analysis tools (HIP host tracer, captured-graph
+probes, ATT collector, clock/PCIe samplers, capacity models, gate runner) are
+documented in [`tools.md`](tools.md).

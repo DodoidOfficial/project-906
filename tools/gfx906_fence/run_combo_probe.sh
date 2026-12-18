@@ -9,11 +9,13 @@
 #
 # Each run prints the per-graph census; the arithmetic happens in the summary line at the end.
 set -uo pipefail
-REPO=/home/user/vllm-gfx906-mobydick
-NATIVE=/home/user/vllm-native
-GEN=$NATIVE/_glm53_tiny_model.py
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+GEN=$HERE/glm53_tiny_model.py
 PY=$REPO/.venv/bin/python
-source ~/vllm-native-env.sh
+MODEL=${GFX906_MODEL:-/llm/vllm/GLM-5.3-Flash-W4A16-MTP}
+PROBE_ROOT=${GFX906_PROBE_DIR:-$PWD/capture_probe}
+source "$REPO/tools/gfx906_debian/env.sh"
 
 SPEC=${1:-kda_dense+kda_moe}                     # classes joined by '+', one layer each
 IFS='+' read -r -a CLS <<< "$SPEC"
@@ -28,9 +30,9 @@ for c in "${CLS[@]}"; do
   esac
 done
 NAME=$(echo "$SPEC" | tr '+' '_')
-OUT=$NATIVE/capture_probe/cmb_$NAME
+OUT=$PROBE_ROOT/cmb_$NAME
 rm -rf "$OUT"; mkdir -p "$OUT/tiny"
-$PY "$GEN" "$OUT/tiny" --real /llm/vllm/GLM-5.3-Flash-W4A16-MTP --real-mla-dims --quant --mtp \
+$PY "$GEN" "$OUT/tiny" --real "$MODEL" --real-mla-dims --quant --mtp \
    --layers ${#CLS[@]} --experts 8 --real-hidden > "$OUT/gen.log" 2>&1 || { echo gen failed; exit 1; }
 
 $PY - "$OUT/tiny/config.json" "$LT" "$MLP" <<'PY'
@@ -54,4 +56,3 @@ $PY "$REPO/tools/gfx906_fence/symbolize_trace.py" "$OUT/traces" --config "$OUT/t
    --layers ${#CLS[@]} --top 0 2>&1 | grep -E "target_capture:|divisor|layer-pass|kernel_nodes/graph|/layer-pass" | head -16
 echo "  subtract the independently measured classes to get the unknown one; do NOT average this graph's"
 echo "  node count into a per-layer rate -- it mixes classes on purpose."
-curl -s -o /dev/null -w "port8000=%{http_code}\n" --max-time 8 http://127.0.0.1:8000/v1/models

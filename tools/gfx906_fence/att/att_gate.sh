@@ -5,44 +5,42 @@
 # Exit status, "tool initialised", and empty output are explicitly not success: every profiler
 # failure on this box has been a silent zero with exit 0.
 #
-# Never touches run_window.sh / llama-server.  Single GPU (device 7).  Everything timeout-wrapped.
+# Single GPU (device 7 by default). Everything timeout-wrapped.
 set -uo pipefail
 
-HERE=/home/user/vllm-native/rocprof_gate
-ATT=/home/user/local/att
-PY=${PY:-/home/user/vllm-gfx906-mobydick/.venv/bin/python}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+ATT=${ATT_DIR:-$HERE}
+PY=${PY:-$REPO/.venv/bin/python}
 MODE=${1:-eager}
 QIDX=${2:-0}
 SE_MASK=${SE_MASK:-1}
 TARGET_CU=${TARGET_CU:-0}
-OUT="$HERE/att_gate_${MODE}_$$.log"
-
-health() { curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8000/health; }
-
-H0=$(health)
-echo "[gate] llama-server health before: $H0"
-if [ "$H0" != "200" ]; then echo "[gate] ABORT: serving model health is not 200 before we started"; exit 9; fi
+OUT=${ATT_OUT:-/tmp}/att_gate_${MODE}_$$.log
 
 # Build the collector if the source is newer than the object (or the object is missing).
 if [ ! -f "$ATT/att_collector.so" ] || [ "$ATT/att_collector.cpp" -nt "$ATT/att_collector.so" ]; then
   echo "[gate] building att_collector.so"
+  RTD_SRC=${ROCPROF_TRACE_DECODER_SRC:-$HOME/local/rocm-systems-sparse/projects/rocprof-trace-decoder}
+  RTD_LIB=${ROCPROF_TRACE_DECODER_LIB:-$ATT/rtd-build/lib}
   g++ -std=c++20 -shared -fPIC -O1 -g -o "$ATT/att_collector.so" "$ATT/att_collector.cpp" \
-      -I/home/user/local/rocm-systems-sparse/projects/rocprof-trace-decoder/include \
-      -L"$ATT/rtd-build/lib" -lrocprof-trace-decoder -lhsa-runtime64 -lhsa-amd-aqlprofile64 -ldl \
-      || { echo "[gate] BUILD FAILED"; exit 8; }
+      -I"$RTD_SRC/include" -L"$RTD_LIB" -lrocprof-trace-decoder \
+      -lhsa-runtime64 -lhsa-amd-aqlprofile64 -ldl \
+      || { echo "[gate] BUILD FAILED (set ROCPROF_TRACE_DECODER_SRC/LIB)"; exit 8; }
 fi
 
-# The box's native-build environment (torch's gfx906 build needs the RCCL stub preloaded).
-# Sourced first so that what follows only ever APPENDS to it.
+# Load the repo runtime environment (gfx906 torch build needs the RCCL stub preloaded).
+# Sourced first so whatever follows only ever APPENDS to LD_PRELOAD.
 if [ -z "${LD_PRELOAD:-}" ] || [[ "$LD_PRELOAD" != *libgfx906-nccl-shim* ]]; then
   # shellcheck disable=SC1091
-  source /home/user/vllm-native-env.sh || echo "[gate] WARN: could not source vllm-native-env.sh"
+  [ -f "$REPO/tools/gfx906_debian/env.sh" ] && source "$REPO/tools/gfx906_debian/env.sh" \
+    || echo "[gate] WARN: could not source tools/gfx906_debian/env.sh"
 fi
 
 # LD_PRELOAD APPENDS.  Replacing it breaks `import torch` (ncclCommResume) and reads as a broken
 # instrument rather than a broken environment.
 export LD_PRELOAD="$ATT/att_collector.so${LD_PRELOAD:+:$LD_PRELOAD}"
-export LD_LIBRARY_PATH="$ATT/rtd-build/lib:${LD_LIBRARY_PATH:-}"
+export LD_LIBRARY_PATH="${ROCPROF_TRACE_DECODER_LIB:-$ATT/rtd-build/lib}:${LD_LIBRARY_PATH:-}"
 export HIP_VISIBLE_DEVICES=${HIP_VISIBLE_DEVICES:-7}
 echo "[gate] LD_PRELOAD=$LD_PRELOAD"
 echo "[gate] device=$HIP_VISIBLE_DEVICES mode=$MODE queue=$QIDX se_mask=$SE_MASK"
@@ -51,11 +49,9 @@ export ATT_SE_MASK="$SE_MASK"
 export ATT_TARGET_CU="$TARGET_CU"
 export ATT_BUFFER_MB=${ATT_BUFFER_MB:-32}
 
-timeout 420 "$PY" "$HERE/att_work.py" "$MODE" "$QIDX" > "$OUT" 2>&1
+timeout 420 "$PY" "$ATT/att_work.py" "$MODE" "$QIDX" > "$OUT" 2>&1
 rc=$?
-H1=$(health)
-echo "[gate] workload exit=$rc   llama-server health after: $H1"
-if [ "$H1" != "200" ]; then echo "[gate] STOP: health stopped being 200 during the run"; cat "$OUT" | tail -40; exit 9; fi
+echo "[gate] workload exit=$rc"
 
 echo "[gate] ---- collector output ($OUT) ----"
 grep -E "^\[att( pid=[0-9]+)?\]|^\[work\]" "$OUT" | head -80

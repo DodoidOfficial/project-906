@@ -7,7 +7,7 @@ already happened here in spirit: a default that lands on a kernel this fabric ca
 serve would report a spectacular speedup while returning zeros, because the low-level
 all_reduce() discards the kernel's declined status.
 
-Run:  source ~/vllm-native-env.sh && python3 tests/gfx906_ar_default.py
+Run:  source tools/gfx906_debian/env.sh && python3 tests/gfx906_ar_default.py
 """
 import importlib
 import os

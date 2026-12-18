@@ -6,10 +6,12 @@ dense [M, N] fp32 matrix is ever materialised.
 
 Run standalone (the repo conftest imports tblib, which is not installed):
 
-    source ~/vllm-native-env.sh
+    source tools/gfx906_debian/env.sh
     .venv/bin/pytest -q --noconftest tests/gfx906_tiled_topk.py
 """
 from __future__ import annotations
+
+import os
 
 import pytest
 
@@ -379,7 +381,7 @@ def test_columns_are_context_over_the_kpool_ratio():
     high.
     """
     import json
-    cfg = json.load(open("/llm/vllm/GLM-5.3-Flash-W4A16-MTP/config.json"))
+    cfg = json.load(open(os.path.join(os.environ.get("GFX906_MODEL", "/llm/vllm/GLM-5.3-Flash-W4A16-MTP"), "config.json")))
     kpool = (cfg.get("text_config") or cfg).get("index_kpool", 4)
     for ctx, measured_cols in ((14_094, 3_523), (21_445, 5_361)):
         assert abs(ctx / kpool - measured_cols) / measured_cols < 0.01

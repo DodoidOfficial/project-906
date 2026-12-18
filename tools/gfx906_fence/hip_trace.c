@@ -11,7 +11,7 @@
 // directly, "a graph replay is ONE launch, so what is the host spending 150 ms on?"
 //
 // Usage:
-//   LD_PRELOAD=/home/user/build/libgfx906_hip_trace.so \
+//   LD_PRELOAD=/path/to/libgfx906_hip_trace.so \
 //   GFX906_HIP_TRACE_EVERY=2000 GFX906_HIP_TRACE_FILE=/tmp/hiptrace.txt <cmd>
 // Stats print every N launches and once at exit. Never wrap a measurement you care
 // about without checking the counts: an interposed-symbol miss shows as n=0.

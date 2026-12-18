@@ -131,7 +131,7 @@ class _StepTimer:
         # 32k/64-token bench produced ~200 steps total, warm-up ate the first 100, so a
         # step-only cadence emitted exactly ONE report -- at teardown, 18 s after the
         # driver had already built the summary. Both dense baselines therefore recorded
-        # step_ms_mean=None and run_window.sh repeated the entire pass: six boots spent
+        # step_ms_mean=None and an external runner repeated the entire pass: six boots spent
         # to re-derive a stopwatch artifact (20261124-0532 -> 20261124-0632). Elapsed
         # time makes a short bench measurable; the teardown flush below makes it
         # impossible to miss.

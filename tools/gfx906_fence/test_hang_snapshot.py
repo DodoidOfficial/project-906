@@ -21,7 +21,6 @@ from pathlib import Path
 
 _here = Path(__file__).resolve().parent
 for cand in (_here / "hang_snapshot.py",
-             Path("/home/user/vllm-native/hang_snapshot.py"),
              _here.parent.parent / "tools/gfx906_fence/hang_snapshot.py"):
     if cand.exists():
         spec = importlib.util.spec_from_file_location("hang_snapshot", cand)
@@ -32,7 +31,7 @@ hs = importlib.util.module_from_spec(spec)
 sys.modules["hang_snapshot"] = hs
 spec.loader.exec_module(hs)
 
-REAL_WINDOW = Path("/home/user/vllm-native/hc_numerics/20261121-1916")
+REAL_WINDOW = Path(os.environ.get("GFX906_HANG_LOG_DIR", str(_here / "testdata" / "hc_numerics")))
 
 # Exactly what vLLM's loggers.py:335 emits, copied from the dead boots' logs.
 HANG_LINE = ("(APIServer pid=151078) INFO 11-21 19:28:19 [loggers.py:335] Engine 000: "

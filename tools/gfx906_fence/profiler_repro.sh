@@ -12,7 +12,8 @@ b = torch.randn(2048, 2048, device="cuda", dtype=torch.float16)
 for _ in range(5): c = a @ b
 torch.cuda.synchronize(); print("did work:", float(c.sum()))
 PY
-[ -f "$HOME/vllm-native-env.sh" ] && . "$HOME/vllm-native-env.sh" >/dev/null 2>&1
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+[ -f "$HERE/../gfx906_debian/env.sh" ] && . "$HERE/../gfx906_debian/env.sh" >/dev/null 2>&1
 BIN=$HOME/local/rocprofiler-sdk/bin/rocprofv3
 echo "== control: the app alone (if this is slow/fails, the tool is not your problem) =="
 timeout 240 python3 tiny_mm.py; echo "  app exit=$?"

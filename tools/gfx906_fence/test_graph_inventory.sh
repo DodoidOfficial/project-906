@@ -11,9 +11,10 @@
 # No boot, no window, no multi-GPU, a few seconds of one device.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-SO=${SO:-/home/user/build/libgfx906_hip_trace.so}
+REPO="$(cd "$HERE/../.." && pwd)"
+SO=${SO:-$HERE/libgfx906_hip_trace.so}
 WORK=${WORK:-$HOME/probe_graph_inv}
-PYB=/home/user/vllm-gfx906-mobydick/.venv/bin/python
+PYB="$REPO/.venv/bin/python"
 
 [ -e "$SO" ] || { echo "FAIL: $SO missing -- run build_hip_trace.sh first"; exit 1; }
 mkdir -p "$WORK" && cd "$WORK" || exit 1     # NOT /tmp: a stray /tmp/torch.py shadows real torch
@@ -38,8 +39,8 @@ PY
 TRACE="$WORK/graph_trace.txt"
 rm -f "$TRACE"
 # LD_PRELOAD AFTER the env script: the script exports its own LD_PRELOAD and would drop the shim.
-source ~/vllm-native-env.sh >/dev/null 2>&1
-# APPEND, never replace. ~/vllm-native-env.sh already preloads the NCCL shim, and
+[ -f "$REPO/tools/gfx906_debian/env.sh" ] && source "$REPO/tools/gfx906_debian/env.sh" >/dev/null 2>&1
+# APPEND, never replace. The environment script already preloads the NCCL shim, and
 # libtorch_hip.so resolves `ncclCommResume` from it -- overwriting LD_PRELOAD makes torch fail
 # to import at all, which looks like a broken tracer and is a broken test invocation.
 LD_PRELOAD="$SO${LD_PRELOAD:+:$LD_PRELOAD}" GFX906_HIP_TRACE_FILE="$TRACE" \

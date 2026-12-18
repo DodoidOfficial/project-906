@@ -12,6 +12,7 @@ Skips (not passes) when the trace or the libraries are absent, because this read
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -19,7 +20,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 TOOL = REPO / "tools" / "gfx906_fence" / "symbolize_trace.py"
-TRACE = Path("/home/user/vllm-native/capture_probe/traces/trace_925988.txt")
+TRACE = Path(os.environ.get("GFX906_TRACE", str(Path.cwd() / "capture_probe" / "traces" / "trace_925988.txt")))
 OUT = "/tmp/gfx906_symbolize.json"
 
 fails: list[str] = []
@@ -168,7 +169,7 @@ def main() -> int:
     if tiny_cfg.exists():
         s = st.model_shape(tiny_cfg)
         check(s == tiny, f"tiny config parses into the per-step multipliers: {s}")
-    real_cfg = Path("/llm/vllm/GLM-5.3-Flash-W4A16-MTP/config.json")
+    real_cfg = Path(os.environ.get("GFX906_MODEL", "/llm/vllm/GLM-5.3-Flash-W4A16-MTP")) / "config.json"
     if real_cfg.exists():
         s = st.model_shape(real_cfg)
         check(s == {"n_layers": 45, "n_kda": 34, "n_mla": 11, "n_moe": 42, "n_draft": 1},
