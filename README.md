@@ -1,6 +1,6 @@
-# vLLM for gfx906 (MI50 / MI60)
+# vLLM for gfx906
 
-This repository is a gfx906-focused fork of **vLLM**, developed on top of
+This repository is a gfx906-focused fork of vLLM, developed on top of
 [KIntegrated/vllm-gfx906-mobydick](https://github.com/KIntegrated/vllm-gfx906-mobydick),
 which in turn builds on the original gfx906 port
 [ai-infos/vllm-gfx906-mobydick](https://github.com/ai-infos/vllm-gfx906-mobydick)
@@ -8,11 +8,23 @@ and [nlzy/vllm-gfx906](https://github.com/nlzy/vllm-gfx906). For general vLLM
 features, documentation and model support, see
 [upstream vLLM](https://github.com/vllm-project/vllm).
 
-The fork targets ROCm on gfx906 (`MI50`/`MI60`, CDNA1 / Vega20) and carries a
-large body of performance work specific to those cards, including custom
-FlashAttention, fused/MoE decode kernels, speculative-decode paths, long-context
-KV work, and quantized dense/MoE kernels. Design notes, benchmark records and
-historical findings live under [`docs/gfx906/`](docs/gfx906/).
+The fork targets ROCm on gfx906 (GCN 5.1 / Vega20 - Instinct Mi50 and Mi60, Radeon
+Pro VII, etc) and contains a large body of performance work specific to those cards,
+including custom FlashAttention, fused/MoE decode kernels, speculative-decode paths,
+long-context KV work, and quantized dense/MoE kernels. Design notes, benchmark records
+and development findings live under [`docs/gfx906/`](docs/gfx906/).
+
+In addition to model support and general gfx906 optimizations, this fork targets
+performant, production-ready concurrent serving for multi-user and subagent workloads.
+This means support for DCP (an approximate 4x increase in KV cache capacity over plain
+TP4, at a small throughput cost), additional testing and optimization for concurrent
+serving, and changes to vLLM's scheduler to enforce optimal batching and to maintain
+decode responsiveness under concurrent prefill (even with the Mi50's 1000ms+ prefill
+batch times).
+
+Most new work in this repository is primarily LLM-generated (including by models served by
+this very fork!). It serves both as a practical inference engine for its hardware, and as an
+experiment in inference optimization using locally-served agents.
 
 ## Quick start
 
@@ -24,6 +36,40 @@ The current build/serve recipe is documented in
 - `FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE` is required at import time.
 - Build in-tree extensions with `setup.py build_ext --inplace` (see
   `running.md` for the complete venv and dependency setup).
+
+## Performance (GLM-5.3-Flash)
+Under the recommended configuration (TP4 + PP2 + DCP4) over 8 Mi50s, real agent
+workloads (MTP, mixed prose, reasoning, and code, num_speculative_tokens=2) range
+between 48 and 65 t/s in c=1 decode (with most requests at around 55) over the entire
+context window. Aggregate c=2 decode is 65-70 t/s (~35 t/s per stream), while c=4 can
+exceed 110 t/s.
+
+Short, MTP-friendly c=1 completions can achieve 70+ t/s, and c=4 numbers up to 166 t/s
+aggregate have been measured, but don't expect these in real usage.
+
+Sustained c=1 prefill achieves approximately 780 t/s - prefix caching is reliable, so
+this mostly matters during agent compactions. Coarse scheduling windows allow decode to
+average above 35 t/s even under concurrent prefill, rather than dropping to 1-2 t/s.
+Scheduling between prefill and decode windows is balanced automatically based on the
+current mix of requests being processed.
+
+At gpu-memory-utilization 0.98, total KV cache size is 3,663,489 tokens, enough
+for 3.49 concurrent full-context 1,048,576 sessions. In practice, four sessions fits,
+provided they *average* a context depth below ~915k tokens each.
+
+See [`docs/gfx906/running.md`](docs/gfx906/running.md) for additional configuration
+and model information.
+
+Users with short-context workloads may gain some performance, in both prefill and
+decode, by disabling DCP. With DCP disabled, total KV cache is approximately 900k
+tokens (and 1M context cannot be reached).
+
+Experimental DSpark support is available, but performance is similar to slightly
+below MTP on this model on the tested workloads. More code-heavy workloads may
+consider evaluating it.
+
+All performance figures are evaluated with full PCIe P2P between GPUs, on mixed
+PCIe 3.0 x8 and x16, on [VBIOS 113-D1631700-111](https://gist.github.com/evilJazz/14a4c82a67f2c52a6bb5f9cea02f5e13).
 
 ## Notable gfx906 paths
 
