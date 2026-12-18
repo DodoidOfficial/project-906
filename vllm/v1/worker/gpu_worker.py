@@ -16,7 +16,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm import gfx906_ablate, gfx906_att, gfx906_step_timer
+from vllm import gfx906_ablate, gfx906_att, gfx906_skew_log, gfx906_step_timer
 from vllm.gfx906_triton_map import bootstrap_if_enabled as _gfx906_triton_map_bootstrap
 
 # Installed at module import, i.e. before this worker compiles or loads a single kernel, and in
@@ -1353,21 +1353,28 @@ class Worker(WorkerBase):
         # lands inside a CUDA-graph capture. No-ops, never raises, and prints a named reason if it is
         # enabled but the collector is not preloaded.
         gfx906_att.gfx906_att_step(scheduler_output.total_num_scheduled_tokens)
+        _skew = gfx906_skew_log.enabled()
+        _t_start = time.perf_counter() if _skew else 0.0
+        _t_prev = time.perf_counter() if _skew else 0.0
         # Wait for the previous step's sends so this forward pass cannot
         # overwrite buffers they are still reading.
         if self._pp_send_work:
             for handle in self._pp_send_work:
                 handle.wait()
             self._pp_send_work = []
+        _wait_prev_ms = (time.perf_counter() - _t_prev) * 1e3 if _skew else 0.0
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        _t_rcv = time.perf_counter() if _skew else 0.0
+        _irecv_ms = 0.0
         if forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
                     all_gather_group=get_tp_group(),
                 )
             )
+            _irecv_ms = (time.perf_counter() - _t_rcv) * 1e3 if _skew else 0.0
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
@@ -1375,11 +1382,13 @@ class Worker(WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
+        _t_model = time.perf_counter() if _skew else 0.0
         with self.annotate_profile(scheduler_output):
             with gfx906_step_timer.step():
                 output = self.model_runner.execute_model(
                     scheduler_output, intermediate_tensors
                 )
+            _model_ms = (time.perf_counter() - _t_model) * 1e3 if _skew else 0.0
             if (
                 self.use_v2_model_runner
                 and self.model_runner.is_pooling_model
@@ -1389,6 +1398,17 @@ class Worker(WorkerBase):
             if isinstance(
                 output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
             ):
+                if _skew:
+                    _pp = get_pp_group().rank_in_group
+                    _tp = get_tp_group().rank_in_group
+                    gfx906_skew_log.log_worker(
+                        _pp, _tp, total=int(scheduler_output.total_num_scheduled_tokens),
+                        nreq=len(scheduler_output.num_scheduled_tokens),
+                        wait_prev_ms=round(_wait_prev_ms, 4),
+                        irecv_ms=round(_irecv_ms, 4),
+                        model_ms=round(_model_ms, 4),
+                        isend_ms=0.0,
+                    )
                 return output
 
         assert isinstance(output, IntermediateTensors)
@@ -1401,11 +1421,25 @@ class Worker(WorkerBase):
         # Non-blocking send of the intermediate tensors. The metadata handle
         # is reaped lazily by the GroupCoordinator; the device handles are
         # waited at the top of the next step.
+        _t_send = time.perf_counter() if _skew else 0.0
         handles = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=get_tp_group(),
         )
+        _isend_ms = (time.perf_counter() - _t_send) * 1e3 if _skew else 0.0
         self._pp_send_work = handles[1:]
+
+        if _skew:
+            _pp = get_pp_group().rank_in_group
+            _tp = get_tp_group().rank_in_group
+            gfx906_skew_log.log_worker(
+                _pp, _tp, total=int(scheduler_output.total_num_scheduled_tokens),
+                nreq=len(scheduler_output.num_scheduled_tokens),
+                wait_prev_ms=round(_wait_prev_ms, 4),
+                irecv_ms=round(_irecv_ms, 4),
+                model_ms=round(_model_ms, 4),
+                isend_ms=round(_isend_ms, 4),
+            )
 
         if self.use_v2_model_runner and self.model_runner.is_pooling_model:
             return self.model_runner.pool()  # type: ignore

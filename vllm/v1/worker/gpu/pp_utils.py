@@ -5,8 +5,12 @@
 from collections import deque
 from dataclasses import dataclass
 
+import time
+
 import numpy as np
 import torch
+
+from vllm import gfx906_skew_log
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
@@ -130,10 +134,14 @@ class PPHandler:
         """
         if not self.queue:
             return None
+        _t0 = time.perf_counter()
         slot = self.queue.popleft()
         # Reserve this step's slot; `receive` overwrites it if applicable.
         self.queue.append(None)
         if slot is None:
+            if gfx906_skew_log.enabled():
+                _pp = get_pp_group().rank_in_group
+                gfx906_skew_log.log_worker(_pp, -1, kind="get_prev", has_slot=False, ms=round((time.perf_counter()-_t0)*1e3, 4))
             return None
 
         # Skip requests which did not need sampled output and/or those already
@@ -144,12 +152,17 @@ class PPHandler:
         if exclude_mask.any():
             if exclude_mask.all():
                 # No states require update anymore.
+                if gfx906_skew_log.enabled():
+                    _pp = get_pp_group().rank_in_group
+                    gfx906_skew_log.log_worker(_pp, -1, kind="get_prev", has_slot=True, all_excluded=True, ms=round((time.perf_counter()-_t0)*1e3, 4))
                 return None
             # Filter excluded request indices.
             idx_mapping_np = np.where(exclude_mask, -1, slot.idx_mapping_np)
             idx_mapping = async_tensor_h2d(idx_mapping_np, device=self.device)
 
+        _t_wait = time.perf_counter()
         self.main_stream.wait_event(slot.event)
+        _wait_ms = (time.perf_counter() - _t_wait) * 1e3
         if slot.draft_tokens is not None and draft_tokens_to_update is not None:
             draft_tokens = slot.draft_tokens
             draft_idx_mapping = slot.idx_mapping
@@ -162,6 +175,12 @@ class PPHandler:
                 )
             draft_tokens_to_update[draft_idx_mapping] = draft_tokens
 
+        if gfx906_skew_log.enabled():
+            _pp = get_pp_group().rank_in_group
+            gfx906_skew_log.log_worker(_pp, -1, kind="get_prev", has_slot=True,
+                wait_ms=round(_wait_ms, 4),
+                ms=round((time.perf_counter()-_t0)*1e3, 4),
+                n=len(slot.idx_mapping_np))
         return dict(
             sampled_tokens=slot.sampled_tokens,
             num_sampled=slot.num_sampled,
@@ -194,6 +213,7 @@ class PPHandler:
         if need_sampled_mask is None:
             # Leave this step's reserved slot as None.
             return False
+        _t0 = time.perf_counter()
 
         # Snapshot the per-slot generation counter so a later free of any of
         # these RequestStates request indices is detectable at consume time.
@@ -242,6 +262,10 @@ class PPHandler:
             gen_at_receive_np,
             draft_tokens,
         )
+        if gfx906_skew_log.enabled():
+            _pp = get_pp_group().rank_in_group
+            gfx906_skew_log.log_worker(_pp, -1, kind="receive",
+                ms=round((time.perf_counter()-_t0)*1e3, 4), n=input_batch.num_reqs)
         return bool(need_sampled_mask.all())
 
     def broadcast(
@@ -258,6 +282,7 @@ class PPHandler:
 
         assert sampled_token_ids.dtype == torch.int64
 
+        _t0 = time.perf_counter()
         if current_platform.is_xpu():
             self.main_stream.synchronize()
 
@@ -278,3 +303,7 @@ class PPHandler:
             )
             for tensor in (sampled_token_ids, num_sampled, num_rejected):
                 tensor.record_stream(self.broadcast_stream)
+        if gfx906_skew_log.enabled():
+            _pp = get_pp_group().rank_in_group
+            gfx906_skew_log.log_worker(_pp, -1, kind="broadcast",
+                ms=round((time.perf_counter()-_t0)*1e3, 4), n=input_batch.num_reqs)
