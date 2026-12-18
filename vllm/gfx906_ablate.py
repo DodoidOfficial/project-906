@@ -11,8 +11,7 @@ WHY THIS EXISTS
     replays kernels and the host does nothing. An eager-mode hook ledger
     therefore measures a different program. That is exactly how "MoE is 76 % of
     the step" was produced and then quoted for three rounds: the R5 artifact
-    (``/home/user/tmp-gfx906-native/prof_out.json``, boot log
-    ``prof_boot12.log`` ``enforce_eager=True``) sums its buckets to 420.4 ms/step
+    (an eager-mode profile capture, boot log with ``enforce_eager=True``) sums its buckets to 420.4 ms/step
     against a 257.5 ms wall step in the *same* boot, counts 121.8 MoE calls per
     step where serving runs 44, and prices a MoE call at 2 330 us against the
     ~110 us the kernels actually need (measured, graph-replayed,
@@ -22,7 +21,7 @@ WHY THIS EXISTS
 
     The same argument kills any *runtime* toggle of a seam: whether a kernel
     runs is decided at capture time, so the mask is parsed ONCE, at import, and
-    each arm needs its own boot + capture. ``~/vllm-native/_glm53_ablate.py``
+    each arm needs its own boot + capture. ``tools/gfx906_fence/_glm53_ablate.py``
     already boots one server per arm, so arms cost ~10 min each and there is no
     cheaper honest option.
 

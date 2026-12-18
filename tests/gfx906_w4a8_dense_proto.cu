@@ -8,7 +8,7 @@
 #include <cstdlib>
 #include <vector>
 
-#include "/home/user/vllm-gfx906-mobydick/csrc/rocm/w4a8_gemm_gfx906.cuh"
+#include "../../csrc/rocm/w4a8_gemm_gfx906.cuh"
 
 using namespace vllm::w4a8_gfx906;
 

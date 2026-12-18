@@ -22,7 +22,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "/home/user/vllm-gfx906-mobydick/csrc/rocm/gfx906_dot4.h"
+#include "../../csrc/rocm/gfx906_dot4.h"
 
 // v_dot8_i32_i4: two packed i32 operands, each holding EIGHT signed 4-bit
 // values, accumulating into int32. Verified on an MI50: same-lane, signed.

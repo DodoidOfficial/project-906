@@ -23,12 +23,14 @@ import os
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = r"""
 #include <hip/hip_runtime.h>
 #include <cstdio>
 #include <cstdint>
-#include "/home/user/vllm-gfx906-mobydick/csrc/rocm/gfx906_dot4.h"
+#include "__GFX906_DOT4_HEADER__"
 
 // Reference int4b8 -> (q - zero), per nibble, for one packed word.
 __device__ __host__ void ref_unpack(uint32_t qw, uint32_t zw, int8_t out[8]) {
@@ -45,7 +47,7 @@ __global__ void k_dot(int32_t a, int32_t b, int32_t* out) {
 
 __global__ void k_dot_ilp4(int32_t a, int32_t b, int32_t* out) {
   int32_t c0 = 0, c1 = 0, c2 = 0, c3 = 0;
-  gfx906_dot4_i8_ilp4(a, b, c0, c1, c2, c3);
+  gfx906_dot4_i8_ilp4(a, b, a, b, a, b, a, b, c0, c1, c2, c3);
   out[0] = c0; out[1] = c1; out[2] = c2; out[3] = c3;
 }
 
@@ -167,17 +169,19 @@ def main() -> int:
         src = os.path.join(td, "dot4_prim.cu")
         exe = os.path.join(td, "dot4_prim")
         with open(src, "w") as f:
-            f.write(SRC)
+            f.write(SRC.replace("__GFX906_DOT4_HEADER__",
+                                str(REPO_ROOT / "csrc/rocm/gfx906_dot4.h")))
+        clangxx = os.environ.get("GFX906_CLANGXX", "/usr/bin/clang++-21")
+        libdir = os.environ.get("GFX906_LIBDIR", "/usr/lib/x86_64-linux-gnu")
         cmd = [
-            "/home/user/rocm-debian/bin/clang++-21", "-x", "hip",
-            "--offload-arch=gfx906", "-nogpulib", "-O3", src, "-o", exe,
-            "-L/home/user/rocm-debian/lib", "-lamdhip64",
-            "-Wl,-rpath,/home/user/rocm-debian/lib",
+            clangxx, "-x", "hip", "--offload-arch=gfx906", "-nogpulib",
+            "-O3", src, "-o", exe, f"-L{libdir}", "-lamdhip64",
+            f"-Wl,-rpath,{libdir}",
         ]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             print("COMPILE FAILED:")
-            print(r.stderr[-3000:])
+            print(r.stderr)
             return 1
         run = subprocess.run([exe], capture_output=True, text=True,
                              env={**os.environ, "HIP_VISIBLE_DEVICES": "0"})

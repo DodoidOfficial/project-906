@@ -1255,7 +1255,7 @@ void launch_moe_gemm_q4_v3(
 //   In serving that shows up as a model that is not reproducible at
 //   temperature=0: identical prompts drift by ~0.04 nats of logprob at 5 tokens
 //   and ~0.8 nats at 15K, and greedy decoding changes its answer.
-//   See ~/vllm-native/FINDINGS-longctx-nondeterminism.md.
+//   See the long-context nondeterminism findings under docs/gfx906/.
 //
 // WHAT IT DOES
 //   No atomics anywhere, and a fixed reduction order at every level:

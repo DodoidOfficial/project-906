@@ -33,7 +33,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "/home/user/vllm-gfx906-mobydick/csrc/rocm/gfx906_dot4.h"
+#include "../../csrc/rocm/gfx906_dot4.h"
 
 // ---- the fp16 path's helpers, copied verbatim from moe_q_gemm_gfx906.cu ----
 __forceinline__ __device__ void prep_zero_scale_fp16(uint32_t zero, half scale,
