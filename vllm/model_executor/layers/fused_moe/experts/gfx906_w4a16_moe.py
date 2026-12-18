@@ -21,6 +21,8 @@ import torch
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm import _custom_ops as ops
 from vllm import envs
+from vllm import gfx906_ablate as _ablate
+from vllm import gfx906_step_timer
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEActivationFormat,
     FusedMoEExpertsModular,
@@ -47,6 +49,24 @@ else:
 def _has_gfx906_moe_op() -> bool:
     return hasattr(torch.ops, "_rocm_C") and hasattr(
         torch.ops._rocm_C, "moe_gptq_gemm_gfx906"
+    )
+
+
+def _use_w4a8_prefill(
+    block_size_m: int,
+    size_k: int,
+    size_n: int,
+    zero_offset: int,
+    groups: int,
+) -> bool:
+    return (
+        os.environ.get("VLLM_GFX906_W4A8_MOE_PREFILL", "1")[:1] == "1"
+        and block_size_m == 8
+        and zero_offset == 0
+        and size_k % 128 == 0
+        and size_k // 128 == groups
+        and size_n % 512 == 0
+        and hasattr(torch.ops._rocm_C, "moe_gptq_gemm_w4a8_gfx906")
     )
 
 
@@ -101,6 +121,48 @@ def _use_fused_align_m1(
         and (global_num_experts, topk_ids.size(1)) in _ALIGN_M1_SHAPES
         and topk_ids.dtype == torch.int32
     )
+
+
+_DIRECT_ARANGE_CACHE: dict[torch.device, torch.Tensor] = {}
+_DIRECT_NTP_CACHE: dict[tuple[torch.device, int], torch.Tensor] = {}
+
+
+def _direct_arange(device: torch.device) -> torch.Tensor:
+    t = _DIRECT_ARANGE_CACHE.get(device)
+    if t is None:
+        t = torch.arange(32, dtype=torch.int32, device=device)
+        _DIRECT_ARANGE_CACHE[device] = t
+    return t
+
+
+def _direct_ntp(device: torch.device, em: int) -> torch.Tensor:
+    key = (device, em)
+    t = _DIRECT_NTP_CACHE.get(key)
+    if t is None:
+        t = torch.tensor([em], dtype=torch.int32, device=device)
+        _DIRECT_NTP_CACHE[key] = t
+    return t
+
+
+def _use_direct_topk(
+    device: torch.device,
+    block_size_m: int,
+    em: int,
+    expert_map: torch.Tensor | None,
+) -> bool:
+    """Zero-align direct-topk routing for BM=1 decode (VLLM_GFX906_MOE_DIRECT_TOPK=1)."""
+    if (
+        os.environ.get("VLLM_GFX906_MOE_DIRECT_TOPK", "1") != "1"
+        or block_size_m != 1
+        or em > 32
+        or expert_map is not None
+    ):
+        return False
+    if torch.cuda.is_current_stream_capturing() and (
+        device not in _DIRECT_ARANGE_CACHE or (device, em) not in _DIRECT_NTP_CACHE
+    ):
+        return False
+    return True
 
 
 def _moe_align_block_size_fused_m1(
@@ -265,6 +327,25 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         # That holds here ONLY because apply() zeroes fused_out and runs gemm2
         # after the activation has fully consumed w1_out — do not reorder.
         # (workspace2 is a separate allocation.)
+        if (
+            self._m6_path(
+                M=M, N=N, K=K, topk=topk, activation=activation,
+                expert_map=None, apply_router_weight_on_input=False,
+            )
+            or self._fused2_path(
+                M=M, N=N, K=K, topk=topk, activation=activation,
+                expert_map=None, apply_router_weight_on_input=False,
+            )
+        ):
+            # Path 6 (fused act+gemm2+reduce) reads the gemm1 output *while*
+            # other CTAs are direct-storing `output`, so the two must not share
+            # storage: gemm1's output moves to workspace2, which this path
+            # otherwise never writes (there is no separate activation buffer).
+            return (
+                (M * topk, N),
+                (M * topk, N),
+                (M, K),
+            )
         return (
             (M * topk, N),
             (M * topk, self.adjust_N_for_activation(N, activation)),
@@ -274,6 +355,186 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
     def finalize_weight_and_reduce_impl(self) -> TopKWeightAndReduceNoOP:
         # The w2 kernel applies router weights and reduces over top-k itself.
         return TopKWeightAndReduceNoOP()
+
+    def _gemm1_v2_direct_store(
+        self, M: int, N: int, K: int, block_size_m: int
+    ) -> bool:
+        """True iff the C++ gemm1 dispatch takes the v2 direct-store kernel
+        (dispatch_moe_gemm_q4 path 4), i.e. w1_out is fully overwritten and
+        needs no pre-zero.
+
+        MUST stay in sync with dispatch_moe_gemm_q4 in
+        csrc/rocm/moe_q_gemm_gfx906.cu (case 1 / output_topk==0). Default-safe:
+        any uncertainty returns False so the zero is kept (correct, slower).
+        """
+        g1v3 = os.environ.get("VLLM_GFX906_MOE_G1V3", "")[:1]
+        if (
+            (g1v3 in ("1", "2") or (g1v3 == "m" and M >= 2))
+            and block_size_m == 1
+            and K == 4096
+            and N % 64 == 0
+        ):
+            try:
+                groups = self.quant_config.w1_scale.size(1)
+            except (AttributeError, TypeError):
+                return False
+            return groups > 0 and (K // groups) % 32 == 0
+        if os.environ.get("VLLM_GFX906_MOE_G1V2", "")[:1] == "0":
+            return False
+        if (
+            block_size_m == 8
+            and os.environ.get("VLLM_GFX906_MOE_PREFILL_NOKSPLIT", "")[:1] == "1"
+            and os.environ.get("VLLM_GFX906_MOE_NPT", "")[:1] != "4"
+            and K % 64 == 0
+            and N % 128 == 0
+        ):
+            return True
+        if block_size_m != 1:
+            # gemm1 v2 fires for the whole block_size_m==1 bucket (em<=32, i.e.
+            # M<=4 at topk=8 -- includes MTP-on M=3 verify). The v2 kernel's
+            # grid covers all em rows, so w1_out is fully direct-stored for any
+            # such M; the zero is redundant. C++ dispatch keys on the same
+            # (case 1 / output_topk==0) with no M check, so this stays in sync.
+            return False
+        if K != 4096 or N % 128 != 0 or (K // 8) % 32 != 0:
+            return False
+        try:
+            groups = self.quant_config.w1_scale.size(1)
+        except (AttributeError, TypeError):
+            return False
+        return groups > 0 and (K // groups) % 32 == 0
+
+    def _m6_path(
+        self,
+        *,
+        M: int,
+        N: int,
+        K: int,
+        topk: int,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+    ) -> bool:
+        if os.environ.get("VLLM_GFX906_MOE_M6", "1")[:1] != "1":
+            return False
+        if not (3 <= M <= 4) or K != 4096 or N != 1024 or topk != 8:
+            return False
+        if expert_map is not None or apply_router_weight_on_input or self.zero_offset != 0:
+            return False
+        if activation != MoEActivation.SILU:
+            return False
+        cfg = getattr(self, "activation_config", None)
+        if cfg is None or cfg.beta != 0.0:
+            return False
+        if (
+            (self.quant_config.w1_zp is not None and self.quant_config.w1_zp.numel() != 0)
+            or (self.quant_config.w2_zp is not None and self.quant_config.w2_zp.numel() != 0)
+        ):
+            return False
+        return (
+            hasattr(torch.ops._rocm_C, "moe_gemm1_m9_gfx906")
+            and hasattr(torch.ops._rocm_C, "moe_fused2_m9_res_gfx906")
+        )
+
+    def _fused2_path(
+        self,
+        *,
+        M: int,
+        N: int,
+        K: int,
+        topk: int,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+    ) -> bool:
+        """True iff this call runs the fused activation+gemm2+topk-reduce
+        kernel (dispatch path 6, `VLLM_GFX906_MOE_FUSED2=1`, opt-in).
+
+        This predicate OWNS the decision (unlike the Change A/B pairs, where C++
+        and Python each computed it): the caller has to make three coupled
+        changes at once — skip the activation launch, skip `output.zero_()`, and
+        give gemm1 a buffer that does not alias `output` — so the C++ side takes
+        the flag as an instruction and hard-fails on a shape it cannot serve
+        rather than silently falling back onto a path that would read an
+        un-activated buffer. Keep the shape checks below in sync with
+        `dispatch_moe_gemm_q4` (fused2 branch) in
+        csrc/rocm/moe_q_gemm_gfx906.cu; default-safe (False keeps the shipped
+        chain).
+        """
+        if os.environ.get("VLLM_GFX906_MOE_FUSED2", "1")[:1] != "1":
+            return False
+        if activation != MoEActivation.SILU:
+            return False
+        cfg = getattr(self, "activation_config", None)
+        # The kernel carries clamp_limit + alpha only; a beta (swiglu beta) or
+        # any other activation tweak stays on the unfused path.
+        if cfg is None or cfg.beta != 0.0:
+            return False
+        if expert_map is not None or apply_router_weight_on_input:
+            # expert_map != None means EP: the kernel indexes the local expert
+            # tables with the global topk id. apply_router_weight_on_input means
+            # the router weight belongs on gemm1, but path 6 folds it into the
+            # top-k reduce.
+            return False
+        em = M * topk
+        if _block_size_m_for(M, topk) != 1 or em > 32 or topk > 64:
+            # block_size_m == 1 is the em <= 32 decode bucket; the kernel
+            # recovers the per-token slot list with a single ballot (<= 64
+            # candidate positions) and needs one wave per slot round.
+            return False
+        g2_k = self.adjust_N_for_activation(N, activation)  # gemm2 contraction
+        g2_n = K                                            # gemm2 output
+        max_g2_k = (
+            512
+            if M == 1
+            and os.environ.get("VLLM_GFX906_MOE_FUSED2_TP4", "")[:1] == "1"
+            else 256
+        )
+        if os.environ.get("VLLM_GFX906_MOE_FUSED2_V2", "")[:1] in ("1", "2"):
+            if g2_k < 32 or g2_k > max_g2_k or g2_k % 32 != 0:
+                return False
+            if g2_n % 64 != 0:
+                return False
+        else:
+            if g2_k < 32 or g2_k > max_g2_k or g2_k % 32 != 0:
+                return False
+            npt = 4 if os.environ.get("VLLM_GFX906_MOE_NPT", "")[:1] == "4" else 2
+            if g2_n % (64 * npt) != 0:
+                return False
+        try:
+            groups2 = self.quant_config.w2_scale.size(1)
+        except (AttributeError, TypeError):
+            return False
+        return groups2 > 0 and (g2_k // groups2) % 32 == 0
+
+    def _gemm2_v3_direct_store(
+        self, M: int, N: int, K: int, block_size_m: int,
+        activation: "MoEActivation",
+    ) -> bool:
+        """True iff gemm2 dispatch takes the v3 single-CTA-per-token kernel
+        (path 5), i.e. `output` is fully direct-stored and needs no pre-zero.
+        MUST stay in sync with dispatch_moe_gemm_q4 in
+        csrc/rocm/moe_q_gemm_gfx906.cu. Default-safe: returns False (keeps the
+        zero) on any uncertainty. Opt-in only (VLLM_GFX906_MOE_G2V3=1).
+        """
+        if os.environ.get("VLLM_GFX906_MOE_G2V3", "")[:1] != "1":
+            return False
+        if block_size_m != 1 or M != 1:
+            return False
+        g2_k = self.adjust_N_for_activation(N, activation)  # gemm2 contraction
+        g2_n = K                                            # gemm2 output
+        if (
+            g2_k % 256 != 0
+            or g2_k > 512
+            or g2_n % 256 != 0
+            or (g2_k // 8) % 32 != 0
+        ):
+            return False
+        try:
+            groups2 = self.quant_config.w2_scale.size(1)
+        except (AttributeError, TypeError):
+            return False
+        return groups2 > 0 and (g2_k // groups2) % 32 == 0
 
     def apply(
         self,
@@ -313,6 +574,65 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             f"got {hidden_states.dtype}"
         )
 
+        # Marginal-cost seam (VLLM_GFX906_ABLATE=moe_kernels): no align / gemm1 /
+        # act / gemm2 launches. The memset is not lazy padding -- `output` is
+        # read by the MoE all-reduce downstream, and the validation asserts
+        # above stay live so the arm remains shape-faithful. Read
+        # vllm/gfx906_ablate.py before quoting a number from this arm.
+        if _ablate.on("moe_kernels"):
+            output.zero_()
+            return
+
+        if self._m6_path(
+            M=M, N=N, K=K, topk=topk, activation=activation,
+            expert_map=expert_map,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        ):
+            em = M * topk
+            empty_zp = torch.empty(
+                0, dtype=torch.int32, device=hidden_states.device
+            )
+            topk_ids_i32 = (
+                topk_ids
+                if topk_ids.dtype == torch.int32
+                else topk_ids.to(torch.int32)
+            )
+            topk_w_f32 = (
+                topk_weights
+                if topk_weights.dtype == torch.float32
+                else topk_weights.to(torch.float32)
+            )
+            w1_out = _resize_cache(workspace2, (em, N))
+            act_cfg = self.activation_config
+            clamp_limit = (
+                -1.0
+                if act_cfg.clamp_limit is None
+                else float(act_cfg.clamp_limit)
+            )
+            with gfx906_step_timer.region("moe_gemm1"):
+                torch.ops._rocm_C.moe_gemm1_m9_gfx906(
+                    hidden_states,
+                    w1,
+                    self.quant_config.w1_scale,
+                    empty_zp,
+                    topk_ids_i32,
+                    w1_out,
+                )
+            with gfx906_step_timer.region("moe_gemm2"):
+                torch.ops._rocm_C.moe_fused2_m9_res_gfx906(
+                    w1_out,
+                    w2,
+                    self.quant_config.w2_scale,
+                    empty_zp,
+                    topk_w_f32,
+                    topk_ids_i32,
+                    clamp_limit,
+                    float(act_cfg.alpha),
+                    None,
+                    output,
+                )
+            return
+
         # BM=8 (NPT=2, 3 blocks/CU) beats BM=16 at prefill sizes: measured
         # M=512 w13 2917->2247us, M=128 1811->933us. BM=8 loses below em~1024
         # (padding waste), so the mid bucket stays at BM=4.
@@ -346,7 +666,15 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
                 "without expert parallelism."
             )
 
-        if _use_fused_align_m1(
+        if _use_direct_topk(topk_ids.device, block_size_m, em, expert_map):
+            sorted_token_ids = _direct_arange(topk_ids.device)[:em]
+            expert_ids = (
+                topk_ids.reshape(-1)
+                if topk_ids.dtype == torch.int32
+                else topk_ids.reshape(-1).to(torch.int32)
+            )
+            num_tokens_post_padded = _direct_ntp(topk_ids.device, em)
+        elif _use_fused_align_m1(
             topk_ids, block_size_m, global_num_experts, expert_map
         ):
             sorted_token_ids, expert_ids, num_tokens_post_padded = (
@@ -361,6 +689,20 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
                 )
             )
 
+        # Path 6 (opt-in VLLM_GFX906_MOE_FUSED2=1): the activation, the gemm2
+        # and the router-weighted top-k reduce collapse into one launch that
+        # reads gemm1's [gate | up] output and direct-stores the reduced row.
+        # Computed once here because it drives THREE things below (gemm1's
+        # output buffer, whether the activation runs, whether `output` is
+        # zeroed) — they must not disagree. See
+        # csrc/rocm/moe_q_gemm_gfx906.cu (fused2 branch) + docs/gfx906/glm53-flash.md.
+        fused2 = self._fused2_path(
+            M=M, N=N, K=K, topk=topk, activation=activation,
+            expert_map=expert_map,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        )
+        act_cfg = self.activation_config
+
         empty_topk_w = torch.empty(0, dtype=torch.float32,
                                    device=hidden_states.device)
         if apply_router_weight_on_input:
@@ -370,49 +712,119 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
             w1_tw = empty_topk_w
             w2_tw = topk_weights.view(-1).float()
 
-        # --- gemm1: [M, K] -> [M*topk, N] (atomic into zeroed workspace) ---
-        w1_out = _resize_cache(workspace13, (em, N))
-        w1_out.zero_()
-        ops.moe_gptq_gemm_gfx906(
-            hidden_states,
-            w1_out,
-            w1,
-            self.quant_config.w1_scale,
-            self.quant_config.w1_zp,
-            w1_tw,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            topk,
-            block_size_m,
-            apply_router_weight_on_input,
-            0,
-            self.zero_offset,
+        # --- gemm1: [M, K] -> [M*topk, N] ---
+        # Skips the pre-zero when the v2 direct-store gemm1 kernel runs (it
+        # overwrites every w1_out cell once, no K-split atomics); see
+        # _gemm1_v2_direct_store and csrc/rocm/moe_q_gemm_gfx906.cu. Default
+        # legacy path still zeroes.
+        # On path 6 gemm1's output must NOT live in workspace13: that storage is
+        # aliased onto `output` (see workspace_shapes), and the fused kernel
+        # reads rows of it while other CTAs are still writing their output rows.
+        # workspace2 is a separate allocation and this path never uses it for
+        # the activation.
+        w1_out = _resize_cache(
+            workspace2 if fused2 else workspace13, (em, N)
         )
+        if not self._gemm1_v2_direct_store(M, N, K, block_size_m):
+            w1_out.zero_()
+        w1_groups = int(self.quant_config.w1_scale.size(1))
+        with gfx906_step_timer.region("moe_gemm1"):
+          if _use_w4a8_prefill(block_size_m, K, N, self.zero_offset, w1_groups):
+            torch.ops._rocm_C.moe_gptq_gemm_w4a8_gfx906(
+              hidden_states,
+              w1_out,
+              w1,
+              self.quant_config.w1_scale,
+              self.quant_config.w1_zp,
+              w1_tw,
+              sorted_token_ids,
+              expert_ids,
+              num_tokens_post_padded,
+              topk,
+              block_size_m,
+              apply_router_weight_on_input,
+              0,
+              self.zero_offset,
+            )
+          else:
+            ops.moe_gptq_gemm_gfx906(
+              hidden_states,
+              w1_out,
+              w1,
+              self.quant_config.w1_scale,
+              self.quant_config.w1_zp,
+              w1_tw,
+              sorted_token_ids,
+              expert_ids,
+              num_tokens_post_padded,
+              topk,
+              block_size_m,
+              apply_router_weight_on_input,
+              0,
+              self.zero_offset,
+            )
 
         # --- activation: [M*topk, N] -> [M*topk, N/2] ---
-        act_out = _resize_cache(
-            workspace2, (em, self.adjust_N_for_activation(N, activation))
-        )
-        self.activation(activation, act_out, w1_out)
+        # Path 6 folds this into the gemm2 launch (in-LDS, same fp32 math as
+        # silu_and_mul_with_clamp), so no buffer and no launch.
+        if fused2:
+            act_out = w1_out
+        else:
+            act_out = _resize_cache(
+                workspace2, (em, self.adjust_N_for_activation(N, activation))
+            )
+            self.activation(activation, act_out, w1_out)
 
         # --- gemm2: [M*topk, N/2] -> [M, K] (fused weight + reduce) ---
         # output may alias workspace13's storage (see workspace_shapes):
         # safe because the activation above has finished reading w1_out.
-        output.zero_()
-        ops.moe_gptq_gemm_gfx906(
-            act_out,
-            output,
-            w2,
-            self.quant_config.w2_scale,
-            self.quant_config.w2_zp,
-            w2_tw,
-            sorted_token_ids,
-            expert_ids,
-            num_tokens_post_padded,
-            1,
-            block_size_m,
-            not apply_router_weight_on_input,
-            topk,
-            self.zero_offset,
-        )
+        # Skips the pre-zero when the v3 single-CTA-per-token gemm2 runs (it
+        # direct-stores the reduced row); see _gemm2_v3_direct_store.
+        if not (
+            fused2
+            or self._gemm2_v3_direct_store(M, N, K, block_size_m, activation)
+        ):
+            output.zero_()
+        w2_k = self.adjust_N_for_activation(N, activation)
+        w2_n = K
+        w2_groups = int(self.quant_config.w2_scale.size(1))
+        with gfx906_step_timer.region("moe_gemm2"):
+          if not fused2 and _use_w4a8_prefill(
+            block_size_m, w2_k, w2_n, self.zero_offset, w2_groups
+          ):
+            torch.ops._rocm_C.moe_gptq_gemm_w4a8_gfx906(
+              act_out,
+              output,
+              w2,
+              self.quant_config.w2_scale,
+              self.quant_config.w2_zp,
+              w2_tw,
+              sorted_token_ids,
+              expert_ids,
+              num_tokens_post_padded,
+              1,
+              block_size_m,
+              not apply_router_weight_on_input,
+              topk,
+              self.zero_offset,
+            )
+          else:
+            ops.moe_gptq_gemm_gfx906(
+              act_out,
+              output,
+              w2,
+              self.quant_config.w2_scale,
+              self.quant_config.w2_zp,
+              w2_tw,
+              sorted_token_ids,
+              expert_ids,
+              num_tokens_post_padded,
+              1,
+              block_size_m,
+              not apply_router_weight_on_input,
+              topk,
+              self.zero_offset,
+              -1.0 if act_cfg.clamp_limit is None else float(act_cfg.clamp_limit),
+              float(act_cfg.alpha),
+              fused2,
+            )

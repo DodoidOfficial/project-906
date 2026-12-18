@@ -1114,10 +1114,21 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_custom_ar, custom_ar) {
   custom_ar.def("dispose(int fa) -> ()");
   custom_ar.def("meta_size() -> int");
   custom_ar.def("register_buffer(int fa, int[] ipc_tensors) -> ()");
+  // Payload slots for the gfx906 pull all-reduce: a separate, CACHED IPC
+  // allocation, distinct from the uncached block that carries the polled sequence
+  // numbers. See csrc/custom_collective_common.cuh (PullData).
+  custom_ar.def("set_pull_buffers(int fa, int[] pull_ptrs) -> ()");
+  custom_ar.def("set_pull_stats(int fa, int stats) -> ()");
+  custom_ar.def("pull_stats_fields(int fa) -> int");
   custom_ar.def("get_graph_buffer_ipc_meta(int fa) -> (int[], int[])");
   custom_ar.def(
       "register_graph_buffers(int fa, int[][] handles, int[][] offsets) -> ()");
-  custom_ar.def("allocate_shared_buffer_and_handle(int size) -> (int, Tensor)");
+  // uncached is required to be passed explicitly: the stable boxed impl cannot
+  // synthesise a default, and silently defaulting it either way would decide
+  // cross-link read bandwidth for a caller that never asked.
+  custom_ar.def(
+      "allocate_shared_buffer_and_handle(int size, bool uncached) -> "
+      "(int, Tensor)");
   custom_ar.def("open_mem_handle(Tensor mem_handle) -> int");
   custom_ar.def("free_shared_buffer(int ptr) -> ()");
 }
@@ -1135,6 +1146,9 @@ STABLE_TORCH_LIBRARY_IMPL(_C_custom_ar, CompositeExplicitAutograd, custom_ar) {
   custom_ar.impl("dispose", TORCH_BOX(&dispose));
   custom_ar.impl("meta_size", TORCH_BOX(&meta_size));
   custom_ar.impl("register_buffer", TORCH_BOX(&register_buffer));
+  custom_ar.impl("set_pull_buffers", TORCH_BOX(&set_pull_buffers));
+  custom_ar.impl("set_pull_stats", TORCH_BOX(&set_pull_stats));
+  custom_ar.impl("pull_stats_fields", TORCH_BOX(&pull_stats_fields));
   custom_ar.impl("get_graph_buffer_ipc_meta",
                  TORCH_BOX(&get_graph_buffer_ipc_meta));
   custom_ar.impl("register_graph_buffers", TORCH_BOX(&register_graph_buffers));

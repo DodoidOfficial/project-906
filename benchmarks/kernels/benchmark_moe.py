@@ -11,9 +11,25 @@ from datetime import datetime
 from itertools import product
 from typing import Any, TypedDict
 
-import ray
 import torch
-from ray.experimental.tqdm_ray import tqdm
+try:
+    import ray
+    from ray.experimental.tqdm_ray import tqdm
+except ImportError:  # ray only needed for the multi-GPU driver in main()
+    from tqdm.auto import tqdm
+
+    class _RayShim:
+        """Identity stand-in so @ray.remote(...) decorators are no-ops."""
+
+        @staticmethod
+        def remote(*args, **kwargs):
+            if len(args) == 1 and callable(args[0]) and not kwargs:
+                return args[0]  # bare @ray.remote
+            def _deco(cls):
+                return cls
+            return _deco
+
+    ray = _RayShim()  # type: ignore[assignment]
 
 from vllm.model_executor.layers.fused_moe import fused_topk
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation

@@ -23,6 +23,7 @@ import zmq
 import vllm.envs as envs
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.config.pooler import POOLER_CONFIG_LOG_FIELDS
+from vllm import gfx906_host_timer
 from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
@@ -243,6 +244,21 @@ class EngineCore:
             self.step if self.batch_queue is None else self.step_with_batch_queue
         )
         self.async_scheduling = vllm_config.scheduler_config.async_scheduling
+        # Host-side engine-loop timer (VLLM_GFX906_HOST_TIMER=1). Provenance first: the
+        # split below only means what the pass says it means if the reader can see which
+        # step path ran and whether speculation was on -- the k=0 control is what made the
+        # 7 ms host gap in 20261128-1636 credible, so label the condition every time.
+        gfx906_host_timer.note(
+            "step_fn", self.step_fn.__name__,
+        )
+        gfx906_host_timer.note("spec",
+                               bool(self.use_spec_decode))
+        gfx906_host_timer.note(
+            "spec_k",
+            getattr(vllm_config.speculative_config, "num_speculative_tokens", 0) or 0)
+        gfx906_host_timer.note("async_sched", bool(self.async_scheduling))
+        gfx906_host_timer.note("tp", vllm_config.parallel_config.tensor_parallel_size)
+        gfx906_host_timer.install()
 
         self.aborts_queue = queue.Queue[list[str]]()
 
@@ -664,25 +680,42 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
-        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-        future = self.model_executor.execute_model(scheduler_output, non_block=True)
-        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+        # Regions here are the host half of a decode step: everything between the wall
+        # clock's step bracket that is NOT the device. `wait_model` is the one region that
+        # is mostly waiting rather than working, which is why the report prints
+        # "step EXCLUDING wait_model" against the wall-minus-span gap.
+        with gfx906_host_timer.region("schedule"):
+            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        # RPC dispatch to the TP workers. With multiproc this serialises scheduler_output
+        # once per worker, so it is host work even though it looks like a launch.
+        with gfx906_host_timer.region("exec_submit"):
+            future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        with gfx906_host_timer.region("grammar_bitmask"):
+            grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
+            gfx906_host_timer.region("wait_model"),
             self.capture_iteration_details(scheduler_output) as iteration_details,
             self.log_error_detail(scheduler_output),
         ):
             model_output = future.result()
             if model_output is None:
-                model_output = self.model_executor.sample_tokens(grammar_output)
+                with gfx906_host_timer.region("sample_tokens"):
+                    model_output = self.model_executor.sample_tokens(grammar_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
-        self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
-        self._attach_iteration_details(engine_core_outputs, iteration_details)
-        self._attach_weight_version(engine_core_outputs)
+        with gfx906_host_timer.region("aborts"):
+            self._process_aborts_queue()
+        # Rejection bookkeeping lives here: with MTP this walks the k+1 proposed tokens per
+        # request and truncates KV for the rejects. The k=0 arm has nothing to reject, which
+        # is one of the reasons its host gap was 0.9% instead of 17%.
+        with gfx906_host_timer.region("update_from_output"):
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
+        with gfx906_host_timer.region("attach_details"):
+            self._attach_iteration_details(engine_core_outputs, iteration_details)
+            self._attach_weight_version(engine_core_outputs)
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
@@ -691,9 +724,15 @@ class EngineCore:
         # so we update draft token ids in the worker process and don't
         # need to update draft token ids here.
         if self.check_for_draft_tokens and not self.async_scheduling and model_executed:
-            draft_token_ids = self.model_executor.take_draft_token_ids()
+            # Suspect no. 1 for the ~7 ms/step that appears only when speculating: a SECOND
+            # collective_rpc per step, purely to fetch the draft tokens the worker already
+            # had. It is bracketed separately from the scheduler update it feeds so a window
+            # can tell "IPC round trip" from "per-request bookkeeping".
+            with gfx906_host_timer.region("draft_take_rpc"):
+                draft_token_ids = self.model_executor.take_draft_token_ids()
             if draft_token_ids is not None:
-                self.scheduler.update_draft_token_ids(draft_token_ids)
+                with gfx906_host_timer.region("draft_update"):
+                    self.scheduler.update_draft_token_ids(draft_token_ids)
 
     def step_with_batch_queue(
         self,
@@ -722,11 +761,21 @@ class EngineCore:
         model_executed = False
         deferred_scheduler_output = None
         if self.scheduler.has_requests():
-            scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
-            with self.log_error_detail(scheduler_output):
-                exec_future = self.model_executor.execute_model(
-                    scheduler_output, non_block=True
+            # Same region names as step(), because the split is only readable if the two
+            # step paths report the same rows. This is the path that actually runs on this
+            # box: async scheduling is ON by default here (window 20261128-1834 reported
+            # `async_sched=True step_fn=step_with_batch_queue`), so step() -- and every
+            # region I first put inside it -- never executed. Coverage told us: the first
+            # pass attributed 99.9% of the step to `step_fn` with no children at all.
+            with gfx906_host_timer.region("schedule"):
+                scheduler_output = self.scheduler.schedule(
+                    self._should_throttle_prefills()
                 )
+            with gfx906_host_timer.region("exec_submit"):
+                with self.log_error_detail(scheduler_output):
+                    exec_future = self.model_executor.execute_model(
+                        scheduler_output, non_block=True
+                    )
             if not self.is_mm_encoder_only:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
 
@@ -737,12 +786,13 @@ class EngineCore:
                 if not scheduler_output.pending_structured_output_tokens:
                     # We aren't waiting for any tokens, get any grammar output
                     # and sample immediately.
-                    grammar_output = self.scheduler.get_grammar_bitmask(
-                        scheduler_output
-                    )
-                    future = self.model_executor.sample_tokens(
-                        grammar_output, non_block=True
-                    )
+                    with gfx906_host_timer.region("sample_submit"):
+                        grammar_output = self.scheduler.get_grammar_bitmask(
+                            scheduler_output
+                        )
+                        future = self.model_executor.sample_tokens(
+                            grammar_output, non_block=True
+                        )
                 else:
                     # We need to defer sampling until we have processed the model output
                     # from the prior step.
@@ -766,11 +816,17 @@ class EngineCore:
 
         # Block until the next result is available.
         future, scheduler_output, exec_model_fut = batch_queue.pop()
-        with (
-            self.capture_iteration_details(scheduler_output) as iteration_details,
-            self.log_error_detail(scheduler_output),
-        ):
-            model_output = future.result()
+        # Named wait_model to match step(): this is the child that is NOT host work. In the
+        # batch-queue path it is where the host waits for a batch that was submitted a step
+        # earlier, so "step EXCLUDING wait_model" is the number that should be compared with
+        # the wall-minus-span gap, and this envelope is what makes that subtraction mean
+        # something rather than being a difference of two unrelated medians.
+        with gfx906_host_timer.region("wait_model"):
+            with (
+                self.capture_iteration_details(scheduler_output) as iteration_details,
+                self.log_error_detail(scheduler_output),
+            ):
+                model_output = future.result()
             if model_output is None:
                 # None from sample_tokens() implies that the original execute_model()
                 # call failed - raise that exception.
@@ -779,12 +835,18 @@ class EngineCore:
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
-        self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
-        self._attach_iteration_details(engine_core_outputs, iteration_details)
-        self._attach_weight_version(engine_core_outputs)
+        with gfx906_host_timer.region("aborts"):
+            self._process_aborts_queue()
+        # The other candidate for the speculative host cost: rejection bookkeeping over the
+        # k+1 verify rows, per step, on the host. If this row is where the 7 ms hides, the
+        # fix is in the scheduler's output path, not in the model.
+        with gfx906_host_timer.region("update_from_output"):
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
+        with gfx906_host_timer.region("attach_details"):
+            self._attach_iteration_details(engine_core_outputs, iteration_details)
+            self._attach_weight_version(engine_core_outputs)
 
         # NOTE(nick): We can either handle the deferred tasks here or save
         # in a field and do it immediately once step_with_batch_queue is
@@ -793,14 +855,20 @@ class EngineCore:
             # When draft tokens are used with structured output, validate them
             # before computing the grammar bitmask for the deferred request.
             if self.check_for_draft_tokens:
-                draft_token_ids = self.model_executor.take_draft_token_ids()
+                # Only reached with structured outputs pending, so it is absent in our
+                # windows -- which is why the envelope around it is left unnamed: naming a
+                # region that never runs would put a confident 0.000 ms row in a table and
+                # invite someone to explain a zero.
+                with gfx906_host_timer.region("draft_take_rpc"):
+                    draft_token_ids = self.model_executor.take_draft_token_ids()
                 if draft_token_ids is not None:
-                    # Update the draft token ids in the scheduler output to
-                    # filter out the invalid spec tokens, which will be padded
-                    # with -1 and skipped by the grammar bitmask computation.
-                    self.scheduler.update_draft_token_ids_in_output(
-                        draft_token_ids, deferred_scheduler_output
-                    )
+                    with gfx906_host_timer.region("draft_update"):
+                        # Update the draft token ids in the scheduler output to
+                        # filter out the invalid spec tokens, which will be padded
+                        # with -1 and skipped by the grammar bitmask computation.
+                        self.scheduler.update_draft_token_ids_in_output(
+                            draft_token_ids, deferred_scheduler_output
+                        )
             # We now have the tokens needed to compute the bitmask for the
             # deferred request. Get the bitmask and call sample tokens.
             grammar_output = self.scheduler.get_grammar_bitmask(
@@ -1602,13 +1670,24 @@ class EngineCoreProc(EngineCore):
 
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""
-        # Step the engine core.
-        outputs, model_executed = self.step_fn()
-        # Put EngineCoreOutputs into the output queue.
-        for output in outputs.items() if outputs else ():
-            self.output_queue.put_nowait(output)
-        # Post-step hook.
-        self.post_step(model_executed)
+        # The step boundary for the host timer. This is the choke point every step path
+        # goes through, so the wall bracket is the same one no matter which step_fn ran --
+        # and if a future refactor steps somewhere else, the timer will say so with
+        # outside_step/close_without_open counters rather than silently missing it.
+        gfx906_host_timer.step_begin()
+        try:
+            # Step the engine core.
+            with gfx906_host_timer.region("step_fn"):
+                outputs, model_executed = self.step_fn()
+            # Put EngineCoreOutputs into the output queue.
+            with gfx906_host_timer.region("output_enqueue"):
+                for output in outputs.items() if outputs else ():
+                    self.output_queue.put_nowait(output)
+            # Post-step hook.
+            with gfx906_host_timer.region("post_step"):
+                self.post_step(model_executed)
+        finally:
+            gfx906_host_timer.step_end()
 
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield

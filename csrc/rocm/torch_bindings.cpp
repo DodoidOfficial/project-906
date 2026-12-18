@@ -77,13 +77,17 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
 
   // W4A16 fused MoE GEMM for gfx906 (Vega 20, no MFMA). Works on any ROCm
   // target; selected at runtime on gfx906.
+  // act_limit/act_alpha describe the gated activation for the fused path 6
+  // (act_limit <= 0 = no clamp); they default to "not a fused call" together
+  // with fused2=False, so every existing caller is byte-identical.
   rocm_ops.def(
       "moe_gptq_gemm_gfx906(Tensor a, Tensor! c, Tensor b_q_weight, "
       "Tensor b_scales, Tensor b_qzeros, Tensor topk_weights, "
       "Tensor sorted_token_ids, Tensor expert_ids, "
       "Tensor num_tokens_post_padded, "
       "int top_k, int block_size_m, bool mul_topk_weight, "
-      "int output_topk, int zero_offset) -> ()");
+      "int output_topk, int zero_offset, float act_limit = -1.0, "
+      "float act_alpha = 1.0, bool fused2 = False) -> ()");
   rocm_ops.impl("moe_gptq_gemm_gfx906", torch::kCUDA,
                 &moe_gptq_gemm_gfx906);
 
@@ -119,6 +123,64 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "dense_gemv_i8_m4_gfx906(Tensor weight, Tensor scale, Tensor x, int kchunk) -> Tensor");
   rocm_ops.impl("dense_gemv_i8_m4_gfx906", torch::kCUDA, &dense_gemv_i8_m4_gfx906);
 
+  // W4A8 dense GEMV/GEMM for gfx906 (group size 128, Exllama-shuffled int4
+  // weights, dynamically quantised int8 activations, v_dot4_i32_i8).
+  rocm_ops.def(
+      "w4a8_dense_gfx906(Tensor x, Tensor wq, Tensor ws, Tensor? wz, int gs, int ksplit) -> Tensor");
+  rocm_ops.impl("w4a8_dense_gfx906", torch::kCUDA, &w4a8_dense_gfx906);
+
+  rocm_ops.def(
+      "w4a8_single_gemm_gfx906(Tensor weight_tile, Tensor weight_scale, Tensor x) -> Tensor");
+  rocm_ops.impl("w4a8_single_gemm_gfx906", torch::kCUDA,
+                &w4a8_single_gemm_gfx906);
+
+  rocm_ops.def(
+      "moe_gptq_gemm_w4a8_gfx906(Tensor a, Tensor! c, Tensor b_q_weight, Tensor b_scales, Tensor b_qzeros, Tensor topk_weights, Tensor sorted_token_ids, Tensor expert_ids, Tensor num_tokens_post_padded, int top_k, int block_size_m, bool mul_topk_weight, int output_topk, int zero_offset) -> ()");
+  rocm_ops.impl("moe_gptq_gemm_w4a8_gfx906", torch::kCUDA,
+                &moe_gptq_gemm_w4a8_gfx906);
+
+  rocm_ops.def(
+      "mla_sparse_paged_prefill_gfx906(Tensor q, Tensor kv_c_cache, Tensor logical_indices, Tensor block_table, Tensor token_to_req) -> Tensor");
+  rocm_ops.impl("mla_sparse_paged_prefill_gfx906", torch::kCUDA,
+                &mla_sparse_paged_prefill_gfx906);
+
+  rocm_ops.def(
+      "mla_sparse_paged_prefill_lse_gfx906(Tensor q, Tensor kv_c_cache, Tensor logical_indices, Tensor block_table, Tensor token_to_req) -> (Tensor, Tensor)");
+  rocm_ops.impl("mla_sparse_paged_prefill_lse_gfx906", torch::kCUDA,
+                &mla_sparse_paged_prefill_lse_gfx906);
+
+  rocm_ops.def(
+      "mla_sparse_paged_decode_gfx906(Tensor q, Tensor kv_c_cache, Tensor topk_indices, Tensor block_table, float scale) -> (Tensor, Tensor)");
+  rocm_ops.impl("mla_sparse_paged_decode_gfx906", torch::kCUDA,
+                &mla_sparse_paged_decode_gfx906);
+
+  rocm_ops.def(
+      "fp8_paged_mqa_logits_gfx906(Tensor q, Tensor kv_cache, Tensor weights, Tensor context_lens, Tensor block_tables, Tensor! out, bool preshuffle) -> ()");
+  rocm_ops.impl("fp8_paged_mqa_logits_gfx906", torch::kCUDA,
+                &fp8_paged_mqa_logits_gfx906);
+
+  rocm_ops.def(
+      "mhc_post_gfx906(Tensor x, Tensor residual, Tensor post_layer_mix, Tensor comb_res_mix) -> Tensor");
+  rocm_ops.impl("mhc_post_gfx906", torch::kCUDA, &mhc_post_gfx906);
+
+  rocm_ops.def(
+      "mhc_pre_gfx906(Tensor residual, Tensor fn, Tensor hc_scale, Tensor hc_base, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult_value, int sinkhorn_repeat, Tensor? norm_weight, float norm_eps) -> (Tensor, Tensor, Tensor)");
+  rocm_ops.impl("mhc_pre_gfx906", torch::kCUDA, &mhc_pre_gfx906);
+
+  rocm_ops.def(
+      "mhc_fused_post_pre_gfx906(Tensor x, Tensor residual, Tensor post_layer_mix, Tensor comb_res_mix, Tensor fn, Tensor hc_scale, Tensor hc_base, float rms_eps, float hc_pre_eps, float hc_sinkhorn_eps, float hc_post_mult_value, int sinkhorn_repeat, Tensor? norm_weight, float norm_eps) -> (Tensor, Tensor, Tensor, Tensor)");
+  rocm_ops.impl("mhc_fused_post_pre_gfx906", torch::kCUDA,
+                &mhc_fused_post_pre_gfx906);
+
+  rocm_ops.def(
+      "kda_fg_b_proj_gfx906(Tensor f_a, Tensor w_f, Tensor g_a, Tensor w_g) -> (Tensor, Tensor)");
+  rocm_ops.impl("kda_fg_b_proj_gfx906", torch::kCUDA, &kda_fg_b_proj_gfx906);
+
+  rocm_ops.def(
+      "rms_norm_gated_gfx906(Tensor x, Tensor g, Tensor? weight, float eps, bool is_sigmoid) -> Tensor");
+  rocm_ops.impl("rms_norm_gated_gfx906", torch::kCUDA,
+                &rms_norm_gated_gfx906);
+
   // M=1 fused moe_align + count_and_sort for gfx906 (C1 stage 1;
   // E=256, topk=8, block_size=1). One 128-thread CTA replaces the
   // two-kernel generic chain for the decode shape.
@@ -128,6 +190,46 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "Tensor! num_tokens_post_pad) -> ()");
   rocm_ops.impl("moe_align_block_size_m1_gfx906", torch::kCUDA,
                 &moe_align_block_size_m1_gfx906);
+
+  rocm_ops.def(
+      "fp16_gemm_skinny_gfx906(Tensor x, Tensor w, Tensor? out=None) -> Tensor");
+  rocm_ops.impl("fp16_gemm_skinny_gfx906", torch::kCUDA,
+                &fp16_gemm_skinny_gfx906);
+
+  rocm_ops.def(
+      "fp8_paged_mqa_logits_gfx906_v2(Tensor q, Tensor kv_cache, Tensor weights, Tensor context_lens, Tensor block_tables, Tensor! out, bool preshuffle) -> ()");
+  rocm_ops.impl("fp8_paged_mqa_logits_gfx906_v2", torch::kCUDA,
+                &fp8_paged_mqa_logits_gfx906_v2);
+
+  rocm_ops.def(
+      "top_k_per_row_2048_gfx906(Tensor logits, Tensor row_starts, Tensor row_ends, Tensor! indices, int num_rows, int stride0, int stride1, int topk) -> ()");
+  rocm_ops.impl("top_k_per_row_2048_gfx906", torch::kCUDA,
+                &top_k_per_row_2048_gfx906);
+
+  rocm_ops.def(
+      "mla_sparse_paged_decode_gfx906_v2(Tensor q, Tensor kv_c_cache, Tensor topk_indices, Tensor block_table, float scale) -> (Tensor, Tensor)");
+  rocm_ops.impl("mla_sparse_paged_decode_gfx906_v2", torch::kCUDA,
+                &mla_sparse_paged_decode_gfx906_v2);
+
+  rocm_ops.def(
+      "pack_router_weight_gfx906(Tensor w_gate, int CE=64) -> Tensor");
+  rocm_ops.impl("pack_router_weight_gfx906", torch::kCUDA,
+                &pack_router_weight_gfx906);
+
+  rocm_ops.def(
+      "router_gemm_topk_gfx906(Tensor x, Tensor w_gate, Tensor e_bias, int topk, float routed_scaling_factor, bool renormalize, Tensor? logits_out=None, int num_experts=-1) -> (Tensor, Tensor)");
+  rocm_ops.impl("router_gemm_topk_gfx906", torch::kCUDA,
+                &router_gemm_topk_gfx906);
+
+  rocm_ops.def(
+      "moe_gemm1_m9_gfx906(Tensor x, Tensor w1, Tensor w1_s, Tensor w1_zp, Tensor topk_ids, Tensor? out=None) -> Tensor");
+  rocm_ops.impl("moe_gemm1_m9_gfx906", torch::kCUDA,
+                &moe_gemm1_m9_gfx906);
+
+  rocm_ops.def(
+      "moe_fused2_m9_res_gfx906(Tensor a, Tensor w2, Tensor w2_s, Tensor w2_zp, Tensor topk_w, Tensor topk_ids, float act_limit=-1.0, float act_alpha=1.0, Tensor? residual=None, Tensor? out=None) -> Tensor");
+  rocm_ops.impl("moe_fused2_m9_res_gfx906", torch::kCUDA,
+                &moe_fused2_m9_res_gfx906);
 
   // Custom attention op
   // Compute the attention between an input query and the cached

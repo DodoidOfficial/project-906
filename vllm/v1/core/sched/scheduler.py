@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -364,6 +365,30 @@ class Scheduler(SchedulerInterface):
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
+        # Experimental coarse prefill/decode window scheduler (gfx906).
+        self._mw_enabled = os.environ.get("VLLM_GFX906_MIXED_WINDOWS", "0")[:1] == "1"
+        self._mw_mode = None
+        self._mw_mode_now = None
+        self._mw_work = 0.0
+        try:
+            self._mw_prefill_s = float(os.environ.get("VLLM_GFX906_MIXED_PREFILL_MS", "1000")) / 1e3
+            self._mw_decode_s = float(os.environ.get("VLLM_GFX906_MIXED_DECODE_MS", "1000")) / 1e3
+            self._mw_prefill_a = float(os.environ.get("VLLM_GFX906_MIXED_PREFILL_A", "0.235"))
+            self._mw_prefill_b = float(os.environ.get("VLLM_GFX906_MIXED_PREFILL_B", "0.00107"))
+            self._mw_decode_step = float(os.environ.get("VLLM_GFX906_MIXED_DECODE_STEP_MS", "35")) / 1e3
+            self._mw_wait_priority = float(os.environ.get("VLLM_GFX906_MIXED_WAIT_PRIORITY_MS", "50")) / 1e3
+        except ValueError:
+            self._mw_enabled = False
+            self._mw_prefill_s = self._mw_decode_s = 1.0
+            self._mw_prefill_a = 0.235
+            self._mw_prefill_b = 0.00107
+            self._mw_decode_step = 0.035
+            self._mw_wait_priority = 0.05
+        try:
+            self._gf_phase_pack = int(os.environ.get("VLLM_GFX906_PP_PHASE_PACK", "0"))
+        except ValueError:
+            self._gf_phase_pack = 0
+        self._gf_pp_size = int(getattr(self.parallel_config, "pipeline_parallel_size", 1))
         # DP prefill balancing: Flag to track whether the last cadence-aligned
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
@@ -654,10 +679,65 @@ class Scheduler(SchedulerInterface):
                 long_prefill_token_threshold, input_budget // num_eligible_reqs
             )
 
+        # Coarse prefill/decode window selection (env gated, default off).
+        if self._mw_enabled:
+            _decode_ready = any(
+                r.num_computed_tokens >= r.num_prompt_tokens for r in self.running
+            )
+            _prefill_ready = (
+                any(r.num_computed_tokens < r.num_prompt_tokens for r in self.running)
+                or len(self.waiting) > 0
+            )
+            if not _decode_ready and not _prefill_ready:
+                self._mw_mode = None
+            elif _decode_ready and not _prefill_ready:
+                if self._mw_mode != "decode":
+                    self._mw_work = 0.0
+                self._mw_mode = "decode"
+            elif _prefill_ready and not _decode_ready:
+                if self._mw_mode != "prefill":
+                    self._mw_work = 0.0
+                self._mw_mode = "prefill"
+            else:
+                if self._mw_mode not in ("prefill", "decode"):
+                    self._mw_mode = "decode"
+                    self._mw_work = 0.0
+                _target = (
+                    self._mw_prefill_s
+                    if self._mw_mode == "prefill"
+                    else self._mw_decode_s
+                )
+                # A newly waiting request may cut a decode window short after
+                # the configured minimum decode slice, so its TTFT does not
+                # wait out a full decode window. Prefill efficiency is
+                # unchanged (prefill still runs only in prefill mode).
+                if (
+                    self._mw_mode == "decode"
+                    and len(self.waiting) > 0
+                    and self._mw_work >= self._mw_wait_priority
+                ):
+                    self._mw_mode = "prefill"
+                    self._mw_work = 0.0
+                elif self._mw_work >= _target:
+                    self._mw_mode = "prefill" if self._mw_mode == "decode" else "decode"
+                    self._mw_work = 0.0
+        self._mw_mode_now = self._mw_mode if self._mw_enabled else None
+
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            if self._mw_mode_now is not None:
+                _is_pref = request.num_computed_tokens < request.num_prompt_tokens
+                if _is_pref != (self._mw_mode_now == "prefill"):
+                    req_index += 1
+                    continue
+            if self._gf_phase_pack > 0 and self._gf_pp_size > 1:
+                _ph = getattr(request, "_gf_phase", None)
+                if _ph is not None and request.num_computed_tokens >= request.num_prompt_tokens:
+                    if self.current_step % self._gf_pp_size != _ph:
+                        req_index += 1
+                        continue
             if input_budget <= draft_slots:
                 break
 
@@ -909,7 +989,9 @@ class Scheduler(SchedulerInterface):
                 else:
                     step_skipped_waiting.appendleft(request_to_skip)
 
-            while token_budget > 0:
+            while token_budget > 0 and not (
+                self._mw_mode_now == "decode"
+            ):
                 # Requests holding KV blocks are always drained first, and are
                 # the only ones admitted under PAUSED_NEW (e.g. async KV loads).
                 request_queue = self.kv_holding_waiting
@@ -1553,6 +1635,36 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if self._gf_phase_pack > 0 and self._gf_pp_size > 1:
+            self._gf_assign_phases()
+        from vllm import gfx906_skew_log as _skew
+        if self._mw_enabled and self._mw_mode_now is not None:
+            if self._mw_mode_now == "prefill" and total_num_scheduled_tokens > 0:
+                self._mw_work += self._mw_prefill_a + self._mw_prefill_b * total_num_scheduled_tokens
+            elif self._mw_mode_now == "decode" and total_num_scheduled_tokens > 0:
+                self._mw_work += self._mw_decode_step
+        if _skew.enabled():
+            _reqs = []
+            for _rid, _ntok in num_scheduled_tokens.items():
+                _req = self.requests.get(_rid)
+                if _req is None:
+                    continue
+                _start = _req.num_computed_tokens - _ntok
+                _reqs.append([
+                    _rid, int(_ntok), bool(_start < _req.num_prompt_tokens),
+                    int(_start), int(_req.num_prompt_tokens),
+                    int(_req.next_decode_eligible_step),
+                    int(_req.num_output_placeholders),
+                ])
+            _skew.log_sched(
+                step=self.current_step,
+                total=int(total_num_scheduled_tokens),
+                nrun=len(self.running),
+                nwait=len(self.waiting),
+                mode=self._mw_mode_now,
+                mw_work=round(self._mw_work, 4),
+                reqs=_reqs,
+            )
         return scheduler_output
 
     def _build_kv_connector_meta(
@@ -1646,6 +1758,36 @@ class Scheduler(SchedulerInterface):
         # the scheduler output.
         self.finished_req_ids = set()
         self.reset_preempted_req_ids = set()
+
+    def _gf_assign_phases(self) -> None:
+        pp = self._gf_pp_size
+        pack = max(1, self._gf_phase_pack)
+        loads = [0] * pp
+        unassigned = []
+        for req in self.running:
+            if req.is_prefill_chunk:
+                if hasattr(req, "_gf_phase"):
+                    delattr(req, "_gf_phase")
+                continue
+            ph = getattr(req, "_gf_phase", None)
+            if ph is None:
+                unassigned.append(req)
+            elif 0 <= ph < pp:
+                loads[ph] += 1
+        for req in unassigned:
+            cands = [i for i in range(pp) if loads[i] < pack]
+            if not cands:
+                cands = list(range(pp))
+            # Pack: fill an existing phase up to `pack` before opening an
+            # empty phase (c=2 -> one phase, c=3 -> 2+1, c=4 -> 2+2).
+            ph = min(cands, key=lambda i: (-loads[i], i))
+            loads[ph] += 1
+            req._gf_phase = ph
+            nxt = max(int(getattr(req, "next_decode_eligible_step", 0)),
+                      self.current_step + pp)
+            if nxt % pp != ph:
+                nxt += (ph - nxt) % pp
+            req.next_decode_eligible_step = nxt
 
     def _update_request_as_session(
         self, session: Request, update: StreamingUpdate

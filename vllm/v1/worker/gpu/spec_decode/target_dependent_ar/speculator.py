@@ -8,6 +8,7 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
+from vllm import gfx906_step_timer
 from vllm.logger import init_logger
 from vllm.triton_utils import tl, triton
 from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
@@ -108,6 +109,13 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
 
     def capture(self) -> None:
         logger.info("Capturing model for speculator...")
+        # Inventory marker: without it, a captured graph cannot be attributed to a phase, and the
+        # all-reduce path is decided at capture time (see vllm/gfx906_triton_map.mark).
+        try:
+            from vllm.gfx906_triton_map import mark as _mark
+            _mark("phase=speculator")
+        except Exception:
+            pass
         # Reset indices to zeros to prevent stale values from prior
         # dummy runs to cause out-of-bounds indexing during capture.
         self.last_token_indices.zero_()
@@ -126,6 +134,11 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             self.prefill_cudagraph_manager.init_breakable_cg_runner(self.model)
 
         self.on_prefill_begin(self.max_num_reqs)
+        try:
+            from vllm.gfx906_triton_map import mark as _mark
+            _mark("phase=spec_prefill")
+        except Exception:
+            pass
         self.prefill_cudagraph_manager.capture(
             self._prefill,
             self.model_state,
@@ -148,6 +161,11 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             if self.supports_decode_metadata_update
             else self._generate_draft
         )
+        try:
+            from vllm.gfx906_triton_map import mark as _mark
+            _mark("phase=spec_decode")
+        except Exception:
+            pass
         self.decode_cudagraph_manager.capture(
             decode_fn,
             self.model_state,
@@ -292,6 +310,10 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
                 mm_inputs=mm_inputs,
             )
         self.on_prefill_end(num_reqs)
+        if not dummy_run:
+            from vllm import gfx906_step_split
+
+            gfx906_step_split.mark("draft_prefill_end")
 
         if num_speculative_tokens <= 1:
             if num_speculative_tokens == 0:
@@ -549,6 +571,11 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
                         self.block_tables.input_block_tables[group.kv_cache_group_id]
                     )
             assert self.decode_cudagraph_manager is not None
+            try:
+                from vllm import gfx906_step_timer as _gst
+                _gst.count("draft_replay_fullgraph")
+            except Exception:
+                pass
             self.decode_cudagraph_manager.run_fullgraph(batch_desc)
             return
 
@@ -592,6 +619,28 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
         cudagraph_runtime_mode: CUDAGraphMode,
         num_speculative_steps: int,
     ) -> None:
+        gfx906_step_timer.count("draft_path_fused")
+        with gfx906_step_timer.region("mtp_drafts"):
+            self._generate_fused_drafts_inner(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+                num_speculative_steps,
+            )
+
+    def _generate_fused_drafts_inner(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode,
+        num_speculative_steps: int,
+    ) -> None:
         idx_mapping = self.idx_mapping[:num_reqs]
         positions = self.input_buffers.positions[:num_reqs]
         query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
@@ -620,6 +669,28 @@ class TargetDependentARSpeculator(DraftModelSpeculator):
             )
 
     def _generate_draft(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode,
+        num_speculative_steps: int,
+    ) -> None:
+        gfx906_step_timer.count("draft_path_unfused")
+        with gfx906_step_timer.region("mtp_draft_unfused"):
+            self._generate_draft_inner(
+                num_reqs,
+                num_tokens_padded,
+                attn_metadata,
+                slot_mappings,
+                num_tokens_across_dp,
+                cudagraph_runtime_mode,
+                num_speculative_steps,
+            )
+
+    def _generate_draft_inner(
         self,
         num_reqs: int,
         num_tokens_padded: int,

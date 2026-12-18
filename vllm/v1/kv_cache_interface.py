@@ -414,7 +414,6 @@ def create_kv_cache_views(
         )
         block_stride //= ratio
 
-    logical_shape = (num_layers, *shape_bytes)
     strides = compute_layout_strides(
         spec,
         num_blocks,
@@ -423,6 +422,30 @@ def create_kv_cache_views(
         kernel_block_size,
         fixed_strides=(layer_stride, block_stride, None, None, None),
     )
+
+    # Hierarchical mamba allocation (upstream #46251 semantics): ONE state spans
+    # `large_block_factor` consecutive blocks, so the view has num_blocks // N
+    # state slots placed N block-strides apart. Without this the view asks for a
+    # full state per block and `torch.as_strided`/setStorage overruns the pool.
+    _lbf = int(getattr(spec, "large_block_factor", 1) or 1)
+    if _lbf > 1:
+        import os, sys
+        if os.environ.get("VLLM_HYBRID_LARGE_BLOCK_DEBUG") == "1":
+            print(f"[kv-view] spec={type(spec).__name__} num_blocks={num_blocks} "
+                  f"lbf={_lbf} shape0={shape_bytes[0]} block_size={spec.block_size} "
+                  f"kbs={kernel_block_size} page={spec.page_size_bytes} "
+                  f"state={getattr(spec,'state_page_size_bytes',None)} "
+                  f"tensor_size={kv_cache_tensor.size} layers={len(kv_cache_tensor.layers)}",
+                  file=sys.stderr, flush=True)
+        assert shape_bytes[0] % _lbf == 0, (
+            f"mamba view needs {shape_bytes[0]} whole small blocks for "
+            f"large_block_factor={_lbf}")
+        shape_bytes = (shape_bytes[0] // _lbf, *shape_bytes[1:])
+        _strides = list(strides)
+        _strides[1] = _strides[1] * _lbf
+        strides = tuple(_strides)
+
+    logical_shape = (num_layers, *shape_bytes)
     dtype = getattr(spec, "dtype", None)
 
     view_5d = torch.as_strided(
@@ -1039,6 +1062,8 @@ class MambaSpec(KVCacheSpec):
     mamba_type: MambaAttentionBackendEnum = MambaAttentionBackendEnum.MAMBA2
     mamba_cache_mode: str = "none"
     num_speculative_blocks: int = 0
+    # N attention blocks span ONE mamba state (1 = legacy flat allocation).
+    large_block_factor: int = 1
     num_prefill_checkpoint_blocks: int = 0
     prefill_checkpoint_alignment: int | None = None
     num_heads: int = 1
@@ -1059,7 +1084,8 @@ class MambaSpec(KVCacheSpec):
         return self.state_content_size_bytes
 
     @property
-    def page_size_bytes(self) -> int:
+    def state_page_size_bytes(self) -> int:
+        """Bytes of ONE full mamba state slot (the stride between states)."""
         page_size = sum(
             prod(shape) * get_dtype_size(dtype)
             for (shape, dtype) in zip(self.shapes, self.dtypes)
@@ -1068,6 +1094,22 @@ class MambaSpec(KVCacheSpec):
             assert self.page_size_padded >= page_size
             return self.page_size_padded
         return page_size
+
+    @property
+    def page_size_bytes(self) -> int:
+        """Bytes per BLOCK. With ``large_block_factor = N > 1`` one state is
+        spread across N consecutive blocks, so a block carries 1/N of it and
+        the per-block byte budget matches attention's. ``N == 1`` reproduces
+        the legacy behaviour exactly."""
+        state_page = self.state_page_size_bytes
+        factor = self.large_block_factor
+        if factor <= 1:
+            return state_page
+        assert state_page % factor == 0, (
+            f"mamba state page {state_page} not divisible by large_block_factor "
+            f"{factor}"
+        )
+        return state_page // factor
 
     @property
     def block_table_token_alignment(self) -> int | None:
@@ -1460,7 +1502,25 @@ class KVCacheGroupSpec:
 class KVCacheConfig:
     """The KV cache configuration of a model."""
 
+    def __post_init__(self) -> None:
+        # DIAGNOSTIC (VLLM_HYBRID_LARGE_BLOCK_DEBUG=1): name the site that
+        # builds a tiny KV config. Hierarchical allocation needs every config's
+        # block count to be a multiple of N (>= N), and more than one config is
+        # built per boot, so an unidentified small one breaks the KV views.
+        import os
+        if os.environ.get("VLLM_HYBRID_LARGE_BLOCK_DEBUG") == "1" \
+                and self.num_blocks <= 8:
+            import sys
+            import traceback
+            print(f"[kv-config] tiny config: num_blocks={self.num_blocks} "
+                  f"groups={len(self.kv_cache_groups)} "
+                  f"tensors={len(self.kv_cache_tensors)} "
+                  f"lbf={getattr(self, 'mamba_large_block_factor', 1)}",
+                  file=sys.stderr, flush=True)
+            traceback.print_stack(file=sys.stderr)
+
     num_blocks: int
+
     """The number of KV cache blocks"""
     kv_cache_tensors: list[KVCacheTensor]
     """How should model runner initialize the KV cache tensors for each layer"""
@@ -1592,3 +1652,8 @@ class KVCacheConfig:
         bytes to NaN/Inf. Uniform-precision caches skip zeroing.
         """
         return self.has_mamba_layers or self.has_mixed_precision_kv_cache
+
+    # Attention blocks spanned by ONE mamba state (1 = flat/legacy). Set by
+    # _align_hybrid_block_size and carried here so the coordinator can build the
+    # BlockPool without threading vllm_config through.
+    mamba_large_block_factor: int = 1

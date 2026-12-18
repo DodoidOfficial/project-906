@@ -230,6 +230,7 @@ from vllm.distributed.parallel_state import (
     is_global_first_rank,
 )
 from vllm.forward_context import ForwardContext, get_forward_context
+from vllm import gfx906_step_timer
 from vllm.logger import init_logger
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.attention.attention import (
@@ -999,16 +1000,37 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mha_output = output
                 mha_output_scale = None
 
-            self.impl.forward_mha(  # type: ignore[attr-defined]
-                q[num_mqa_tokens:],
-                k_c_normed[num_mqa_tokens:],
-                k_pe[num_mqa_tokens:],
-                kv_cache,
-                attn_metadata,
-                self._k_scale,
-                output=mha_output[num_mqa_tokens:num_actual_toks],
-                output_scale=mha_output_scale,
-            )
+            if (
+                self.dcp_q_replicate
+                and q_dcp_replicated is not None
+                and self.W_UK_T_dcp_qrep is not None
+                and hasattr(self.impl, "forward_mha_dcp_qrep")
+                and not getattr(self.impl, "_dsa_dense_prefill", False)
+                and mha_output_scale is None
+            ):
+                self.impl.forward_mha_dcp_qrep(
+                    q_dcp_replicated[num_mqa_tokens:num_actual_toks],
+                    k_c_normed[num_mqa_tokens:],
+                    k_pe[num_mqa_tokens:],
+                    kv_cache,
+                    attn_metadata,
+                    self._k_scale,
+                    output=mha_output[num_mqa_tokens:num_actual_toks],
+                    output_scale=mha_output_scale,
+                    W_UK_T_full=self.W_UK_T_dcp_qrep,
+                    W_UV_local=self.W_UV,
+                )
+            else:
+                self.impl.forward_mha(  # type: ignore[attr-defined]
+                    q[num_mqa_tokens:],
+                    k_c_normed[num_mqa_tokens:],
+                    k_pe[num_mqa_tokens:],
+                    kv_cache,
+                    attn_metadata,
+                    self._k_scale,
+                    output=mha_output[num_mqa_tokens:num_actual_toks],
+                    output_scale=mha_output_scale,
+                )
 
         if num_mqa_tokens > 0:
             if q_dcp_replicated is not None:
@@ -1135,12 +1157,13 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                     query_start_loc = attn_metadata.query_start_loc[
                         : attn_metadata.num_decodes + 1
                     ]
-                attn_out = self.dcp_manager.combine(
-                    attn_out,
-                    lse,
-                    seq_lens=seq_lens,
-                    query_start_loc=query_start_loc,
-                )
+                with gfx906_step_timer.region("attn_dcp_combine"):
+                    attn_out = self.dcp_manager.combine(
+                        attn_out,
+                        lse,
+                        seq_lens=seq_lens,
+                        query_start_loc=query_start_loc,
+                    )
                 if self.use_pcp:
                     attn_out = finalize_mla_pcp_decode(attn_out, self.num_heads)
 
@@ -1196,6 +1219,8 @@ class MLAAttention(nn.Module, AttentionLayerBase):
         prefill = attn_metadata.prefill
         if prefill is None:
             return False
+        if self.attn_backend.get_name() == "GFX906_MLA_SPARSE":
+            return True
         use_masked_mha = (
             self.prefill_backend is not None
             and self.impl.masked_mha_available  # type: ignore[attr-defined]

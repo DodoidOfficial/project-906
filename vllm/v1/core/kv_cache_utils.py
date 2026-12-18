@@ -243,6 +243,28 @@ class KVCacheBlockCopy(NamedTuple):
     dst_block_id: int
 
 
+@dataclass
+class LargeBlockMeta:
+    """Hierarchical block-pool metadata (upstream #46251 semantics).
+
+    One ``large_block`` owns N consecutive ``small_blocks`` with ids
+    ``[L*N .. L*N+N-1]``. ``num_small_in_use`` counts ref-held smalls; when it
+    reaches 0 *and* the cursor ``next_small_idx`` has been fully consumed, the
+    parent is recycled to the free-large queue. Smalls freed while the meta is
+    still partial stay inaccessible until that recycle -- the anti-fragmentation
+    guarantee ("a fresh large block per request").
+
+    A mamba STATE spans all N smalls of its parent, so those N ids are always
+    consecutive, which is what makes the state contiguous in memory for the
+    mamba kernels.
+    """
+
+    large_block: "KVCacheBlock"
+    small_blocks: list["KVCacheBlock"]
+    num_small_in_use: int = 0
+    next_small_idx: int = 0
+
+
 class FreeKVCacheBlockQueue:
     """This class organizes a list of KVCacheBlock objects to a doubly linked
     list of free blocks. We implement this class instead of using Python
@@ -1639,8 +1661,42 @@ def get_kv_cache_config_from_groups(
     bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
     interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
 
+    import os as _os, sys as _sys
+    if _os.environ.get("VLLM_HYBRID_LARGE_BLOCK_DEBUG") == "1":
+        print(f"[kv-size] bytes_per_block={bytes_per_block:,} "
+              f"layout={getattr(layout,'name',layout)} "
+              f"avg_mem={available_memory:,}", file=_sys.stderr, flush=True)
+        for _gi,_gg in enumerate(kv_cache_groups):
+            _sp=_gg.kv_cache_spec
+            try: _pg=_sp.page_size_bytes
+            except Exception: _pg=-1
+            try: _al=_sp.get_block_stride_alignment()
+            except Exception: _al=-1
+            try: _ls=round_up(_pg,_al) if _al>0 else _pg
+            except Exception: _ls=-1
+            print(f"[kv-size]   g{_gi} {type(_sp).__name__} layers={len(_gg.layer_names)} "
+                  f"page={_pg:,} align={_al:,} layer_stride={_ls:,}", file=_sys.stderr, flush=True)
     num_blocks = available_memory // bytes_per_block
     num_blocks = may_override_num_blocks(vllm_config, num_blocks)
+    # Hierarchical allocation groups small blocks into parents of N, and a
+    # leftover tail (< N) can never form a parent. Floor it here, once, so every
+    # downstream consumer (pool metas, KV views) sees a multiple of N.
+    # Read the factor from the GROUP SPECS, not cache_config: the engine sets it
+    # during _align_hybrid_block_size but this function also runs in processes
+    # where the config copy predates that (measured: the floor was a no-op and a
+    # 5,684-block config reached the views with N=263).
+    _lbf = 1
+    for _g in kv_cache_groups:
+        _lbf = max(_lbf, int(getattr(_g.kv_cache_spec, "large_block_factor", 1) or 1))
+        for _sp in getattr(_g.kv_cache_spec, "kv_cache_specs", {}).values():
+            _lbf = max(_lbf, int(getattr(_sp, "large_block_factor", 1) or 1))
+    if _lbf > 1 and num_blocks >= _lbf:
+        _floored = (num_blocks // _lbf) * _lbf
+        if _floored != num_blocks:
+            logger.info_once(
+                "Hierarchical allocation: floor num_blocks %d -> %d "
+                "(multiple of N=%d)", num_blocks, _floored, _lbf)
+        num_blocks = _floored
     size = bytes_per_block * num_blocks
 
     # Groups alias from byte 0. Spec regions are laid out differently:
@@ -1656,12 +1712,14 @@ def get_kv_cache_config_from_groups(
 
     kv_cache_tensors = []
     for group in kv_cache_groups:
+        if not group.layer_names:
+            continue
         group_spec = group.kv_cache_spec
         layers_by_spec: defaultdict[KVCacheSpec, list[str]] = defaultdict(list)
         if isinstance(group_spec, UniformTypeKVCacheSpecs):
-            for layer_name, spec in group_spec.kv_cache_specs.items():
-                layers_by_spec[spec].append(layer_name)
-        elif group.layer_names:
+            for layer_name in group.layer_names:
+                layers_by_spec[group_spec.kv_cache_specs[layer_name]].append(layer_name)
+        else:
             layers_by_spec[group_spec].extend(group.layer_names)
 
         byte_offset = 0
@@ -1694,6 +1752,11 @@ def get_kv_cache_config_from_groups(
 
     return KVCacheConfig(
         num_blocks=num_blocks,
+        mamba_large_block_factor=max(
+            _lbf,
+            vllm_config.cache_config.mamba_large_block_factor
+            if vllm_config.cache_config is not None else 1,
+        ),
         kv_cache_tensors=kv_cache_tensors,
         kv_cache_groups=kv_cache_groups,
         prefix_cache_retention_interval=(
@@ -2328,10 +2391,153 @@ def _kv_cache_device_name(vllm_config: VllmConfig) -> str:
     return "GPU" if device_type == "cuda" else device_type.upper()
 
 
+def _log_kv_group_breakdown(kv_cache_config: KVCacheConfig) -> None:
+    """Print per-group KV bytes per token (opt-in diagnostic).
+
+    The headline "GPU KV cache size: N tokens" is
+    ``max_concurrency * max_model_len``, i.e. DERIVED from concurrency -- it is
+    not a direct memory/token ratio, and there are several cache groups with
+    different block sizes (attention padding vs the 128-token KV block). So the
+    split between the MLA latent and the sparse indexer cannot be recovered by
+    dividing available memory by that token count; it has to be read off the
+    specs. Getting a two-parameter split to "close" against one measurement is
+    a fit, not a validation.
+
+    Enabled with VLLM_GFX906_KV_GROUP_LOG=1.
+    """
+    import os
+    import sys
+
+    if os.environ.get("VLLM_GFX906_KV_GROUP_LOG") != "1":
+        return
+    num_blocks = int(getattr(kv_cache_config, "num_blocks", 0) or 0)
+    total = 0
+    print(f"[kv-group] num_blocks={num_blocks}", file=sys.stderr, flush=True)
+    for gi, group in enumerate(kv_cache_config.kv_cache_groups):
+        spec = group.kv_cache_spec
+        block = getattr(spec, "block_size", 0) or 0
+        try:
+            page = int(spec.page_size_bytes)
+        except Exception as exc:  # pragma: no cover - diagnostic only
+            print(f"[kv-group] group={gi} page_size_bytes FAILED: {exc!r}",
+                  file=sys.stderr, flush=True)
+            continue
+        per_tok = page / block if block else 0.0
+        total += page
+        print(
+            f"[kv-group] group={gi} spec={type(spec).__name__} "
+            f"layers={len(group.layer_names)} block={block} "
+            f"page_bytes={page} per_token_bytes={per_tok:.1f} "
+            f"dtype={getattr(spec, 'dtype', '?')} "
+            f"cache_dtype={getattr(spec, 'cache_dtype_str', None)} "
+            f"head_size={getattr(spec, 'head_size', '?')} "
+            f"num_kv_heads={getattr(spec, 'num_kv_heads', '?')} "
+            f"state_content_bytes={getattr(spec, 'state_content_bytes', None)}",
+            file=sys.stderr,
+            flush=True,
+        )
+    # `page_size_bytes` is PER LAYER: _get_per_layer_spec returns the same spec
+    # for every layer, so a group's bytes per block is n_layers * page. The
+    # allocator's divisor is max() over groups of that sum
+    # (_get_kv_cache_bytes_per_block), NOT the sum over groups, so a group that
+    # is not the largest is padded up to the largest group's stride.
+    per_group = []
+    for group in kv_cache_config.kv_cache_groups:
+        spec = group.kv_cache_spec
+        try:
+            page = int(spec.page_size_bytes)
+        except Exception:
+            continue
+        per_group.append((len(group.layer_names), page,
+                          len(group.layer_names) * page))
+    stride = max((b for _, _, b in per_group), default=0)
+    alias_sum = sum(b for _, _, b in per_group)
+    print(
+        f"[kv-group] SUM(page_bytes over groups, WRONG divisor)={total} x "
+        f"num_blocks={num_blocks} = "
+        f"{total * num_blocks / (1024 ** 3) if num_blocks else 0:.3f} GiB",
+        file=sys.stderr,
+        flush=True,
+    )
+    print(
+        f"[kv-group] ALLOCATOR divisor = max over groups of "
+        f"(n_layers x per_layer_page) = {stride} "
+        f"({stride / (1024 ** 2):.2f} MiB/block); "
+        f"sum over groups = {alias_sum} ({alias_sum / (1024 ** 2):.2f} MiB)",
+        file=sys.stderr,
+        flush=True,
+    )
+    for gi, (nl, page, tot) in enumerate(per_group):
+        share = tot / stride * 100 if stride else 0.0
+        print(
+            f"[kv-group] group={gi} n_layers={nl} per_layer_page={page} "
+            f"group_bytes_per_block={tot} "
+            f"({share:.1f}% of stride)"
+            f"{' <-- SETS THE STRIDE' if tot == stride else ''}",
+            file=sys.stderr,
+            flush=True,
+        )
+    # AUTHORITATIVE cross-check. `bytes_per_block * num_blocks` IS the backing
+    # allocation, so tensor.size / num_blocks is the allocator's real stride --
+    # no inference needed. The computed `stride` above is this diagnostic's own
+    # arithmetic and has been wrong by 16x on a real boot (printed 12.71 MiB
+    # while 4.24 GiB yielded only 21 blocks, i.e. ~207 MiB), so it is printed
+    # next to the truth and any disagreement is loud.
+    if num_blocks:
+        sizes = sorted({int(t.size) for t in kv_cache_config.kv_cache_tensors})
+        truth = [s / num_blocks for s in sizes]
+        worst = max(truth) if truth else 0
+        print(
+            f"[kv-group] ALLOCATOR TRUTH: tensor.size/num_blocks = "
+            f"{[round(x) for x in truth]} B over {len(sizes)} distinct tensor "
+            f"size(s); computed max-over-groups = {stride} B",
+            file=sys.stderr,
+            flush=True,
+        )
+        if worst and abs(worst - stride) / worst > 0.01:
+            print(
+                f"[kv-group] *** MISMATCH: allocator stride {worst:,.0f} B vs "
+                f"computed {stride:,} B ({worst / stride:.2f}x). The computed "
+                f"value is WRONG; quote the allocator's. ***",
+                file=sys.stderr,
+                flush=True,
+            )
+        else:
+            print(
+                "[kv-group] stride agrees with the allocator (within 1%)",
+                file=sys.stderr,
+                flush=True,
+            )
+
+    if alias_sum > stride:
+        # NOT a problem, and this line used to say it was. Groups all start at
+        # byte offset 0 of the same backing buffer ("cache groups overlay each
+        # other"), but block IDS are disjoint across groups -- which is exactly
+        # why bytes_per_block is the MAX over groups rather than the sum, and
+        # why get_max_concurrency_for_kv_cache_config sums the per-group block
+        # requirements. Only one group's data is live in a given block id, so
+        # the stride only has to cover the largest group.
+        #
+        # The real consequence is a STORAGE waste, and it is worth printing:
+        # a block id taken by a group whose layers need far less than the
+        # stride stores only that much and the remainder is unusable.
+        for gi, (nl, page, tot) in enumerate(per_group):
+            fill = tot / stride if stride else 0
+            if fill < 0.5:
+                print(
+                    f"[kv-group] group={gi} fills only {fill * 100:.1f}% of the "
+                    f"stride ({tot:,} of {stride:,} B): block ids it takes waste "
+                    f"{stride - tot:,} B each.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+
 def update_kv_cache_capacity(
     vllm_config: VllmConfig, kv_cache_config: KVCacheConfig
 ) -> None:
     """Store and log the resolved KV cache capacity."""
+    _log_kv_group_breakdown(kv_cache_config)
     num_tokens, max_concurrency = get_kv_cache_capacity(vllm_config, kv_cache_config)
     vllm_config.cache_config.kv_cache_size_tokens = num_tokens
     vllm_config.cache_config.kv_cache_max_concurrency = max_concurrency

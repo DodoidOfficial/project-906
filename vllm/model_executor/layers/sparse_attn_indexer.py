@@ -90,6 +90,56 @@ def _assert_cutedsl_dcp_merge_supported(
         )
 
 
+@triton.jit
+def _pack_dcp_topk_candidates_kernel(
+    logits_ptr,
+    topk_ptr,
+    row_starts_ptr,
+    out_ptr,
+    stride_lr,
+    stride_lc,
+    stride_tr,
+    stride_tc,
+    L,
+    K,
+    dcp_rank,
+    dcp_world_size,
+    cp_interleave,
+    HAS_ROW_STARTS: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    r = tl.program_id(0).to(tl.int64)
+    k_offs = tl.program_id(1).to(tl.int64) * BLOCK_K + tl.arange(0, BLOCK_K)
+    k_mask = k_offs < K
+
+    idx = tl.load(
+        topk_ptr + r * stride_tr + k_offs * stride_tc, mask=k_mask, other=-1
+    ).to(tl.int64)
+    valid = k_mask & (idx >= 0) & (L > 0) & (idx < L)
+    safe = tl.where(valid, idx, 0)
+    score = tl.load(
+        logits_ptr + r * stride_lr + safe * stride_lc,
+        mask=valid,
+        other=float("-inf"),
+    ).to(tl.float32)
+
+    loc = idx
+    if HAS_ROW_STARTS:
+        rs = tl.load(row_starts_ptr + r).to(tl.int64)
+        loc = loc - rs
+    gid = (
+        (loc // cp_interleave) * (cp_interleave * dcp_world_size)
+        + dcp_rank * cp_interleave
+        + (loc % cp_interleave)
+    )
+    gid_i32 = tl.where(valid, gid, -1).to(tl.int32)
+    gid_f32 = gid_i32.to(tl.float32, bitcast=True)
+
+    out_base = (r * K + k_offs) * 2
+    tl.store(out_ptr + out_base, score, mask=k_mask)
+    tl.store(out_ptr + out_base + 1, gid_f32, mask=k_mask)
+
+
 def _merge_dcp_topk_global(
     logits: torch.Tensor,
     topk_indices: torch.Tensor,
@@ -112,6 +162,83 @@ def _merge_dcp_topk_global(
     rank.
     """
     if dcp_world_size <= 1:
+        return
+
+    if current_platform.is_rocm():
+        import os
+
+        if (
+            topk_indices.is_cuda
+            and os.environ.get("VLLM_GFX906_DCP_TRITON_PACK", "1") != "0"
+        ):
+            R, K = topk_indices.shape
+            packed = torch.empty(
+                (R, K, 2), dtype=torch.float32, device=topk_indices.device
+            )
+            if R > 0 and K > 0:
+                block_k = 256
+                grid = (R, triton.cdiv(K, block_k))
+                _pack_dcp_topk_candidates_kernel[grid](
+                    logits,
+                    topk_indices,
+                    row_starts if row_starts is not None else topk_indices,
+                    packed,
+                    logits.stride(0),
+                    logits.stride(1),
+                    topk_indices.stride(0),
+                    topk_indices.stride(1),
+                    logits.shape[1],
+                    K,
+                    dcp_rank,
+                    dcp_world_size,
+                    cp_interleave,
+                    HAS_ROW_STARTS=row_starts is not None,
+                    BLOCK_K=block_k,
+                )
+        else:
+            valid = topk_indices >= 0
+            if logits.shape[1] == 0:
+                scores = torch.full(
+                    topk_indices.shape,
+                    float("-inf"),
+                    dtype=torch.float32,
+                    device=topk_indices.device,
+                )
+                global_ids = torch.full(
+                    topk_indices.shape,
+                    -1,
+                    dtype=torch.int32,
+                    device=topk_indices.device,
+                )
+            else:
+                safe_idx = topk_indices.clamp(min=0).long()
+                scores = torch.gather(logits, 1, safe_idx).to(torch.float32)
+                scores = scores.masked_fill(~valid, float("-inf"))
+                loc = topk_indices.to(torch.int32)
+                if row_starts is not None:
+                    loc = loc - row_starts[:, None].to(torch.int32)
+                global_ids = (
+                    (loc // cp_interleave) * (cp_interleave * dcp_world_size)
+                    + dcp_rank * cp_interleave
+                    + (loc % cp_interleave)
+                ).to(torch.int32)
+                global_ids = torch.where(
+                    valid, global_ids, torch.full_like(global_ids, -1)
+                )
+            packed = torch.stack([scores, global_ids.view(torch.float32)], dim=-1)
+        from vllm.v1.attention.ops import dcp_gfx906
+
+        gathered = dcp_gfx906.maybe_all_gather(packed, 1, get_dcp_group())
+        g_scores = gathered[..., 0]
+        g_ids = gathered[..., 1].view(torch.int32)
+        top_vals, top_pos = torch.topk(
+            g_scores, k=topk_tokens, dim=1, largest=True, sorted=False
+        )
+        selected = torch.gather(g_ids, 1, top_pos)
+        selected = torch.where(
+            torch.isfinite(top_vals), selected, torch.full_like(selected, -1)
+        )
+        topk_indices.copy_(selected.to(topk_indices.dtype))
         return
 
     # CuteDSL-only path (no PyTorch fallback): Triton-pack each rank's

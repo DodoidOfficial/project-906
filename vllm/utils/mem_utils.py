@@ -226,6 +226,40 @@ class MemoryProfilingResult:
         )
 
 
+def _empty_cache_and_wait_rocm(
+    device: torch.device,
+    poll_interval_s: float = 0.01,
+    max_wait_s: float = 2.0,
+) -> None:
+    """Empty PyTorch's caching allocator and wait for ROCm/KFD async hipFree.
+
+    When P2P/IPC peer access (e.g. CustomAllreduce) is active on ROCm,
+    ``hipFree`` triggered by ``empty_cache()`` can complete asynchronously in
+    the KFD driver (peer unmap / TLB shootdown), causing ``mem_get_info()``
+    immediately after ``empty_cache()`` to underreport free memory by >1 GiB
+    even after ``torch.accelerator.synchronize()``.
+
+    We measure how much reserved memory ``empty_cache()`` returned to the
+    driver and wait (up to ``max_wait_s``) until ``get_memory_info()`` reflects
+    that release.
+    """
+    if not current_platform.is_rocm():
+        torch.accelerator.empty_cache()
+        return
+    reserved_before = torch.accelerator.memory_reserved(device)
+    free_before = torch.accelerator.get_memory_info(device)[0]
+    torch.accelerator.empty_cache()
+    freed_by_torch = reserved_before - torch.accelerator.memory_reserved(device)
+    if freed_by_torch <= 0:
+        return
+    expected_free = free_before + freed_by_torch - MiB_bytes
+    deadline = time.monotonic() + max_wait_s
+    while torch.accelerator.get_memory_info(device)[0] < expected_free:
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(poll_interval_s)
+
+
 @contextlib.contextmanager
 def memory_profiling(
     baseline_snapshot: MemorySnapshot,
@@ -296,7 +330,7 @@ def memory_profiling(
     yield result
 
     gc.collect()
-    torch.accelerator.empty_cache()
+    _empty_cache_and_wait_rocm(baseline_snapshot.device_)
 
     result.after_profile.measure()
 

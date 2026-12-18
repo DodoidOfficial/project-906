@@ -357,6 +357,23 @@ def _llmm1_tiny_m(weight: torch.Tensor, x_view: torch.Tensor) -> torch.Tensor | 
     return out[:, :m]
 
 
+def _gemv_m4_kchunk(k: int) -> int:
+    legal = (512, 1024, 2048, 4096)
+    raw = os.environ.get("VLLM_GFX906_GEMVM_KC", "").strip()
+    if raw:
+        try:
+            kc = int(raw)
+        except ValueError:
+            kc = 0
+        if kc in legal and k % kc == 0:
+            return kc
+    if os.environ.get("VLLM_GFX906_GEMVM_KC_NOSPLIT", "") == "1":
+        for kc in (4096, 2048, 1024, 512):
+            if k % kc == 0:
+                return kc
+    return 2048 if k % 2048 == 0 else (1024 if k % 1024 == 0 else 512)
+
+
 def _gfx906_spec_gemv_m4(
     weight: torch.Tensor, x_view: torch.Tensor
 ) -> torch.Tensor | None:
@@ -417,7 +434,7 @@ def _gfx906_spec_gemv_m4(
         return None
     if k % 1024 != 0 and k % 512 != 0:
         return None
-    kchunk = 2048 if k % 2048 == 0 else (1024 if k % 1024 == 0 else 512)
+    kchunk = _gemv_m4_kchunk(k)
     _gfx906_kernel_env_log_once()
     _gfx906_kernel_hit_log(f"dense_gemv_m4_gfx906(m={m},k={k},kchunk={kchunk})")
     return ops.dense_gemv_m4_gfx906(weight, x_view.contiguous(), kchunk)
@@ -787,6 +804,22 @@ def rocm_unquantized_gemm_impl(
         out = _gfx906_skinny8(x, weight)
         if out is not None:
             return out
+        if (
+            os.environ.get("VLLM_GFX906_SKINNY_FP16", "1")[:1] == "1"
+            and x.dtype == torch.float16
+            and weight.dtype == torch.float16
+            and weight.is_contiguous()
+            and 1 <= n <= 9
+            and k % 8 == 0
+            and (k >= 16384 or (n >= 2 and m >= 32768) or (n >= 8 and m >= 4096))
+            and hasattr(torch.ops._rocm_C, "fp16_gemm_skinny_gfx906")
+        ):
+            x_2d = x.reshape(n, k)
+            if not x_2d.is_contiguous():
+                x_2d = x_2d.contiguous()
+            return torch.ops._rocm_C.fp16_gemm_skinny_gfx906(
+                x_2d, weight, None
+            ).reshape(*x.shape[:-1], m)
 
     cu_count = 0
     if not on_gfx906():

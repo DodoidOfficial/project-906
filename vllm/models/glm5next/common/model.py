@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import sys
 from collections.abc import Iterable
 from typing import ClassVar, Literal
 
@@ -8,6 +10,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm import gfx906_ablate as _ablate
 from vllm.config import ParallelConfig, VllmConfig
 from vllm.distributed import (
     get_ep_group,
@@ -16,6 +19,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_gather,
 )
+from vllm import gfx906_step_timer
 from vllm.logger import init_logger
 from vllm.model_executor.layers.activation import SiluAndMul, SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import (
@@ -41,6 +45,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import (
     MambaStateShapeCalculator,
 )
 from vllm.model_executor.layers.mhc import (
+    HAS_TILELANG_MHC,
     MHCFusedPostPreOp,
     MHCPostOp,
     MHCPreOp,
@@ -200,6 +205,11 @@ class Glm5NextMLP(nn.Module):
             self.act_fn = SiluAndMul()
 
     def forward(self, x):
+        if _ablate.on("mlp"):
+            # Marginal-cost seam: dense FFNs and the shared expert (when it is
+            # not fused into the MoE). Covers the down_proj all-reduce too, so
+            # read it together with the `ar` arm. vllm/gfx906_ablate.py.
+            return torch.zeros_like(x)
         gate_up, _ = self.gate_up_proj(x)
         x = self.act_fn(gate_up)
         x, _ = self.down_proj(x)
@@ -321,6 +331,13 @@ class Glm5NextMoE(nn.Module):
     ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
 
+        # Marginal-cost seam (VLLM_GFX906_ABLATE=moe): gate + routed experts +
+        # shared expert + the MoE's own TP all-reduce. The routed-kernel-only
+        # slice is the separate `moe_kernels` arm inside
+        # Gfx906WNA16Experts.apply(). See vllm/gfx906_ablate.py.
+        if _ablate.on("moe"):
+            return torch.zeros_like(hidden_states)
+
         # Chunk the hidden states so they aren't replicated across TP ranks.
         # This avoids duplicate computation in self.experts.
         if self.is_sequence_parallel and not already_sequence_parallel:
@@ -340,6 +357,11 @@ class Glm5NextMoE(nn.Module):
             final_hidden_states = final_hidden_states[:num_tokens]
 
         return final_hidden_states.view(num_tokens, hidden_dim)
+
+
+# Set once per process so the VLLM_GFX906_HC_ITERS override is announced exactly
+# once in every worker's log rather than 45 times.
+_HC_ITERS_LOGGED = False
 
 
 class Glm5NextDecoderLayer(nn.Module):
@@ -447,6 +469,38 @@ class Glm5NextDecoderLayer(nn.Module):
             self.mhc_sinkhorn_iterations = config.hc_sinkhorn_iters
             self.mhc_post_mult_value = _MHC_POST_MULT_VALUE
 
+            # gfx906 marginal-cost arms (vllm/gfx906_ablate.py). Applied here in
+            # __init__ because CUDA-graph capture freezes what runs: a toggle that
+            # could change after capture would be a lie. Both are opt-in and unset
+            # by default, so a production boot is untouched.
+            #   VLLM_GFX906_HC_ITERS=N -- Sinkhorn with N iterations instead of
+            #       config.hc_sinkhorn_iters (20 on this checkpoint). CHANGES
+            #       NUMERICS: only ever a measured A/B, never a silent default.
+            #   VLLM_GFX906_ABLATE=mhc_sinkhorn -- one iteration, i.e. delete the
+            #       loop and keep everything else (see the arm's docstring).
+            _iters = os.environ.get("VLLM_GFX906_HC_ITERS", "")
+            if _iters.strip().isdigit():
+                self.mhc_sinkhorn_iterations = int(_iters.strip())
+                # Audit trail, and not only for tidiness: window 20261121-1544
+                # measured this knob with nothing in the log proving it applied,
+                # so the arm had to be believed from its delta alone. A serve log
+                # line makes "that arm changed numerics" checkable.
+                global _HC_ITERS_LOGGED
+                if not _HC_ITERS_LOGGED:
+                    # Once per process, not per layer: 45 layers x 8 workers
+                    # would otherwise bury the line it exists to prove.
+                    print(
+                        f"[gfx906-hc] Sinkhorn iterations {config.hc_sinkhorn_iters}"
+                        f" -> {self.mhc_sinkhorn_iterations} "
+                        f"(VLLM_GFX906_HC_ITERS={_iters!r}): NUMERICS CHANGED, "
+                        f"this boot is not production",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    _HC_ITERS_LOGGED = True
+            if _ablate.on("mhc_sinkhorn"):
+                self.mhc_sinkhorn_iterations = 1
+
             n = config.hc_mult
             d_model = n * self.hidden_size
             mix_hc = (2 + n) * n
@@ -471,7 +525,11 @@ class Glm5NextDecoderLayer(nn.Module):
             self.mhc_post_op = MHCPostOp()
             self.mhc_fused_post_pre_op = MHCFusedPostPreOp()
 
-            if vllm_config.kernel_config.enable_jit_warmup:
+            # Only warm the TileLang mHC kernels when this target actually
+            # dispatches to them: they are BF16-only and are off on parts of
+            # ROCm (layers/mhc.py::_has_tilelang_mhc), so warming them up on
+            # those targets compiles kernels this build never launches.
+            if vllm_config.kernel_config.enable_jit_warmup and HAS_TILELANG_MHC:
                 from vllm.model_executor.kernels.mhc.tilelang_kernels import (
                     _HC_PRENORM_GEMM_TILELANG_KERNEL,
                     _MHC_FUSED_TILELANG_KERNEL,
@@ -533,14 +591,16 @@ class Glm5NextDecoderLayer(nn.Module):
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
 
-            attn_output = self.self_attn(
-                hidden_states=hidden_states,
-                positions=positions,
-            )
+            with gfx906_step_timer.region("layer_attn"):
+                attn_output = self.self_attn(
+                    hidden_states=hidden_states,
+                    positions=positions,
+                )
             hidden_states, residual = self.post_attention_layernorm(
                 attn_output, residual=residual
             )
-            hidden_states = self.mlp(hidden_states)
+            with gfx906_step_timer.region("layer_moe"):
+                hidden_states = self.mlp(hidden_states)
             if self.is_mtp_layer:
                 # Return the unsummed pair: the MTP caller feeds it straight
                 # into shared_head's fused_add_rms_norm (one kernel instead of
@@ -622,6 +682,33 @@ class Glm5NextDecoderLayer(nn.Module):
 
         return x, residual, post, comb
 
+    def _mhc_zero_out(
+        self, x: torch.Tensor, residual: torch.Tensor | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Shape-correct zeros standing in for the mHC ops (ablation only).
+
+        Contract taken from the reference kernel it replaces,
+        ``vllm/model_executor/kernels/mhc/torch.py::mhc_pre_torch``: ``post_mix``
+        is ``(T, n)`` fp32, ``comb_mix`` is ``(T, n, n)`` fp32, and ``layer_input``
+        is ``(T, hidden)`` in the ACTIVATION dtype (the reference casts it back
+        with ``.to(residual.dtype)``). The multi-stream residual state is
+        ``(T, n, hidden)``. Values are garbage but finite, which is all a
+        marginal-cost arm needs -- never read a token diff from this arm.
+
+        Allocation-only, so it stays capture-safe (no host sync, no D2H).
+        """
+        n = self.mhc_num_residual_streams
+        t, h = x.shape[0], x.shape[-1]
+        post = torch.zeros((t, n), dtype=torch.float32, device=x.device)
+        comb = torch.zeros((t, n, n), dtype=torch.float32, device=x.device)
+        layer_in = torch.zeros((t, h), dtype=x.dtype, device=x.device)
+        res = (
+            torch.zeros_like(residual)
+            if residual is not None
+            else torch.zeros((t, n, h), dtype=x.dtype, device=x.device)
+        )
+        return res, post, comb, layer_in
+
     def hc_pre(
         self,
         x: torch.Tensor,
@@ -631,6 +718,19 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
+        if _ablate.on("mhc"):
+            # Deletes the fp32 pre-GEMM over hc_mult*hidden, the fp32 residual
+            # cast, the mixes and the Sinkhorn loop. See vllm/gfx906_ablate.py.
+            _, post_mix, res_mix, layer_input = self._mhc_zero_out(x)
+            return post_mix, res_mix, layer_input
+        # Live override for one-boot iteration sweeps (test-only, eager-only -- see
+        # vllm/gfx906_ablate.hc_iters_live for why a graphed decode cannot be
+        # reached by it). Without this, every VLLM_GFX906_HC_ITERS value costs a
+        # separate ~10 minute weight load, and it is the load, not the scoring,
+        # that makes the sweep expensive.
+        _live_iters = _ablate.hc_iters_live()
+        if _live_iters is not None:
+            self.mhc_sinkhorn_iterations = _live_iters
         post_mix, res_mix, layer_input = self.mhc_pre_op(
             residual=x,
             fn=hc_fn,
@@ -653,6 +753,8 @@ class Glm5NextDecoderLayer(nn.Module):
         post: torch.Tensor,
         comb: torch.Tensor,
     ):
+        if _ablate.on("mhc"):
+            return torch.zeros_like(residual)
         return self.mhc_post_op(x, residual, post, comb)
 
     def hc_fused_post_pre(
@@ -667,6 +769,10 @@ class Glm5NextDecoderLayer(nn.Module):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ):
+        if _ablate.on("mhc"):
+            # The fused post+pre is what every layer but the first runs, so this
+            # is where the mhc arm actually deletes its work.
+            return self._mhc_zero_out(x, residual)
         return self.mhc_fused_post_pre_op(
             x=x,
             residual=residual,
@@ -688,6 +794,8 @@ class Glm5NextDecoderLayer(nn.Module):
 
 
 class Glm5NextModel(nn.Module, EagleModelMixin):
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -761,6 +869,15 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         self.is_sequence_parallel = (
             vllm_config.parallel_config.use_sequence_parallel_moe
         )
+        if self.is_sequence_parallel and get_pp_group().world_size > 1:
+            # The PP boundary would carry SP-sharded mHC state.
+            raise NotImplementedError(
+                "GLM-5.3-Flash does not support pipeline parallelism together "
+                "with sequence-parallel MoE yet."
+            )
+
+        self._pp_pack_mhc = os.environ.get("VLLM_GFX906_PP_PACK_MHC", "0") == "1"
+        self._pp_pack_dtype: torch.dtype | None = None
 
         world_size = get_tensor_model_parallel_world_size()
         assert config.num_attention_heads % world_size == 0, (
@@ -769,6 +886,64 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
+
+    def _pp_mhc_layout(self, dtype: torch.dtype) -> tuple[int, int, int, int, int]:
+        n = self.config.hc_mult
+        b_hs = self.config.hidden_size * dtype.itemsize
+        b_res = n * self.config.hidden_size * dtype.itemsize
+        b_post = n * 4
+        b_comb = n * n * 4
+        return b_hs, b_res, b_post, b_comb, b_hs + b_res + b_post + b_comb
+
+    def make_empty_intermediate_tensors(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> IntermediateTensors:
+        """Buffers for the PP boundary.
+
+        mHC layers defer `hc_post` into the next layer's fused pre-op, so the
+        boundary carries the layer output, the `hc_mult` residual streams and
+        the deferred `post`/`comb` mixes.
+        """
+        hidden_size = self.config.hidden_size
+        if not self.config.mhc:
+            return IntermediateTensors(
+                {
+                    "hidden_states": torch.zeros(
+                        (batch_size, hidden_size), dtype=dtype, device=device
+                    ),
+                    "residual": torch.zeros(
+                        (batch_size, hidden_size), dtype=dtype, device=device
+                    ),
+                }
+            )
+        if self._pp_pack_mhc:
+            self._pp_pack_dtype = dtype
+            _, _, _, _, total_bytes = self._pp_mhc_layout(dtype)
+            return IntermediateTensors(
+                {
+                    "mhc_packed": torch.zeros(
+                        (batch_size, total_bytes), dtype=torch.uint8, device=device
+                    ),
+                }
+            )
+        n = self.config.hc_mult
+        return IntermediateTensors(
+            {
+                "hidden_states": torch.zeros(
+                    (batch_size, hidden_size), dtype=dtype, device=device
+                ),
+                "residual": torch.zeros(
+                    (batch_size, n, hidden_size), dtype=dtype, device=device
+                ),
+                # The mHC ops produce the mixes in fp32.
+                "post": torch.zeros(
+                    (batch_size, n, 1), dtype=torch.float32, device=device
+                ),
+                "comb": torch.zeros(
+                    (batch_size, n, n), dtype=torch.float32, device=device
+                ),
+            }
+        )
 
     def _aux_hidden_state(
         self,
@@ -808,12 +983,38 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
             comb = None
         else:
             assert intermediate_tensors is not None
-            hidden_states = intermediate_tensors["hidden_states"]
-            residual = intermediate_tensors["residual"]
-            # post/comb (deferred mHC hc_post state) are not propagated across
-            # PP ranks; the receiving rank's first mHC layer uses standalone pre.
-            post = None
-            comb = None
+            if "mhc_packed" in intermediate_tensors.tensors:
+                packed = intermediate_tensors["mhc_packed"]
+                B = packed.shape[0]
+                act_dtype = self._pp_pack_dtype
+                if act_dtype is None:
+                    act_dtype = self._active_layers[0].input_layernorm.weight.dtype
+                b_hs, b_res, b_post, _, _ = self._pp_mhc_layout(act_dtype)
+                o1 = b_hs
+                o2 = o1 + b_res
+                o3 = o2 + b_post
+                n = self.config.hc_mult
+                h = self.config.hidden_size
+                hidden_states = (
+                    packed[:, :o1].contiguous().view(act_dtype).view(B, h)
+                )
+                residual = (
+                    packed[:, o1:o2].contiguous().view(act_dtype).view(B, n, h)
+                )
+                post = (
+                    packed[:, o2:o3].contiguous().view(torch.float32).view(B, n, 1)
+                )
+                comb = (
+                    packed[:, o3:].contiguous().view(torch.float32).view(B, n, n)
+                )
+            else:
+                hidden_states = intermediate_tensors["hidden_states"]
+                residual = intermediate_tensors["residual"]
+                # Absent for non-mHC configs.
+                post = intermediate_tensors.tensors.get("post")
+                comb = intermediate_tensors.tensors.get("comb")
+
+        remote_aux = self.collect_remote_aux_hidden_states(intermediate_tensors)
 
         full_num_tokens = positions.shape[0]
         if self.is_sequence_parallel:
@@ -821,7 +1022,9 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
 
         aux_hidden_states: list[torch.Tensor] = []
         for idx, layer in enumerate(self._active_layers, start=self.start_layer):
-            if idx in self.aux_hidden_state_layers:
+            if idx in self.aux_hidden_state_layers and (
+                idx != self.start_layer or get_pp_group().is_first_rank
+            ):
                 aux_hidden_state = self._aux_hidden_state(
                     hidden_states, residual, post, comb
                 )
@@ -832,26 +1035,40 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 positions, hidden_states, residual, post, comb
             )
 
-        if not get_pp_group().is_last_rank:
-            # PP is gated off for GLM-5.3-Flash (no make_empty_intermediate_tensors),
-            # so this branch is not exercised. post/comb are the deferred
-            # hc_post state of this rank's last mHC layer; a future PP path
-            # would need to propagate them, but for now they are dropped (the
-            # receiving rank's first layer would fall back to standalone pre).
-            return IntermediateTensors(
-                {"hidden_states": hidden_states, "residual": residual}
-            )
-
         if self.end_layer in self.aux_hidden_state_layers:
             final_aux = self._aux_hidden_state(hidden_states, residual, post, comb)
             if self.is_sequence_parallel:
                 final_aux = sp_all_gather(final_aux)[:full_num_tokens]
             aux_hidden_states.append(final_aux)
 
+        if not get_pp_group().is_last_rank:
+            packed_aux = self.pack_local_aux_hidden_states(aux_hidden_states)
+            if self._pp_pack_mhc and post is not None:
+                assert comb is not None and residual is not None
+                B = hidden_states.shape[0]
+                packed = torch.cat(
+                    [
+                        hidden_states.contiguous().view(torch.uint8).view(B, -1),
+                        residual.contiguous().view(torch.uint8).view(B, -1),
+                        post.contiguous().view(torch.uint8).view(B, -1),
+                        comb.contiguous().view(torch.uint8).view(B, -1),
+                    ],
+                    dim=1,
+                )
+                return IntermediateTensors({"mhc_packed": packed, **packed_aux})
+            tensors = {"hidden_states": hidden_states, "residual": residual}
+            if post is not None:
+                assert comb is not None
+                tensors["post"] = post
+                tensors["comb"] = comb
+            tensors.update(packed_aux)
+            return IntermediateTensors(tensors)
+
         if self.is_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         hidden_states = self.norm(hidden_states)
+        aux_hidden_states = remote_aux + aux_hidden_states
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
@@ -1044,9 +1261,88 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
         return loaded_params
 
 
+def _glm5next_attention_layer_count(vllm_config: VllmConfig) -> int:
+    """Layers in the full-attention KV group, for the Case-4 WIP group-page rule.
+
+    ``block_size x kv_hidden_size_att x num_attn_layers >= state_size_mamba``
+    (design/hybrid_kv_cache_manager, Case 4) divides the required block by this
+    count, so being wrong here is wrong in the block size, not just a label.
+    Derived from the config's linear-attention split: the non-KDA layers are the
+    full-attention ones. Returns 0 when the split is absent, so the caller keeps
+    the single-layer rule rather than guessing.
+    """
+    cfg = vllm_config.model_config.hf_text_config
+
+    def _field(obj, key):
+        """HF configs are inconsistent here: `linear_attn_config` arrives as a
+        plain dict on this checkpoint but as an attribute object elsewhere.
+        `getattr(dict, key)` silently yields None, which made this whole rule a
+        no-op on the first attempt -- so handle both explicitly."""
+        if obj is None:
+            return None
+        if isinstance(obj, dict):
+            return obj.get(key)
+        return getattr(obj, key, None)
+
+    la = _field(cfg, "linear_attn_config")
+    kda = _field(la, "kda_layers")
+    total = _field(cfg, "num_hidden_layers")
+    if not kda or not total:
+        return 0
+    return max(0, int(total) - len(kda))
+
+
+def _glm5next_attention_page_size_1_token(vllm_config: VllmConfig) -> int | None:
+    """Bytes per token of ONE attention layer's KV page (see the classmethods).
+
+    Module-level so BOTH entry points (``Glm5NextForCausalLM`` and the
+    multimodal ``Glm5NextForConditionalGeneration``, which does not inherit
+    from it) can expose it. Attached as a classmethod on each.
+    """
+    cfg = vllm_config.model_config.hf_text_config
+    head_dim = getattr(cfg, "index_head_dim", None)
+    index_kpool = getattr(cfg, "index_kpool", None)
+    if not head_dim or not index_kpool or index_kpool < 1:
+        return None
+    # Mirrors Glm5NextIndexerCache: fp8 values plus one fp32 scale per
+    # quant_block elements (quant_block_size = 128 in the indexer), with one
+    # state stored per index_kpool tokens.
+    quant_block = 128
+    state_bytes = head_dim + head_dim // quant_block * 4
+    return -(-state_bytes // index_kpool)
+
+
 class Glm5NextForCausalLM(
     nn.Module, HasInnerState, SupportsPP, MixtureOfExperts, IsHybrid, SupportsEagle3
 ):
+    @classmethod
+    def get_attention_page_size_1_token(cls, vllm_config: VllmConfig) -> int | None:
+        """Bytes per token of ONE attention layer's KV page.
+
+        WHY THIS HOOK EXISTS
+            ``_align_hybrid_block_size`` sizes the attention block so that
+            ``block_size * attn_page_size_1_token >= mamba_page_size``. Without a
+            model hook it SYNTHESISES that value from
+            ``model_config.get_head_size() * kv_cache_dtype``, which assumes a
+            conventional fp16 MLA latent. GLM5Next has none: its only
+            attention-shaped cache is the indexer's fp8 k-cache. The synthesis
+            is 31x too large (1,024 vs 33 B/token), and since the
+            reconciliation divides by it the advertised KV token capacity comes
+            out ~31x too small.
+
+        CONTRACT: returns BYTES PER TOKEN, not ``spec.page_size_bytes`` at
+            ``block_size=1``. For ``tokens_per_state > 1`` the 1-token page is
+            degenerate (``get_num_kernel_states(1)`` = ``1 // 4`` = 0), so a
+            hook returning that would yield 0 and silently disable the
+            reconciliation. ``page_size_bytes / block_size`` is well defined
+            (measured: 38,016 / 1,152 = 33).
+        """
+        return _glm5next_attention_page_size_1_token(vllm_config)
+
+    @classmethod
+    def get_attention_layer_count(cls, vllm_config: VllmConfig) -> int:
+        return _glm5next_attention_layer_count(vllm_config)
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
         self.model_config = vllm_config.model_config
@@ -1068,6 +1364,9 @@ class Glm5NextForCausalLM(
             self.lm_head = PPMissingLayer()
         self.logits_processor = LogitsProcessor(
             self.config.vocab_size, scale=_LOGIT_SCALE
+        )
+        self.make_empty_intermediate_tensors = (
+            self.model.make_empty_intermediate_tensors
         )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -1149,6 +1448,26 @@ class Glm5NextForConditionalGeneration(
     MixtureOfExperts,
     SupportsEagle3,
 ):
+    @classmethod
+    def get_attention_page_size_1_token(cls, vllm_config: VllmConfig) -> int | None:
+        """Real per-token attention page; delegates to the shared helper.
+
+        This is the class ModelRegistry resolves for this checkpoint
+        (architecture ``Glm5NextForConditionalGeneration``) and it does NOT
+        inherit from ``Glm5NextForCausalLM``, so the hook must be declared
+        here too -- otherwise it is silently absent and the engine keeps using
+        the 31x-too-large synthesised estimate.
+        """
+        return _glm5next_attention_page_size_1_token(vllm_config)
+
+    @classmethod
+    def get_attention_layer_count(cls, vllm_config: VllmConfig) -> int:
+        """Full-attention layer count; declared here for the same reason as
+        ``get_attention_page_size_1_token`` -- this class does not inherit from
+        ``Glm5NextForCausalLM``, so a hook on that class alone is silently
+        absent."""
+        return _glm5next_attention_layer_count(vllm_config)
+
     # The text model (KDA + dense-MLA + MoE) is a hybrid mamba model. The
     # multimodal wrapper must declare the same interfaces so vLLM treats it as
     # hybrid (auto-aligns mamba/attention block sizes, sizes the mamba state
@@ -1232,9 +1551,11 @@ class Glm5NextForConditionalGeneration(
 
         self.set_moe_parameters()
 
-        # Glm5NextForCausalLM does not implement make_empty_intermediate_tensors,
-        # so pipeline parallelism is gated off (consistent with the text-only
-        # model) and we intentionally do not alias it here.
+        # PP boundary buffers come from the text model (implements
+        # make_empty_intermediate_tensors); alias so SupportsPP is honoured.
+        self.make_empty_intermediate_tensors = (
+            self.language_model.make_empty_intermediate_tensors
+        )
 
     def set_moe_parameters(self) -> None:
         self.moe_mlp_layers = [
@@ -1361,6 +1682,10 @@ def _try_load_fp8_indexer_wk(name, tensor, buf, params_dict, loaded_params):
     if not is_weight and not is_scale:
         return False
     layer_prefix = name.rsplit(".wk.", 1)[0]
+    # PP rank that doesn't hold this layer -- let the normal path skip it
+    # (is_pp_missing_parameter); also avoids buffering tensors nobody loads.
+    if f"{layer_prefix}.wk_weights_proj.weight" not in params_dict:
+        return False
     entry = buf.setdefault(layer_prefix, {})
     entry["weight" if is_weight else "scale"] = tensor
     if "weight" not in entry or "scale" not in entry:
@@ -1458,6 +1783,10 @@ def _try_load_fp8_attn_proj(
     # If the model actually kept this projection in FP8, let the normal path
     # handle it (it has a weight_scale_inv param).
     if target_s in params_dict:
+        return False
+    # On PP ranks that don't hold this layer, let the normal path skip it
+    # (is_pp_missing_parameter); there is no param to load into here.
+    if target_w not in params_dict:
         return False
 
     entry = buf.setdefault(layer_prefix, {}).setdefault(key, {})

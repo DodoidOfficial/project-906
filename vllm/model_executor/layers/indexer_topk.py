@@ -3,6 +3,7 @@
 """Top-k kernels for the DSA sparse attention indexer."""
 
 import functools
+import os
 
 import torch
 
@@ -393,6 +394,29 @@ class SparseIndexerTopk(torch.nn.Module):
         topk_indices: torch.Tensor,
         topk_tokens: int,
     ) -> None:
+        import os
+
+        if (
+            os.environ.get("VLLM_GFX906_TOPK_2048_HIP", "1")[:1] == "1"
+            and current_platform.is_rocm()
+            and topk_tokens == 2048
+            and logits.dtype == torch.float32
+            and logits.stride(1) == 1
+            and hasattr(torch.ops._rocm_C, "top_k_per_row_2048_gfx906")
+        ):
+            row_ends = SparseIndexerTopk._row_ends(seq_lens, next_n, logits.shape[0])
+            row_starts = torch.zeros_like(row_ends)
+            torch.ops._rocm_C.top_k_per_row_2048_gfx906(
+                logits,
+                row_starts,
+                row_ends,
+                topk_indices,
+                logits.shape[0],
+                logits.stride(0),
+                logits.stride(1),
+                topk_tokens,
+            )
+            return
         ops.top_k_per_row_decode(
             logits,
             next_n,

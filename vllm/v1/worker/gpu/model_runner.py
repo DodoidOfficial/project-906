@@ -151,6 +151,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.shutdown import free_before_shutdown
+from vllm import gfx906_step_split  # gfx906: served step-split instrument (off unless flagged)
 from vllm.v1.worker.gpu.spec_decode import init_speculator
 from vllm.v1.worker.gpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
@@ -334,6 +335,14 @@ def _gc_maybe_collect() -> None:
 
 class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
+        # FALSIFICATION PROBE: drain the device before the attn_metadata timer
+        # so the region measures its own host work rather than a blocking wait
+        # on the previous chunk's GPU work. Enabled by env so it costs nothing
+        # when off.
+        import os as _os
+        self._gfx906_sync_before_metadata = (
+            _os.environ.get("VLLM_GFX906_SYNC_BEFORE_METADATA", "0") == "1"
+        )
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
@@ -1793,7 +1802,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             sampler_output = None
         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             assert self.sampler is not None
-            sampler_output = self.sampler(logits, input_batch)
+            with gfx906_step_timer.region("sampler"):
+                sampler_output = self.sampler(logits, input_batch)
         else:
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
@@ -2067,6 +2077,24 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     [g for g in groups if not isinstance(g.kv_cache_spec, MambaSpec)]
                     for groups in attn_groups
                 ]
+            # DIAGNOSTIC ONLY, and OFF by default: draining the device before
+            # the timer makes the region measure its own host work instead of a
+            # blocking wait on the previous chunk's GPU work.
+            #
+            # This matters because a host-side region timer measures the host's
+            # WAITING: with a prefill chunk in flight, the `.item()` calls in the
+            # DCP metadata build (local_cu_seq_lens[-1].item()) block the host
+            # for the whole of the previous chunk's GPU work, and the region
+            # then bills that GPU compute to itself. Measured: attn_metadata
+            # reads 1248 ms per prefill step without the drain and 4.18 ms with
+            # it, with the device span and the TTFT unchanged.
+            #
+            # A sync in the step path is a real cost, so this is never enabled
+            # in production; it exists so a measurement can tell work from
+            # waiting.
+            if self._gfx906_sync_before_metadata:
+                if not torch.cuda.is_current_stream_capturing():
+                    torch.cuda.synchronize()
             with gfx906_step_timer.region("attn_metadata"):
                 attn_metadata = self.model_state.prepare_attn(
                     input_batch,
@@ -2197,7 +2225,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     )
                 else:
                     # Eager (NONE): call the raw model directly.
-                    model_output = self.model(**model_inputs)
+                    with gfx906_step_timer.region("model_forward"):
+                        model_output = self.model(**model_inputs)
 
         self.kv_connector.finish_forward()
 
@@ -2290,9 +2319,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.pcp_manager.restore_for_sampling(hidden_states, aux_hidden_states)
             )
 
+        # gfx906 mark 0/4: sample_tokens begins (covers lm_head + logits all_gather + sampler).
+        gfx906_step_split.mark("sample_start")
         sampler_output, num_sampled, num_rejected = self.sample(
             hidden_states, input_batch, grammar_output
         )
+        # gfx906 mark 1/3: the target has sampled. Everything from here until the drafter starts is
+        # post-sample bookkeeping, drafter hidden-state prep and the hand-off between two captured
+        # graphs. Timed on the host AND by events on the stream, because the two together are the
+        # only way to tell a bubble (device idle while the host works -- worth fusing away) from
+        # pace-keeping (host slow, device busy -- worth nothing). No-op unless
+        # VLLM_GFX906_STEP_SPLIT=1, and it never blocks: samples too young are deferred.
+        gfx906_step_split.mark("sample_done")
 
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
@@ -2391,7 +2429,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.speculator.prepare_watermarking(
                     self.sampler, input_batch.idx_mapping
                 )
+            # gfx906 mark 2/3: drafter starts.
+            gfx906_step_split.mark("draft_start")
             with use_workspace_lane(self._draft_workspace_lane):
+              with gfx906_step_timer.region("mtp_propose"):
                 draft_tokens = self.speculator.propose(
                     input_batch,
                     attn_metadata,
@@ -2408,6 +2449,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync_state=dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+            # gfx906 mark 3/3: drafter done.
+            gfx906_step_split.mark("draft_end")
             if num_spec_tokens < self.num_speculative_steps:
                 draft_tokens[:, num_spec_tokens:] = -1
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens

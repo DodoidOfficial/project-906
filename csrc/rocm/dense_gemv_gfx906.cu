@@ -1499,3 +1499,893 @@ torch::Tensor dense_gemv_i8_m4_gfx906(torch::Tensor weight, torch::Tensor scale,
 #undef LAUNCHM_I8_BY_KC
   return out;
 }
+
+#include <optional>
+#include <tuple>
+
+namespace vllm {
+namespace mhc_gfx906 {
+
+__global__ void __launch_bounds__(128)
+mhc_post_gfx906_kernel(
+    const half* __restrict__ x_ptr,
+    const half* __restrict__ residual_ptr,
+    const float* __restrict__ post_mix_ptr,
+    const float* __restrict__ comb_mix_ptr,
+    half* __restrict__ out_ptr,
+    const int32_t H) {
+  const int32_t t = blockIdx.x;
+  const int32_t d = blockIdx.y * 256 + threadIdx.x * 2;
+  const int tid = threadIdx.x;
+
+  __shared__ float s_comb[16];
+  __shared__ float s_post[4];
+  if (tid < 16) {
+    s_comb[tid] = comb_mix_ptr[(int64_t)t * 16 + tid];
+  }
+  if (tid < 4) {
+    s_post[tid] = post_mix_ptr[(int64_t)t * 4 + tid];
+  }
+  __syncthreads();
+
+  if (d >= H) return;
+
+  const float2 fx =
+      __half22float2(*reinterpret_cast<const half2*>(x_ptr + (int64_t)t * H + d));
+  const int64_t r_base = (int64_t)t * 4 * H + d;
+  const float2 r0 =
+      __half22float2(*reinterpret_cast<const half2*>(residual_ptr + r_base));
+  const float2 r1 =
+      __half22float2(*reinterpret_cast<const half2*>(residual_ptr + r_base + H));
+  const float2 r2 = __half22float2(
+      *reinterpret_cast<const half2*>(residual_ptr + r_base + 2 * H));
+  const float2 r3 = __half22float2(
+      *reinterpret_cast<const half2*>(residual_ptr + r_base + 3 * H));
+
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float ox = s_comb[0 * 4 + j] * r0.x + s_comb[1 * 4 + j] * r1.x +
+                     s_comb[2 * 4 + j] * r2.x + s_comb[3 * 4 + j] * r3.x +
+                     s_post[j] * fx.x;
+    const float oy = s_comb[0 * 4 + j] * r0.y + s_comb[1 * 4 + j] * r1.y +
+                     s_comb[2 * 4 + j] * r2.y + s_comb[3 * 4 + j] * r3.y +
+                     s_post[j] * fx.y;
+    *reinterpret_cast<half2*>(out_ptr + r_base + (int64_t)j * H) =
+        __floats2half2_rn(ox, oy);
+  }
+}
+
+template <bool FUSED_POST>
+__global__ void __launch_bounds__(256)
+mhc_pre_proj_sqrsum_kernel(
+    const half* __restrict__ x_ptr,
+    const half* __restrict__ residual_ptr,
+    const float* __restrict__ post_in_ptr,
+    const float* __restrict__ comb_in_ptr,
+    const float* __restrict__ fn_ptr,
+    half* __restrict__ residual_cur_ptr,
+    float* __restrict__ partial_ptr,
+    const int32_t H,
+    const int32_t S,
+    const int32_t chunk_d) {
+  const int32_t t = blockIdx.x;
+  const int32_t split = blockIdx.y;
+  const int tid = threadIdx.x;
+
+  __shared__ float s_r[4][128];
+  __shared__ float s_sqrsum[4];
+  __shared__ float s_comb[16];
+  __shared__ float s_post[4];
+
+  if constexpr (FUSED_POST) {
+    if (tid < 16) {
+      s_comb[tid] = comb_in_ptr[(int64_t)t * 16 + tid];
+    }
+    if (tid < 4) {
+      s_post[tid] = post_in_ptr[(int64_t)t * 4 + tid];
+    }
+    __syncthreads();
+  }
+
+  float acc[6] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+  float local_sqrsum = 0.0f;
+
+  const int32_t d_base = split * chunk_d;
+  const int32_t d_end = d_base + chunk_d;
+  const int64_t r_base_t = (int64_t)t * 4 * H;
+  const int64_t fn_stride = (int64_t)4 * H;
+
+  const int wave_id = tid >> 6;
+  const int lane = tid & 63;
+
+  for (int32_t d0 = d_base; d0 < d_end; d0 += 128) {
+    if (tid < 128) {
+      const int32_t d = d0 + tid;
+      const float r0 = __half2float(residual_ptr[r_base_t + d]);
+      const float r1 = __half2float(residual_ptr[r_base_t + H + d]);
+      const float r2 = __half2float(residual_ptr[r_base_t + 2 * H + d]);
+      const float r3 = __half2float(residual_ptr[r_base_t + 3 * H + d]);
+      if constexpr (FUSED_POST) {
+        const float xv = __half2float(x_ptr[(int64_t)t * H + d]);
+        const float rs[4] = {r0, r1, r2, r3};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float out_f =
+              s_comb[0 * 4 + j] * rs[0] + s_comb[1 * 4 + j] * rs[1] +
+              s_comb[2 * 4 + j] * rs[2] + s_comb[3 * 4 + j] * rs[3] +
+              s_post[j] * xv;
+          const half out_h = __float2half(out_f);
+          residual_cur_ptr[r_base_t + (int64_t)j * H + d] = out_h;
+          const float rf = __half2float(out_h);
+          s_r[j][tid] = rf;
+          local_sqrsum = fmaf(rf, rf, local_sqrsum);
+        }
+      } else {
+        s_r[0][tid] = r0;
+        s_r[1][tid] = r1;
+        s_r[2][tid] = r2;
+        s_r[3][tid] = r3;
+        local_sqrsum = fmaf(r0, r0, local_sqrsum);
+        local_sqrsum = fmaf(r1, r1, local_sqrsum);
+        local_sqrsum = fmaf(r2, r2, local_sqrsum);
+        local_sqrsum = fmaf(r3, r3, local_sqrsum);
+      }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float sr0 = s_r[j][lane * 2];
+      const float sr1 = s_r[j][lane * 2 + 1];
+      const int64_t j_off = (int64_t)j * H + d0 + lane * 2;
+      #pragma unroll
+      for (int rl = 0; rl < 6; ++rl) {
+        const int row = wave_id * 6 + rl;
+        const float2 w =
+            *reinterpret_cast<const float2*>(fn_ptr + (int64_t)row * fn_stride + j_off);
+        acc[rl] = fmaf(w.x, sr0, acc[rl]);
+        acc[rl] = fmaf(w.y, sr1, acc[rl]);
+      }
+    }
+    __syncthreads();
+  }
+
+  const int64_t p_base = ((int64_t)t * S + split) * 25;
+  #pragma unroll
+  for (int rl = 0; rl < 6; ++rl) {
+    float v = acc[rl];
+    #pragma unroll
+    for (int off = 32; off >= 1; off >>= 1) {
+      v += __shfl_xor(v, off, 64);
+    }
+    if (lane == 0) {
+      partial_ptr[p_base + wave_id * 6 + rl] = v;
+    }
+  }
+
+  float sq = local_sqrsum;
+  #pragma unroll
+  for (int off = 32; off >= 1; off >>= 1) {
+    sq += __shfl_xor(sq, off, 64);
+  }
+  if (lane == 0) {
+    s_sqrsum[wave_id] = sq;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    partial_ptr[p_base + 24] =
+        s_sqrsum[0] + s_sqrsum[1] + s_sqrsum[2] + s_sqrsum[3];
+  }
+}
+
+__global__ void __launch_bounds__(64)
+mhc_pre_sinkhorn_kernel(
+    const float* __restrict__ partial_ptr,
+    const float* __restrict__ hc_scale_ptr,
+    const float* __restrict__ hc_base_ptr,
+    float* __restrict__ pre_out_ptr,
+    float* __restrict__ post_out_ptr,
+    float* __restrict__ comb_out_ptr,
+    const int32_t H,
+    const int32_t S,
+    const float rms_eps,
+    const float hc_pre_eps,
+    const float hc_sinkhorn_eps,
+    const float hc_post_mult_value,
+    const int32_t sinkhorn_repeat) {
+  const int32_t t = blockIdx.x;
+  const int tid = threadIdx.x;
+
+  __shared__ float s_mix[25];
+  if (tid < 25) {
+    float sum = 0.0f;
+    const int64_t t_base = (int64_t)t * S * 25 + tid;
+    for (int32_t s = 0; s < S; ++s) {
+      sum += partial_ptr[t_base + (int64_t)s * 25];
+    }
+    s_mix[tid] = sum;
+  }
+  __syncthreads();
+
+  if (tid != 0) return;
+
+  const float sc0 = hc_scale_ptr[0];
+  const float sc1 = hc_scale_ptr[1];
+  const float sc2 = hc_scale_ptr[2];
+  const float rstd = rsqrtf(s_mix[24] / (float)(4 * H) + rms_eps);
+
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float pre_logit = s_mix[i] * rstd * sc0 + hc_base_ptr[i];
+    pre_out_ptr[(int64_t)t * 4 + i] =
+        1.0f / (1.0f + expf(-pre_logit)) + hc_pre_eps;
+
+    const float post_logit = s_mix[4 + i] * rstd * sc1 + hc_base_ptr[4 + i];
+    post_out_ptr[(int64_t)t * 4 + i] =
+        hc_post_mult_value / (1.0f + expf(-post_logit));
+  }
+
+  float comb[4][4];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    float row_max = -INFINITY;
+    float logits[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const int idx = 8 + i * 4 + j;
+      logits[j] = s_mix[idx] * rstd * sc2 + hc_base_ptr[idx];
+      row_max = fmaxf(row_max, logits[j]);
+    }
+    float row_sum = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      comb[i][j] = expf(logits[j] - row_max);
+      row_sum += comb[i][j];
+    }
+    const float inv_row = 1.0f / row_sum;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      comb[i][j] = comb[i][j] * inv_row + hc_sinkhorn_eps;
+    }
+  }
+
+  // First column normalization
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    const float col_sum =
+        comb[0][j] + comb[1][j] + comb[2][j] + comb[3][j] + hc_sinkhorn_eps;
+    const float inv_col = 1.0f / col_sum;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) comb[i][j] *= inv_col;
+  }
+
+  for (int32_t it = 0; it < sinkhorn_repeat - 1; ++it) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float row_sum =
+          comb[i][0] + comb[i][1] + comb[i][2] + comb[i][3] + hc_sinkhorn_eps;
+      const float inv_row = 1.0f / row_sum;
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) comb[i][j] *= inv_row;
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float col_sum =
+          comb[0][j] + comb[1][j] + comb[2][j] + comb[3][j] + hc_sinkhorn_eps;
+      const float inv_col = 1.0f / col_sum;
+      #pragma unroll
+      for (int i = 0; i < 4; ++i) comb[i][j] *= inv_col;
+    }
+  }
+
+  float* comb_dst = comb_out_ptr + (int64_t)t * 16;
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      comb_dst[i * 4 + j] = comb[i][j];
+    }
+  }
+}
+
+__global__ void __launch_bounds__(128)
+mhc_pre_layer_in_kernel(
+    const half* __restrict__ residual_ptr,
+    const float* __restrict__ pre_mix_ptr,
+    half* __restrict__ layer_in_ptr,
+    const int32_t H) {
+  const int32_t t = blockIdx.x;
+  const int32_t d = blockIdx.y * 256 + threadIdx.x * 2;
+  const int tid = threadIdx.x;
+
+  __shared__ float s_pre[4];
+  if (tid < 4) {
+    s_pre[tid] = pre_mix_ptr[(int64_t)t * 4 + tid];
+  }
+  __syncthreads();
+
+  if (d >= H) return;
+
+  const int64_t r_base = (int64_t)t * 4 * H + d;
+  const float2 r0 =
+      __half22float2(*reinterpret_cast<const half2*>(residual_ptr + r_base));
+  const float2 r1 =
+      __half22float2(*reinterpret_cast<const half2*>(residual_ptr + r_base + H));
+  const float2 r2 = __half22float2(
+      *reinterpret_cast<const half2*>(residual_ptr + r_base + 2 * H));
+  const float2 r3 = __half22float2(
+      *reinterpret_cast<const half2*>(residual_ptr + r_base + 3 * H));
+
+  const float ox = s_pre[0] * r0.x + s_pre[1] * r1.x + s_pre[2] * r2.x + s_pre[3] * r3.x;
+  const float oy = s_pre[0] * r0.y + s_pre[1] * r1.y + s_pre[2] * r2.y + s_pre[3] * r3.y;
+  *reinterpret_cast<half2*>(layer_in_ptr + (int64_t)t * H + d) =
+      __floats2half2_rn(ox, oy);
+}
+
+__global__ void __launch_bounds__(512)
+mhc_pre_layer_in_norm_kernel(
+    const half* __restrict__ residual_ptr,
+    const float* __restrict__ pre_mix_ptr,
+    const half* __restrict__ norm_weight_ptr,
+    half* __restrict__ layer_in_ptr,
+    const int32_t H,
+    const float norm_eps) {
+  const int32_t t = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int wave_id = tid >> 6;
+  const int lane = tid & 63;
+
+  __shared__ float s_pre[4];
+  __shared__ float s_sq[8];
+  __shared__ float s_rstd;
+
+  if (tid < 4) {
+    s_pre[tid] = pre_mix_ptr[(int64_t)t * 4 + tid];
+  }
+  __syncthreads();
+
+  const float p0 = s_pre[0];
+  const float p1 = s_pre[1];
+  const float p2 = s_pre[2];
+  const float p3 = s_pre[3];
+
+  const int64_t r_base_t = (int64_t)t * 4 * H;
+  float2 vals[8];
+  int n_vec = 0;
+  float local_sq = 0.0f;
+
+  for (int32_t d = tid * 2; d < H; d += 1024) {
+    const float2 r0 =
+        __half22float2(*reinterpret_cast<const half2*>(residual_ptr + r_base_t + d));
+    const float2 r1 =
+        __half22float2(*reinterpret_cast<const half2*>(residual_ptr + r_base_t + H + d));
+    const float2 r2 = __half22float2(
+        *reinterpret_cast<const half2*>(residual_ptr + r_base_t + 2 * H + d));
+    const float2 r3 = __half22float2(
+        *reinterpret_cast<const half2*>(residual_ptr + r_base_t + 3 * H + d));
+
+    const half2 li_h = __floats2half2_rn(
+        p0 * r0.x + p1 * r1.x + p2 * r2.x + p3 * r3.x,
+        p0 * r0.y + p1 * r1.y + p2 * r2.y + p3 * r3.y);
+    const float2 li_f = __half22float2(li_h);
+    vals[n_vec++] = li_f;
+    local_sq = fmaf(li_f.x, li_f.x, local_sq);
+    local_sq = fmaf(li_f.y, li_f.y, local_sq);
+  }
+
+  #pragma unroll
+  for (int off = 32; off >= 1; off >>= 1) {
+    local_sq += __shfl_xor(local_sq, off, 64);
+  }
+  if (lane == 0) {
+    s_sq[wave_id] = local_sq;
+  }
+  __syncthreads();
+
+  if (tid == 0) {
+    float total_sq = 0.0f;
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) total_sq += s_sq[w];
+    s_rstd = rsqrtf(total_sq / (float)H + norm_eps);
+  }
+  __syncthreads();
+
+  const float rstd = s_rstd;
+  int idx = 0;
+  for (int32_t d = tid * 2; d < H; d += 1024) {
+    const half2 nw = *reinterpret_cast<const half2*>(norm_weight_ptr + d);
+    const float2 v = vals[idx++];
+    const half2 normed = __floats2half2_rn(v.x * rstd, v.y * rstd);
+    *reinterpret_cast<half2*>(layer_in_ptr + (int64_t)t * H + d) =
+        __hmul2(normed, nw);
+  }
+}
+
+static inline int32_t choose_mhc_splits(int64_t T, int64_t H) {
+  const int32_t target = (T <= 4) ? 32 : ((T <= 16) ? 8 : 1);
+  const int32_t max_s = (int32_t)(H / 128);
+  int32_t s = std::min(target, max_s);
+  while (s > 1 && (max_s % s) != 0) {
+    --s;
+  }
+  return std::max<int32_t>(1, s);
+}
+
+}  // namespace mhc_gfx906
+}  // namespace vllm
+
+torch::Tensor mhc_post_gfx906(
+    torch::Tensor x,
+    torch::Tensor residual,
+    torch::Tensor post_layer_mix,
+    torch::Tensor comb_res_mix) {
+  TORCH_CHECK(x.is_cuda() && residual.is_cuda() &&
+                  post_layer_mix.is_cuda() && comb_res_mix.is_cuda(),
+              "mhc_post_gfx906: all tensors must be CUDA");
+  TORCH_CHECK(x.scalar_type() == torch::kHalf &&
+                  residual.scalar_type() == torch::kHalf,
+              "mhc_post_gfx906: x and residual must be float16");
+  TORCH_CHECK(post_layer_mix.scalar_type() == torch::kFloat32 &&
+                  comb_res_mix.scalar_type() == torch::kFloat32,
+              "mhc_post_gfx906: mixes must be float32");
+
+  const int64_t H = residual.size(-1);
+  const int64_t hc_mult = residual.size(-2);
+  TORCH_CHECK(hc_mult == 4 && H % 128 == 0,
+              "mhc_post_gfx906: expected hc_mult == 4 and H % 128 == 0");
+
+  auto x_c = x.contiguous();
+  auto res_c = residual.contiguous();
+  auto post_c = post_layer_mix.contiguous();
+  auto comb_c = comb_res_mix.contiguous();
+  auto out = torch::empty_like(res_c);
+
+  const int64_t T = res_c.numel() / (4 * H);
+  if (T == 0) return out;
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(res_c));
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+
+  dim3 grid((uint32_t)T, (uint32_t)((H + 255) / 256), 1);
+  vllm::mhc_gfx906::mhc_post_gfx906_kernel<<<grid, dim3(128, 1, 1), 0, stream>>>(
+      reinterpret_cast<const half*>(x_c.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(res_c.data_ptr<at::Half>()),
+      post_c.data_ptr<float>(),
+      comb_c.data_ptr<float>(),
+      reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+      (int32_t)H);
+  return out;
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> mhc_pre_gfx906(
+    torch::Tensor residual,
+    torch::Tensor fn,
+    torch::Tensor hc_scale,
+    torch::Tensor hc_base,
+    double rms_eps,
+    double hc_pre_eps,
+    double hc_sinkhorn_eps,
+    double hc_post_mult_value,
+    int64_t sinkhorn_repeat,
+    std::optional<torch::Tensor> norm_weight,
+    double norm_eps) {
+  TORCH_CHECK(residual.is_cuda() && fn.is_cuda() &&
+                  hc_scale.is_cuda() && hc_base.is_cuda(),
+              "mhc_pre_gfx906: all tensors must be CUDA");
+  TORCH_CHECK(residual.scalar_type() == torch::kHalf,
+              "mhc_pre_gfx906: residual must be float16");
+  TORCH_CHECK(fn.scalar_type() == torch::kFloat32 &&
+                  hc_scale.scalar_type() == torch::kFloat32 &&
+                  hc_base.scalar_type() == torch::kFloat32,
+              "mhc_pre_gfx906: fn/hc_scale/hc_base must be float32");
+
+  const int64_t H = residual.size(-1);
+  const int64_t hc_mult = residual.size(-2);
+  TORCH_CHECK(hc_mult == 4 && H % 128 == 0 && H <= 8192,
+              "mhc_pre_gfx906: expected hc_mult == 4, H % 128 == 0, H <= 8192");
+  TORCH_CHECK(fn.size(0) == 24 && fn.size(1) == 4 * H,
+              "mhc_pre_gfx906: unexpected fn shape");
+
+  auto res_c = residual.contiguous();
+  auto fn_c = fn.contiguous();
+  auto sc_c = hc_scale.contiguous();
+  auto bs_c = hc_base.contiguous();
+
+  auto outer = residual.sizes().slice(0, residual.dim() - 2);
+  std::vector<int64_t> post_shape(outer.begin(), outer.end());
+  post_shape.push_back(4);
+  post_shape.push_back(1);
+  std::vector<int64_t> comb_shape(outer.begin(), outer.end());
+  comb_shape.push_back(4);
+  comb_shape.push_back(4);
+  std::vector<int64_t> li_shape(outer.begin(), outer.end());
+  li_shape.push_back(H);
+
+  const int64_t T = res_c.numel() / (4 * H);
+  auto opts_f32 = residual.options().dtype(torch::kFloat32);
+  auto post_mix = torch::empty(post_shape, opts_f32);
+  auto comb_mix = torch::empty(comb_shape, opts_f32);
+  auto layer_input = torch::empty(li_shape, residual.options());
+  if (T == 0) {
+    return std::make_tuple(post_mix, comb_mix, layer_input);
+  }
+
+  const int32_t S = vllm::mhc_gfx906::choose_mhc_splits(T, H);
+  const int32_t chunk_d = (int32_t)(H / S);
+  auto partial = torch::empty({T, S, 25}, opts_f32);
+  auto pre_mix = torch::empty({T, 4}, opts_f32);
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(res_c));
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+
+  dim3 grid_p((uint32_t)T, (uint32_t)S, 1);
+  vllm::mhc_gfx906::mhc_pre_proj_sqrsum_kernel<false>
+      <<<grid_p, dim3(256, 1, 1), 0, stream>>>(
+          nullptr,
+          reinterpret_cast<const half*>(res_c.data_ptr<at::Half>()),
+          nullptr,
+          nullptr,
+          fn_c.data_ptr<float>(),
+          nullptr,
+          partial.data_ptr<float>(),
+          (int32_t)H,
+          S,
+          chunk_d);
+
+  vllm::mhc_gfx906::mhc_pre_sinkhorn_kernel<<<dim3((uint32_t)T, 1, 1),
+                                             dim3(64, 1, 1), 0, stream>>>(
+      partial.data_ptr<float>(),
+      sc_c.data_ptr<float>(),
+      bs_c.data_ptr<float>(),
+      pre_mix.data_ptr<float>(),
+      post_mix.data_ptr<float>(),
+      comb_mix.data_ptr<float>(),
+      (int32_t)H,
+      S,
+      (float)rms_eps,
+      (float)hc_pre_eps,
+      (float)hc_sinkhorn_eps,
+      (float)hc_post_mult_value,
+      (int32_t)sinkhorn_repeat);
+
+  if (norm_weight.has_value()) {
+    auto nw_c = norm_weight.value().contiguous();
+    TORCH_CHECK(nw_c.is_cuda() && nw_c.scalar_type() == torch::kHalf &&
+                    nw_c.numel() == H,
+                "mhc_pre_gfx906: invalid norm_weight");
+    vllm::mhc_gfx906::mhc_pre_layer_in_norm_kernel<<<dim3((uint32_t)T, 1, 1),
+                                                    dim3(512, 1, 1), 0, stream>>>(
+        reinterpret_cast<const half*>(res_c.data_ptr<at::Half>()),
+        pre_mix.data_ptr<float>(),
+        reinterpret_cast<const half*>(nw_c.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(layer_input.data_ptr<at::Half>()),
+        (int32_t)H,
+        (float)norm_eps);
+  } else {
+    dim3 grid_li((uint32_t)T, (uint32_t)((H + 255) / 256), 1);
+    vllm::mhc_gfx906::mhc_pre_layer_in_kernel<<<grid_li, dim3(128, 1, 1), 0, stream>>>(
+        reinterpret_cast<const half*>(res_c.data_ptr<at::Half>()),
+        pre_mix.data_ptr<float>(),
+        reinterpret_cast<half*>(layer_input.data_ptr<at::Half>()),
+        (int32_t)H);
+  }
+
+  return std::make_tuple(post_mix, comb_mix, layer_input);
+}
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+mhc_fused_post_pre_gfx906(
+    torch::Tensor x,
+    torch::Tensor residual,
+    torch::Tensor post_layer_mix,
+    torch::Tensor comb_res_mix,
+    torch::Tensor fn,
+    torch::Tensor hc_scale,
+    torch::Tensor hc_base,
+    double rms_eps,
+    double hc_pre_eps,
+    double hc_sinkhorn_eps,
+    double hc_post_mult_value,
+    int64_t sinkhorn_repeat,
+    std::optional<torch::Tensor> norm_weight,
+    double norm_eps) {
+  TORCH_CHECK(x.is_cuda() && residual.is_cuda() &&
+                  post_layer_mix.is_cuda() && comb_res_mix.is_cuda() &&
+                  fn.is_cuda() && hc_scale.is_cuda() && hc_base.is_cuda(),
+              "mhc_fused_post_pre_gfx906: all tensors must be CUDA");
+  TORCH_CHECK(x.scalar_type() == torch::kHalf &&
+                  residual.scalar_type() == torch::kHalf,
+              "mhc_fused_post_pre_gfx906: x and residual must be float16");
+  TORCH_CHECK(post_layer_mix.scalar_type() == torch::kFloat32 &&
+                  comb_res_mix.scalar_type() == torch::kFloat32 &&
+                  fn.scalar_type() == torch::kFloat32 &&
+                  hc_scale.scalar_type() == torch::kFloat32 &&
+                  hc_base.scalar_type() == torch::kFloat32,
+              "mhc_fused_post_pre_gfx906: mixes/fn/scale/base must be float32");
+
+  const int64_t H = residual.size(-1);
+  const int64_t hc_mult = residual.size(-2);
+  TORCH_CHECK(hc_mult == 4 && H % 128 == 0 && H <= 8192,
+              "mhc_fused_post_pre_gfx906: expected hc_mult == 4, H % 128 == 0, H <= 8192");
+  TORCH_CHECK(fn.size(0) == 24 && fn.size(1) == 4 * H,
+              "mhc_fused_post_pre_gfx906: unexpected fn shape");
+
+  auto x_c = x.contiguous();
+  auto res_c = residual.contiguous();
+  auto post_in_c = post_layer_mix.contiguous();
+  auto comb_in_c = comb_res_mix.contiguous();
+  auto fn_c = fn.contiguous();
+  auto sc_c = hc_scale.contiguous();
+  auto bs_c = hc_base.contiguous();
+
+  auto outer = residual.sizes().slice(0, residual.dim() - 2);
+  std::vector<int64_t> post_shape(outer.begin(), outer.end());
+  post_shape.push_back(4);
+  post_shape.push_back(1);
+  std::vector<int64_t> comb_shape(outer.begin(), outer.end());
+  comb_shape.push_back(4);
+  comb_shape.push_back(4);
+  std::vector<int64_t> li_shape(outer.begin(), outer.end());
+  li_shape.push_back(H);
+
+  const int64_t T = res_c.numel() / (4 * H);
+  auto opts_f32 = residual.options().dtype(torch::kFloat32);
+  auto residual_cur = torch::empty_like(res_c);
+  auto post_mix = torch::empty(post_shape, opts_f32);
+  auto comb_mix = torch::empty(comb_shape, opts_f32);
+  auto layer_input = torch::empty(li_shape, residual.options());
+  if (T == 0) {
+    return std::make_tuple(residual_cur, post_mix, comb_mix, layer_input);
+  }
+
+  const int32_t S = vllm::mhc_gfx906::choose_mhc_splits(T, H);
+  const int32_t chunk_d = (int32_t)(H / S);
+  auto partial = torch::empty({T, S, 25}, opts_f32);
+  auto pre_mix = torch::empty({T, 4}, opts_f32);
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(res_c));
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+
+  dim3 grid_p((uint32_t)T, (uint32_t)S, 1);
+  vllm::mhc_gfx906::mhc_pre_proj_sqrsum_kernel<true>
+      <<<grid_p, dim3(256, 1, 1), 0, stream>>>(
+          reinterpret_cast<const half*>(x_c.data_ptr<at::Half>()),
+          reinterpret_cast<const half*>(res_c.data_ptr<at::Half>()),
+          post_in_c.data_ptr<float>(),
+          comb_in_c.data_ptr<float>(),
+          fn_c.data_ptr<float>(),
+          reinterpret_cast<half*>(residual_cur.data_ptr<at::Half>()),
+          partial.data_ptr<float>(),
+          (int32_t)H,
+          S,
+          chunk_d);
+
+  vllm::mhc_gfx906::mhc_pre_sinkhorn_kernel<<<dim3((uint32_t)T, 1, 1),
+                                             dim3(64, 1, 1), 0, stream>>>(
+      partial.data_ptr<float>(),
+      sc_c.data_ptr<float>(),
+      bs_c.data_ptr<float>(),
+      pre_mix.data_ptr<float>(),
+      post_mix.data_ptr<float>(),
+      comb_mix.data_ptr<float>(),
+      (int32_t)H,
+      S,
+      (float)rms_eps,
+      (float)hc_pre_eps,
+      (float)hc_sinkhorn_eps,
+      (float)hc_post_mult_value,
+      (int32_t)sinkhorn_repeat);
+
+  if (norm_weight.has_value()) {
+    auto nw_c = norm_weight.value().contiguous();
+    TORCH_CHECK(nw_c.is_cuda() && nw_c.scalar_type() == torch::kHalf &&
+                    nw_c.numel() == H,
+                "mhc_fused_post_pre_gfx906: invalid norm_weight");
+    vllm::mhc_gfx906::mhc_pre_layer_in_norm_kernel<<<dim3((uint32_t)T, 1, 1),
+                                                    dim3(512, 1, 1), 0, stream>>>(
+        reinterpret_cast<const half*>(residual_cur.data_ptr<at::Half>()),
+        pre_mix.data_ptr<float>(),
+        reinterpret_cast<const half*>(nw_c.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(layer_input.data_ptr<at::Half>()),
+        (int32_t)H,
+        (float)norm_eps);
+  } else {
+    dim3 grid_li((uint32_t)T, (uint32_t)((H + 255) / 256), 1);
+    vllm::mhc_gfx906::mhc_pre_layer_in_kernel<<<grid_li, dim3(128, 1, 1), 0, stream>>>(
+        reinterpret_cast<const half*>(residual_cur.data_ptr<at::Half>()),
+        pre_mix.data_ptr<float>(),
+        reinterpret_cast<half*>(layer_input.data_ptr<at::Half>()),
+        (int32_t)H);
+  }
+
+  return std::make_tuple(residual_cur, post_mix, comb_mix, layer_input);
+}
+
+namespace vllm {
+namespace kda_aux_gfx906 {
+
+__global__ void __launch_bounds__(64)
+kda_fg_b_proj_gfx906_kernel(
+    const half* __restrict__ f_a_ptr,
+    const half* __restrict__ w_f_ptr,
+    const half* __restrict__ g_a_ptr,
+    const half* __restrict__ w_g_ptr,
+    half* __restrict__ out_f_ptr,
+    half* __restrict__ out_g_ptr,
+    const int64_t stride_fa0,
+    const int64_t stride_ga0,
+    const int32_t M,
+    const int32_t N) {
+  const int32_t row_base = blockIdx.x * 4;
+  const int32_t branch = blockIdx.y;
+  const int tl = threadIdx.x;
+
+  const half* x_ptr = (branch == 0) ? f_a_ptr : g_a_ptr;
+  const half* w_ptr = (branch == 0) ? w_f_ptr : w_g_ptr;
+  half* out_ptr = (branch == 0) ? out_f_ptr : out_g_ptr;
+  const int64_t stride_x0 = (branch == 0) ? stride_fa0 : stride_ga0;
+
+  half2 x_reg[4];
+  #pragma unroll
+  for (int m = 0; m < 4; ++m) {
+    if (m < M) {
+      const int64_t off = (int64_t)m * stride_x0 + tl * 2;
+      x_reg[m] = __halves2half2(x_ptr[off], x_ptr[off + 1]);
+    } else {
+      x_reg[m] = __float2half2_rn(0.0f);
+    }
+  }
+
+  #pragma unroll
+  for (int r = 0; r < 4; ++r) {
+    const int32_t row = row_base + r;
+    const half2 w_val =
+        *reinterpret_cast<const half2*>(w_ptr + (int64_t)row * 128 + tl * 2);
+    #pragma unroll
+    for (int m = 0; m < 4; ++m) {
+      if (m < M) {
+        float dot = __ockl_fdot2(x_reg[m], w_val, 0.0f, true);
+        #pragma unroll
+        for (int off = 32; off >= 1; off >>= 1) {
+          dot += __shfl_xor(dot, off, 64);
+        }
+        if (tl == 0) {
+          out_ptr[(int64_t)m * N + row] = __float2half(dot);
+        }
+      }
+    }
+  }
+}
+
+__global__ void __launch_bounds__(64)
+rms_norm_gated_gfx906_kernel(
+    const half* __restrict__ x_ptr,
+    const half* __restrict__ g_ptr,
+    const half* __restrict__ weight_ptr,
+    half* __restrict__ out_ptr,
+    const float eps,
+    const bool is_sigmoid) {
+  const int64_t row = blockIdx.x;
+  const int tl = threadIdx.x;
+  const int64_t off = row * 128 + tl * 2;
+
+  const float2 xf = __half22float2(*reinterpret_cast<const half2*>(x_ptr + off));
+  float sq = xf.x * xf.x + xf.y * xf.y;
+  #pragma unroll
+  for (int s = 32; s >= 1; s >>= 1) {
+    sq += __shfl_xor(sq, s, 64);
+  }
+  const float rstd = rsqrtf(sq * (1.0f / 128.0f) + eps);
+  float2 xn = make_float2(xf.x * rstd, xf.y * rstd);
+  if (weight_ptr != nullptr) {
+    const float2 wf =
+        __half22float2(*reinterpret_cast<const half2*>(weight_ptr + tl * 2));
+    xn.x *= wf.x;
+    xn.y *= wf.y;
+  }
+
+  const float2 gf = __half22float2(*reinterpret_cast<const half2*>(g_ptr + off));
+  float gx = 1.0f / (1.0f + expf(-gf.x));
+  float gy = 1.0f / (1.0f + expf(-gf.y));
+  if (!is_sigmoid) {
+    gx *= gf.x;
+    gy *= gf.y;
+  }
+
+  *reinterpret_cast<half2*>(out_ptr + off) =
+      __floats2half2_rn(xn.x * gx, xn.y * gy);
+}
+
+}  // namespace kda_aux_gfx906
+}  // namespace vllm
+
+std::tuple<torch::Tensor, torch::Tensor> kda_fg_b_proj_gfx906(
+    torch::Tensor f_a,
+    torch::Tensor w_f,
+    torch::Tensor g_a,
+    torch::Tensor w_g) {
+  TORCH_CHECK(f_a.is_cuda() && w_f.is_cuda() && g_a.is_cuda() && w_g.is_cuda(),
+              "kda_fg_b_proj_gfx906: all tensors must be CUDA");
+  TORCH_CHECK(f_a.scalar_type() == torch::kHalf &&
+                  w_f.scalar_type() == torch::kHalf &&
+                  g_a.scalar_type() == torch::kHalf &&
+                  w_g.scalar_type() == torch::kHalf,
+              "kda_fg_b_proj_gfx906: all tensors must be float16");
+  TORCH_CHECK(f_a.dim() == 2 && g_a.dim() == 2 && w_f.dim() == 2 && w_g.dim() == 2,
+              "kda_fg_b_proj_gfx906: expected 2D tensors");
+  const int64_t M = f_a.size(0);
+  const int64_t K = f_a.size(1);
+  const int64_t N = w_f.size(0);
+  TORCH_CHECK(1 <= M && M <= 4 && K == 128,
+              "kda_fg_b_proj_gfx906: expected 1 <= M <= 4 and K == 128");
+  TORCH_CHECK(g_a.size(0) == M && g_a.size(1) == 128 &&
+                  w_f.size(1) == 128 && w_g.size(0) == N && w_g.size(1) == 128 &&
+                  (N % 4) == 0,
+              "kda_fg_b_proj_gfx906: shape mismatch or N % 4 != 0");
+  TORCH_CHECK(f_a.stride(1) == 1 && g_a.stride(1) == 1,
+              "kda_fg_b_proj_gfx906: f_a and g_a last dim must be contiguous");
+
+  auto wf_c = w_f.contiguous();
+  auto wg_c = w_g.contiguous();
+  auto out_f = torch::empty({M, N}, f_a.options());
+  auto out_g = torch::empty({M, N}, g_a.options());
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(f_a));
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+
+  dim3 grid((uint32_t)(N / 4), 2, 1);
+  vllm::kda_aux_gfx906::kda_fg_b_proj_gfx906_kernel<<<grid, dim3(64, 1, 1), 0, stream>>>(
+      reinterpret_cast<const half*>(f_a.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(wf_c.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(g_a.data_ptr<at::Half>()),
+      reinterpret_cast<const half*>(wg_c.data_ptr<at::Half>()),
+      reinterpret_cast<half*>(out_f.data_ptr<at::Half>()),
+      reinterpret_cast<half*>(out_g.data_ptr<at::Half>()),
+      f_a.stride(0),
+      g_a.stride(0),
+      (int32_t)M,
+      (int32_t)N);
+  return std::make_tuple(out_f, out_g);
+}
+
+torch::Tensor rms_norm_gated_gfx906(
+    torch::Tensor x,
+    torch::Tensor g,
+    std::optional<torch::Tensor> weight,
+    double eps,
+    bool is_sigmoid) {
+  TORCH_CHECK(x.is_cuda() && g.is_cuda(),
+              "rms_norm_gated_gfx906: x and g must be CUDA");
+  TORCH_CHECK(x.scalar_type() == torch::kHalf && g.scalar_type() == torch::kHalf,
+              "rms_norm_gated_gfx906: x and g must be float16");
+  TORCH_CHECK(x.size(-1) == 128 && x.numel() == g.numel(),
+              "rms_norm_gated_gfx906: expected x.size(-1) == 128 and matching numel");
+
+  auto x_c = x.contiguous();
+  auto g_c = g.contiguous();
+  auto out = torch::empty_like(x_c);
+  const int64_t num_rows = x_c.numel() / 128;
+  if (num_rows == 0) return out;
+
+  const half* w_ptr = nullptr;
+  torch::Tensor w_c;
+  if (weight.has_value()) {
+    w_c = weight.value().contiguous();
+    TORCH_CHECK(w_c.is_cuda() && w_c.scalar_type() == torch::kHalf && w_c.numel() == 128,
+                "rms_norm_gated_gfx906: invalid weight");
+    w_ptr = reinterpret_cast<const half*>(w_c.data_ptr<at::Half>());
+  }
+
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(x_c));
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+
+  vllm::kda_aux_gfx906::rms_norm_gated_gfx906_kernel
+      <<<dim3((uint32_t)num_rows, 1, 1), dim3(64, 1, 1), 0, stream>>>(
+          reinterpret_cast<const half*>(x_c.data_ptr<at::Half>()),
+          reinterpret_cast<const half*>(g_c.data_ptr<at::Half>()),
+          w_ptr,
+          reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+          (float)eps,
+          is_sigmoid);
+  return out;
+}

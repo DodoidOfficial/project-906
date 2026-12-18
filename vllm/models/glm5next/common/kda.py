@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm import gfx906_ablate as _ablate
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.distributed import divide
@@ -455,6 +456,13 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> torch.Tensor:
+        if _ablate.on("attn_kda"):
+            # Marginal-cost seam for the GDN/KDA hybrid layers (in_proj GEMMs,
+            # the recurrent kernel, out_proj, its all-reduce). The recurrent
+            # STATE is stateful KV-like memory: skipping its update is fine for
+            # timing (temp=0, garbage text) and would be fatal for accuracy --
+            # never read a token diff out of this arm. vllm/gfx906_ablate.py.
+            return torch.zeros_like(hidden_states)
         num_tokens = hidden_states.size(0)
         # One merged GEMM for q, k, v, b, f_a, g_a (replaces 6 separate GEMMs).
         projected = self.in_proj_qkvbfg_a(hidden_states)[0]
@@ -474,12 +482,35 @@ class Glm5NextLinearAttention(GatedDeltaNetAttention):
         # / spec-verify steps then skip the _cast_sigmoid kernel and its fp32
         # intermediate entirely.
         beta = beta_raw.unsqueeze(0)
-        g1 = self.f_b_proj(f_a)[0]
-        g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
+        import os
 
-        g_proj_states = self.g_b_proj(g_a)[0]
-        # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
-        g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
+        if (
+            os.environ.get("VLLM_GFX906_KDA_AUX_HIP", "0") == "1"
+            and 1 <= num_tokens <= 4
+            and self.head_dim == 128
+            and f_a.is_cuda
+            and f_a.dtype == torch.float16
+            and hasattr(self.f_b_proj, "weight")
+            and hasattr(self.g_b_proj, "weight")
+            and self.f_b_proj.weight.dtype == torch.float16
+            and self.g_b_proj.weight.dtype == torch.float16
+            and self.f_b_proj.bias is None
+            and self.g_b_proj.bias is None
+            and self.f_b_proj.weight.shape == self.g_b_proj.weight.shape
+            and self.f_b_proj.weight.shape[0] % 4 == 0
+        ):
+            g1_raw, g_proj_states = torch.ops._rocm_C.kda_fg_b_proj_gfx906(
+                f_a, self.f_b_proj.weight, g_a, self.g_b_proj.weight
+            )
+            g1 = g1_raw.reshape(1, -1, self.local_num_heads, self.head_dim)
+            g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
+        else:
+            g1 = self.f_b_proj(f_a)[0]
+            g1 = g1.reshape(1, -1, self.local_num_heads, self.head_dim)
+
+            g_proj_states = self.g_b_proj(g_a)[0]
+            # Must stay 3D: rms_norm_gated reads H from g.shape[-2].
+            g2 = g_proj_states.reshape(-1, self.local_num_heads, self.head_dim)
 
         core_attn_out = torch.empty(
             (1, num_tokens, self.local_num_heads, self.head_dim),

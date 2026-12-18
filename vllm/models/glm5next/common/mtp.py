@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 import typing
 from collections.abc import Callable, Iterable
 
 import torch
 import torch.nn as nn
 
+from vllm import gfx906_ablate as _ablate
 from vllm.config import VllmConfig
+from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
@@ -51,6 +54,8 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         self.enorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.hnorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.eh_proj = nn.Linear(config.hidden_size * 2, config.hidden_size, bias=False)
+        self._use_eh_gemv = os.environ.get("VLLM_GFX906_MTP_EH_GEMV", "1") == "1"
+        self._eh_gemm = dispatch_unquantized_gemm() if self._use_eh_gemv else None
 
         # Reserve room for the incomplete pool tail and align the sparse MLA
         # buffer width to BLOCK_N=128.
@@ -96,6 +101,17 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
         spec_step_index: int = 0,
     ) -> torch.Tensor:
         assert inputs_embeds is not None
+        if _ablate.on("draft"):
+            # Marginal-cost seam for the MTP block: fused enorm/hnorm + eh_proj
+            # + the draft decoder layer (its own MLA/MoE) + final norm. The
+            # proposer loop, the draft lm_head and the M=1+N verify width all
+            # stay, so the STEP STRUCTURE (2 draft passes, M=3 verify) does not
+            # change under the measurement -- which is why the metric can be
+            # ms/step at all. Draft logits become a constant vector, so
+            # acceptance collapses: compare ms/step, never tokens/s.
+            # See vllm/gfx906_ablate.py.
+            z = torch.zeros_like(previous_hidden_states)
+            return z, z
         # Fused: zero pos-0 embeds + enorm(embeds) + hnorm(prev) + cat -> [N, 2H].
         eh_input = fused_eh_norm(
             positions,
@@ -105,7 +121,10 @@ class Glm5NextMultiTokenPredictorLayer(nn.Module):
             self.hnorm.weight,
             self.enorm.variance_epsilon,
         )
-        hidden_states = self.eh_proj(eh_input)
+        if self._use_eh_gemv and self._eh_gemm is not None:
+            hidden_states = self._eh_gemm(None, eh_input, self.eh_proj.weight)
+        else:
+            hidden_states = self.eh_proj(eh_input)
         # Fuse the residual add and final RMSNorm. Glm5NextMoE already performs
         # its all-reduce, so no collective is needed here. The post-norm result
         # feeds both draft logits and the next recycled hidden state.
@@ -157,7 +176,12 @@ class Glm5NextMultiTokenPredictor(nn.Module):
         """Gather the top-k index rows at ``slot_ids`` to the front of the buffer."""
         num_slots = slot_ids.numel()
         for mla_attn in self._mtp_mla_attns:
-            topk_indices_buffer = mla_attn.topk_indices_buffer
+            # Dense-MLA mode (VLLM_GLM5NEXT_DENSE_MLA=1, see
+            # common/attention.py::_dense_mla_requested) never builds a top-k
+            # buffer, so there is nothing to compact.
+            topk_indices_buffer = getattr(mla_attn, "topk_indices_buffer", None)
+            if topk_indices_buffer is None:
+                return
             assert topk_indices_buffer is not None
             topk_indices_buffer[:num_slots] = topk_indices_buffer[slot_ids]
 
@@ -319,6 +343,15 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
         )
 
         params_dict = dict(self.named_parameters())
+        import os
+        if os.environ.get("GLM5_MTP_DEBUG"):
+            import sys
+            ks = [k for k in params_dict if "experts" in k]
+            print(f"[mtp-debug] expert params: {len(ks)}", file=sys.stderr)
+            for k in ks[:8]:
+                print(f"[mtp-debug]   {k}", file=sys.stderr)
+            for mapping in expert_params_mapping[:3]:
+                print(f"[mtp-debug]   mapping {mapping}", file=sys.stderr)
         loaded_params: set[str] = set()
         _pending_wk_fp8: dict = {}
         # GLM-5.3-Flash NoPE checkpoints omit the RoPE rows from
@@ -335,9 +368,12 @@ class Glm5NextMTP(nn.Module, DeepseekV2MixtureOfExperts):
             # prefix to match.
             if name.startswith("model.language_model."):
                 name = name.replace("model.language_model.", "model.", 1)
-            spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
-            if spec_layer is None:
-                continue
+            if name == "model.embed_tokens.weight":
+                spec_layer = self.model.mtp_start_layer_idx
+            else:
+                spec_layer = get_spec_layer_idx_from_weight_name(self.config, name)
+                if spec_layer is None:
+                    continue
             name = self._rewrite_spec_layer_name(spec_layer, name)
             if self.is_fused_shared_expert_enabled:
                 name = _fused_shared_expert_name(name, self.config.n_routed_experts)

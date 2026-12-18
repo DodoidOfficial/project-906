@@ -1547,6 +1547,126 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_GEMMA4_MIXED_ATTN": lambda: (
         os.environ.get("VLLM_GFX906_GEMMA4_MIXED_ATTN", "0") == "1"
     ),
+    # gfx906 sparse MLA: let the MTP speculator capture the whole draft loop in
+    # one CUDA graph instead of one graph per draft step. See
+    # docs/gfx906/glm53-flash.md.
+    # DEFAULT-ON after serving gate 20261124-2156: together with VLLM_GFX906_SPARSE_CG this
+    # took TPOT at 32k from 147.91 ms to 41.67 ms (p99 167.01 -> 43.71) at an identical
+    # request shape, and accept_len rose 1.447 -> 1.732 -- the witness that the fused draft
+    # loop engaged rather than a per-step metadata rebuild. Without it the speculator logs
+    # "cannot update draft decode metadata in place; falling back to rebuilding attention
+    # metadata eagerly" even when graphs are otherwise on. Set to 0 for the old behaviour.
+    "VLLM_GFX906_SPARSE_FUSED_DRAFT": lambda: (
+        os.environ.get("VLLM_GFX906_SPARSE_FUSED_DRAFT", "1") == "1"
+    ),
+    # gfx906 sparse MLA: tiled Triton for the indexer's score logits. The AITER
+    # fast path is CDNA3+, so gfx906 lands in fp8_mqa_logits_torch, which
+    # materialises [H, M, N] fp32 scores -- 1 GiB per call at M=256, N=32768 with
+    # H=32 index heads -- and dies at 32k context (window 20261124-0042, both
+    # sparse arms, both passes). The tiled kernel keeps the [M, N] output it is
+    # required to produce and nothing else. Off until it wins in situ.
+    # Route the gfx906 sparse *indexer* score scan (paged MQA logits) to the
+    # Triton paged kernel instead of fp8_paged_mqa_logits_torch, whose .item()
+    # both syncs the host and makes CUDA-graph capture of sparse decode
+    # impossible. Off until it wins a served A/B; see
+    # docs/gfx906/glm53-flash.md and
+    # tests/gfx906_mqa_logits_tiled.py.
+    # Default-on: these Triton kernels are what made the trained sparse path runnable
+    # on gfx906 at all (AITER's fp8 logits kernels are CDNA3+, and the torch fallback
+    # they were reaching for both OOMs at [H,M,N] and is numerically wrong for MTP
+    # rows). Served gate 20261124-1637: 32k sparse, 4/4 requests, TPOT 147.91 ms vs
+    # ~3.3 s/token on the dense scaffold. Set to 0 only to reproduce the old failure.
+    # Split-K for the gfx906 SPARSE MLA decode attention. "1" keeps the historical
+    # behaviour (one program per (row, head), serially walking all index_topk tokens);
+    # "auto" picks the measured knee on this box; an integer forces that count.
+    # Measured on MI50 at the REAL per-TP-rank decode shape (3 rows with MTP, 8 heads per
+    # rank = 24 programs, topk=2048, D=512), per sparse layer:
+    #   1 -> 1890 us | 2 -> 951 | 4 -> 507 | 8 -> 368 | 16 -> 226 us (8.38x)
+    #   32 -> 266 us (7.11x) | 64 -> 304 us -- so 16 is the optimum and 32 is past it.
+    # Across the 11 sparse layers that is ~20.8 -> ~2.5 ms/step, ~18 ms of a 72 ms step.
+    # "auto" caps at 16 for exactly this reason. An earlier measurement here read 2.60x
+    # with the knee at 4; that was taken at H=64 (192 programs, no parallelism headroom
+    # left to recover) rather than the per-rank H=8, and it understated the win 3x while
+    # putting the knee in the wrong place. Split-K reduces
+    # partials in a different order, so output differs from splits=1 by ~1.2e-4 at
+    # fp16 -- accumulation order, not error. Opt-in until it wins a served A/B.
+    "VLLM_GFX906_SPARSE_ATTN_SPLITS": lambda: (
+        # Default moved 1 -> auto on window 20261126-1719: paired served A/B, TPOT 174.16 ->
+        # 166.36 ms (-4.5%) with accept_len 1.724 -> 1.749 (+1.45%, inside the +/-2% rule), text
+        # witnesses non-empty on both arms, and an offline fp64-reference witness showing identical
+        # worst-case error to splits=1. Limits recorded in docs/gfx906/glm53-flash.md: that
+        # window ran at --max-concurrency 3, so it is evidence for multi-stream,
+        # not the c=1 case; the c=1 evidence remains the earlier cross-window -3.5 ms. `auto` is a
+        # selection rule rather than a constant -- it resolves 16 at the served shape and degrades to
+        # 1 when the CU count is unknown or the grid already fills the machine, so an unconfigured box
+        # on an unexpected device still behaves as it did before.
+        os.environ.get("VLLM_GFX906_SPARSE_ATTN_SPLITS", "auto")),
+    "VLLM_GFX906_PAGED_MQA_TILED": lambda: (
+        os.environ.get("VLLM_GFX906_PAGED_MQA_TILED", "1") == "1"
+    ),
+    "VLLM_GFX906_MQA_LOGITS_TILED": lambda: (
+        os.environ.get("VLLM_GFX906_MQA_LOGITS_TILED", "1") == "1"
+    ),
+    # Eager-only prototype: score contiguous prefill K in tiles and merge top-k
+    # candidates without retaining the full [rows, context] logits matrix. It is
+    # deliberately off by default; the first implementation still launches the
+    # existing logits op per tile and is a correctness/memory prototype, not a
+    # production performance claim.
+    "VLLM_GFX906_STREAMING_MQA_TOPK": lambda: (
+        os.environ.get("VLLM_GFX906_STREAMING_MQA_TOPK", "0") == "1"
+    ),
+    # Tiled top-k for the sparse-indexer prefill path: keep the existing fast
+    # tiled-logits kernel, but call it on column tiles so the dense [M, N] fp32
+    # logits matrix is never materialised. Same selection as the dense path
+    # (set-wise), a fraction of the peak memory.
+    # "auto" (default) | "1"/"on" | "0"/"off". The tiled path is a MEMORY
+    # trade, not a speed win (~3% slower at the production shape, ~9% with
+    # K=2048), so a blanket flag is the wrong shape: "auto" takes the dense
+    # (faster) path while the dense [M, N] fp32 logits buffer is small and
+    # switches to tiling once it is not. See
+    # vllm/models/glm5next/amd/tiled_topk.py for the threshold and its
+    # arithmetic.
+    "VLLM_GFX906_TILED_TOPK": lambda: (
+        os.environ.get("VLLM_GFX906_TILED_TOPK", "auto").strip().lower()
+    ),
+    # Column threshold for "auto": tile above this many gathered K columns.
+    # NOTE: columns are NOT context -- the indexer K is k-pooled 4:1, so
+    # cols = context / 4 (verified served: 14,094 ctx -> 3,523 cols). The
+    # default 32768 is therefore ~128K context, with a dense buffer of
+    # rows x 32768 x 4 B = 256 MiB at 2048 rows. See tiled_topk.py.
+    "VLLM_GFX906_TILED_TOPK_MIN_CTX": lambda: (
+        int(os.environ.get("VLLM_GFX906_TILED_TOPK_MIN_CTX", "32768"))
+    ),
+    # Log which top-k path each prefill chunk took (first few decisions only).
+    "VLLM_GFX906_TOPK_PATH_LOG": lambda: (
+        os.environ.get("VLLM_GFX906_TOPK_PATH_LOG", "0") == "1"
+    ),
+    # Column tile width for VLLM_GFX906_TILED_TOPK. The peak logits buffer is
+    # [M, tile] fp32; larger tiles are faster but use more memory.
+    "VLLM_GFX906_TILED_TOPK_TILE": lambda: (
+        int(os.environ.get("VLLM_GFX906_TILED_TOPK_TILE", "8192"))
+    ),
+    # gfx906 sparse MLA: declare CUDA-graph support on the sparse metadata builder.
+    # The builder inherits AttentionCGSupport.NEVER, which is not a neutral default:
+    # config/compilation.py:1434-1439 downgrades decode to NONE (zero FULL graphs,
+    # eager decode) and spec_decode/target_dependent_ar/speculator.py:99-102 then
+    # refuses FULL_DECODE_ONLY for MTP drafts, so VLLM_GFX906_SPARSE_FUSED_DRAFT
+    # cannot engage until this is declared. Opt-in because the declaration is a
+    # promise -- a host sync inside the decode path would then surface at capture
+    # time instead of at boot.
+    # gfx906 sparse MLA: declare UNIFORM_BATCH graph support for the sparse backend
+    # instead of inheriting NEVER from the base builder.
+    # DEFAULT-ON after serving gate 20261124-2156 (docs/gfx906/
+    # docs/gfx906/glm53-flash.md). While this was off the whole 45-layer
+    # sparse model ran cudagraph_mode=NONE -- NEVER -> PIECEWISE -> "Overriding to NONE"
+    # -> eager dispatch of every layer every step -- ~160 ms of a 214 ms step, against
+    # ~52 ms of named per-step kernel work and a ~2 ms/token weight-traffic floor. The
+    # declaration used to be honest because capture was impossible: decode_attention_fwd
+    # defaulted its k/v scales with a host->device copy (fixed b627157f5e, gated by
+    # tests/gfx906_sparse_decode_capture.py). With it on, the engine lands on
+    # FULL_DECODE_ONLY and captures 2 decode + 4 prefill graph sets per rank for
+    # 0.33 + 0.22 GiB. Set to 0 to get the eager path back.
+    "VLLM_GFX906_SPARSE_CG": lambda: os.environ.get("VLLM_GFX906_SPARSE_CG", "1") == "1",
     # int8 GEMV rows/thread (C++ reader)
     "VLLM_GFX906_GEMV_I8_RPT": lambda: os.getenv("VLLM_GFX906_GEMV_I8_RPT"),
     # GEMV-M rows/thread (C++ reader)
@@ -1583,6 +1703,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_W8A16_INT8": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8", "0") == "1",
     # w8a16 int8 CUDA-byte-load GEMV
     "VLLM_GFX906_W8A16_INT8_CUDA": lambda: os.environ.get("VLLM_GFX906_W8A16_INT8_CUDA", "0") == "1",
+    # GLM-5.3-Flash: serve its DSA layers as full attention. Needed on targets
+    # with no sparse-MLA backend (ROCm without AITER, i.e. anything below
+    # CDNA3 -- gfx906); changes attention semantics, see
+    # models/glm5next/common/attention.py::_dense_mla_requested.
+    "VLLM_GLM5NEXT_DENSE_MLA": lambda: os.environ.get("VLLM_GLM5NEXT_DENSE_MLA", "0") == "1",
+    # Opt in to vLLM's custom (IPC one-shot) all-reduce kernel on gfx906. The
+    # kernel itself is compiled (csrc/custom_all_reduce.cu is in
+    # VLLM_STABLE_EXT_SRC); upstream only whitelists gfx94x/95x, and
+    # RocmPlatform.use_custom_allreduce() is what hides it. Measured reason to
+    # care: RCCL costs 353 us for a 24 kB all-reduce on 8 MI50s (size-flat from
+    # 24 kB to 512 kB, i.e. protocol latency) and a decode step does ~92 of them.
+    # Default-on for gfx906 only, and only in combination with a pull algo name
+    # (see gfx906_pull_ar_selected). Served gate 20261124-1407: TPOT 47.70 ->
+    # 25.69 ms, decode 18.41 -> 30.76 t/s at concurrency 1, accept_len unchanged.
+    # Setting VLLM_GFX906_CUSTOM_AR=0 turns the whole custom path off and every
+    # collective goes back to RCCL; that is the escape hatch.
+    "VLLM_GFX906_CUSTOM_AR": lambda: os.environ.get("VLLM_GFX906_CUSTOM_AR", "1") == "1",
+    # Opt in to running GLM-5.3-Flash's REAL DSA sparse path on gfx906 (no
+    # AITER). The indexer's kpool>1 path degrades to torch / in-tree Triton
+    # fallbacks (fp8_mqa_logits_torch, deep_select_topk); without this the ROCm
+    # indexer raises. See models/glm5next/amd/sparse_indexer.py::forward_hip and
+    # docs/gfx906/glm53-flash.md. SLOW (torch fallbacks) -- capability,
+    # not decode perf.
+    "VLLM_GLM5NEXT_DSA_FORCE": lambda: os.environ.get("VLLM_GLM5NEXT_DSA_FORCE", "0") == "1",
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,
     # If set to "0", disable LayerName opaque type for layer_name
     # parameters in custom ops.  Defaults to enabled on torch >= 2.11.

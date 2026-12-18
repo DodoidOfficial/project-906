@@ -19,11 +19,21 @@ def _has_tilelang_mhc() -> bool:
     if current_platform.is_cuda():
         return True
     if current_platform.is_rocm():
-        from vllm.platforms.rocm import on_gfx942
+        from vllm.platforms.rocm import on_gfx906, on_gfx942
 
         # TileLang MHC currently produces incorrect results on gfx942. Keep
         # gfx942 on the existing torch/triton fallbacks until that path is fixed.
-        return not on_gfx942()
+        if on_gfx942():
+            return False
+        # The TileLang mHC kernels are BF16-only by construction: every entry
+        # point asserts ``residual.dtype == torch.bfloat16`` and allocates its
+        # ``layer_input`` in BF16 (see kernels/mhc/tilelang.py). gfx906 has no
+        # BF16, so vLLM forces fp16 there ("this device has no native bfloat16
+        # support") and the kernel can never be handed a legal tensor -- it
+        # asserts before launching. Keep gfx906 on the dtype-generic torch
+        # reference (a fused gfx906 mHC kernel is the real fix).
+        if on_gfx906():
+            return False
     return False
 
 
@@ -104,6 +114,44 @@ def _apply_mhc_norm(
     return ir.ops.rms_norm(layer_input, norm_weight, norm_eps)
 
 
+def _use_gfx906_mhc_hip(
+    residual: torch.Tensor,
+    fn: torch.Tensor | None = None,
+    norm_weight: torch.Tensor | None = None,
+    sinkhorn_repeat: int | None = None,
+) -> bool:
+    import os
+
+    if os.environ.get("VLLM_GFX906_MHC_HIP", "0") != "1":
+        return False
+    if not residual.is_cuda or residual.dtype != torch.float16:
+        return False
+    if residual.dim() < 2 or residual.shape[-2] != 4:
+        return False
+    H = residual.shape[-1]
+    if H % 128 != 0 or H > 8192:
+        return False
+    if fn is not None and (fn.dtype != torch.float32 or fn.shape != (24, 4 * H)):
+        return False
+    if norm_weight is not None and (
+        norm_weight.dtype != torch.float16 or norm_weight.numel() != H
+    ):
+        return False
+    if sinkhorn_repeat is not None and sinkhorn_repeat < 1:
+        return False
+    from vllm import gfx906_ablate as _ablate
+
+    if (
+        _ablate.on("mhc")
+        or _ablate.on("mhc_pre_gemm")
+        or _ablate.on("mhc_mixes")
+        or _ablate.on("mhc_layer_in")
+        or _ablate.on("mhc_post")
+    ):
+        return False
+    return True
+
+
 # --8<-- [start:mhc_pre]
 @CustomOp.register("mhc_pre")
 class MHCPreOp(CustomOp):
@@ -164,6 +212,20 @@ class MHCPreOp(CustomOp):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if _use_gfx906_mhc_hip(residual, fn, norm_weight, sinkhorn_repeat):
+            return torch.ops._rocm_C.mhc_pre_gfx906(
+                residual,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                norm_weight,
+                norm_eps,
+            )
         if _aiter_mhc_supported(
             residual,
             norm_weight,
@@ -592,6 +654,10 @@ class MHCPostOp(CustomOp):
         post_layer_mix: torch.Tensor,
         comb_res_mix: torch.Tensor,
     ) -> torch.Tensor:
+        if _use_gfx906_mhc_hip(residual) and x.is_cuda and x.dtype == torch.float16:
+            return torch.ops._rocm_C.mhc_post_gfx906(
+                x, residual, post_layer_mix, comb_res_mix
+            )
         if _aiter_mhc_supported(residual, None, supports_norm=True):
             return torch.ops.vllm.mhc_post_aiter(
                 x,
@@ -836,6 +902,27 @@ class MHCFusedPostPreOp(CustomOp):
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        if (
+            _use_gfx906_mhc_hip(residual, fn, norm_weight, sinkhorn_repeat)
+            and x.is_cuda
+            and x.dtype == torch.float16
+        ):
+            return torch.ops._rocm_C.mhc_fused_post_pre_gfx906(
+                x,
+                residual,
+                post_layer_mix,
+                comb_res_mix,
+                fn,
+                hc_scale,
+                hc_base,
+                rms_eps,
+                hc_pre_eps,
+                hc_sinkhorn_eps,
+                hc_post_mult_value,
+                sinkhorn_repeat,
+                norm_weight,
+                norm_eps,
+            )
         if HAS_AITER_MHC_FUSED and _aiter_mhc_supported(
             residual,
             norm_weight,

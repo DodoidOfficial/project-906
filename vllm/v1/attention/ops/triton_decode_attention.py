@@ -763,6 +763,31 @@ def decode_attention_fwd_grouped(
     )
 
 
+
+# One device-resident 1.0 per (device, dtype), created on first use OUTSIDE capture and
+# reused forever. Attention kernels take their k/v scales as device tensors, so the
+# "no scale supplied" default must not allocate from a Python float inside the captured
+# region; caching also means no per-call allocation on the decode hot path at all.
+_UNIT_SCALE: dict[tuple[str, torch.dtype], torch.Tensor] = {}
+
+
+def _unit_scale(device: torch.device, name: str = "scale",
+                dtype: torch.dtype = torch.float32) -> torch.Tensor:
+    key = (str(device), dtype)
+    t = _UNIT_SCALE.get(key)
+    if t is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"decode_attention_fwd had to create its default {name} during CUDA "
+                f"graph capture, which is a host->device copy and therefore illegal. "
+                f"Run at least one eager decode forward on this device before capturing "
+                f"(vLLM's pre-capture warmup does); this cache cannot be filled from "
+                f"inside a capture.")
+        t = torch.ones((), dtype=dtype, device=device)
+        _UNIT_SCALE[key] = t
+    return t
+
+
 def decode_attention_fwd(
     q,
     k_buffer,
@@ -783,9 +808,9 @@ def decode_attention_fwd(
     assert num_kv_splits == attn_logits.shape[2]
 
     if k_scale is None:
-        k_scale = torch.tensor(1.0, dtype=torch.float32, device=q.device)
+        k_scale = _unit_scale(q.device, "k_scale")
     if v_scale is None:
-        v_scale = torch.tensor(1.0, dtype=torch.float32, device=q.device)
+        v_scale = _unit_scale(q.device, "v_scale")
 
     kv_group_num = q.shape[1] // v_buffer.shape[-2]
 

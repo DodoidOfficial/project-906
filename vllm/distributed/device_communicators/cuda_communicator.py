@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+import sys   # used by the AR census call-site walk; a missing import here fails silently inside a try/except
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -30,6 +33,211 @@ logger = init_logger(__name__)
 # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
 # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
 NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
+
+
+# ---------------------------------------------------------------------------
+# gfx906 ablation seam `no_rccl`: drop the RCCL-routed all-reduces only.
+#
+# Why this exists when `sparse_noar` already does: the captured-graph inventory showed the all-reduce
+# story is not "custom OR RCCL" per graph. Every captured decode graph contains at least one RCCL
+# collective, and two capture classes contain four with no custom kernel at all. `sparse_noar` only
+# bypassed the CUSTOM pull path, so those RCCL collectives have never been ablated -- and RCCL kernels
+# spin-wait on peers, which is precisely the "100% utilization at 55 W" signature the clock sampler
+# recorded. This arm removes the RCCL-routed calls and leaves the pull path untouched, so a step-time
+# delta is attributable to one named thing instead of to "all reduce".
+#
+# Numerics: skipping a reduction leaves each rank holding a partial sum, so OUTPUT IS WRONG BY
+# DESIGN. This is a timing seam, not a configuration -- it must never be promoted, and any number
+# taken with it active has to say so.
+# ---------------------------------------------------------------------------
+_GFX906_NO_RCCL = {"skip": 0, "pull": 0, "normal": 0, "_reported": 0}
+
+
+def gfx906_no_rccl_decision(arm_on: bool, accepts_custom: bool) -> str:
+    """Pure decision, so the seam is gateable offline with no process group.
+
+    'skip'   the arm is on and nothing cheaper than RCCL would have taken this collective: drop it
+             (removing both the transfer and the peer spin-wait, which is the point).
+    'pull'   the arm is on but the custom/pull path accepts this payload: leave it alone, measured.
+    'normal' arm off: nothing happens.
+    """
+    if not arm_on:
+        return "normal"
+    return "pull" if accepts_custom else "skip"
+
+
+def gfx906_no_rccl_counts() -> dict:
+    return {k: v for k, v in _GFX906_NO_RCCL.items() if not k.startswith("_")}
+
+
+def gfx906_no_rccl_report(reason: str = "exit") -> None:
+    """Unconditional end-of-run report, including the case that matters most: never reached.
+
+    A seam whose guard never fires leaves the run looking exactly like a run where the seam found
+    nothing to do. This is the line that distinguishes them, so it prints even on 0.
+    """
+    c = gfx906_no_rccl_counts()
+    tot = sum(c.values())
+    verdict = ("GUARD NEVER REACHED -- the arm is live but this code path is not the one the engine "
+               "uses, so the window measured nothing" if tot == 0 else
+               "guard live" if c["skip"] == 0 and c["pull"] > 0 else
+               "guard live, RCCL-routed collectives dropped")
+    print(f"[gfx906-ablate] no_rccl pid={os.getpid()} {reason}: skip={c['skip']} pull={c['pull']} "
+          f"normal={c['normal']} guard_calls={tot} -> {verdict}", flush=True)
+
+
+def _gfx906_install_exit_report() -> None:
+    try:
+        import atexit
+        atexit.register(lambda: gfx906_no_rccl_report("atexit"))
+    except Exception:
+        pass
+
+
+_gfx906_install_exit_report()
+
+
+# ---------------------------------------------------------------------------
+# gfx906 all-reduce routing census (`VLLM_GFX906_AR_CENSUS=1`).
+#
+# Why this exists instead of another window: the inventory showed three pull collectives and ONE RCCL
+# collective inside the SAME captured graph, at four layers with identical hidden size. Identical
+# payload, different route -- so the discriminator is not size, and my earlier "small sizes fall back"
+# framing was a category error inherited from grouping graphs by node count. The candidates are layout
+# (`is_weak_contiguous`), a branch ordered AHEAD of the custom one (`all_reduce_symmetric_with_copy`,
+# whose kernel is also `ncclDevKernel_Generic`, which my inventory would count as "RCCL fell back" when
+# it was a different accepted path), and a different process group. Only executing the real predicates
+# distinguishes them.
+#
+# The census calls the SAME predicates the dispatch calls, and only classifies -- it never changes the
+# route. Duplicating the predicate list would mean measuring my copy of the logic instead of the logic.
+# ---------------------------------------------------------------------------
+_GFX906_AR_ON = None
+_GFX906_AR_N = 0
+_GFX906_AR_BY: dict = {}
+# Where the DECLINED collectives come from. Sizes alone could not answer the question that matters for
+# the 128 KiB ceiling: a 200 KiB all-reduce is worth chasing only if it happens in the workload we care
+# about, and the anchor census showed 200 KiB requested 376 times without saying whether that was c=3
+# decode, draft-verify, or prefill chunks. Site labels answer it; sizes cannot.
+#
+# Cost is the reason this is declined-only. Collectives run hundreds of times per step, so a frame walk on
+# every call would be measuring the census. Declines are the rare, decision-relevant case.
+_GFX906_AR_SITES: dict = {}
+# Named files only. A substring heuristic like "skip anything mentioning gfx906" looks tidy and silently
+# ate the first test written against this feature, because the test file itself is named gfx906_*.py --
+# which is the general hazard of skipping frames by pattern instead of by name.
+_AR_SKIP_FILES = ("cuda_communicator.py", "communication_op.py", "parallel_state.py",
+                  "custom_all_reduce.py", "torch_function.py", "utils.py",
+                  "gfx906_ablate.py", "gfx906_region_timer.py", "gfx906_step_timer.py")
+
+
+def _gfx906_ar_call_site(limit: int = 16) -> str:
+    """First frame outside the communication plumbing, as `file:function`.
+
+    `co_first_lineno` rather than `f_lineno` on purpose: a function that all-reduces from several branches
+    must land in ONE bucket, or the table splits into a dozen rows that each mean nothing.
+    """
+    try:
+        frame = sys._getframe(1)
+        for _ in range(limit):
+            if frame is None:
+                break
+            code = frame.f_code
+            base = code.co_filename.rsplit("/", 1)[-1]
+            if base not in _AR_SKIP_FILES:
+                return f"{base}:{code.co_name}"
+            frame = frame.f_back
+        return "<beyond-scan>"
+    except Exception:
+        return "<site-error>"
+_GFX906_AR_REPORTED = 0
+
+
+def _gfx906_ar_census_enabled() -> bool:
+    global _GFX906_AR_ON
+    if _GFX906_AR_ON is None:
+        import os
+        _GFX906_AR_ON = os.environ.get("VLLM_GFX906_AR_CENSUS", "") not in ("", "0")
+    return bool(_GFX906_AR_ON)
+
+
+def gfx906_ar_census(input_, ca_comm, pynccl_comm, symm_pred) -> None:
+    """Classify one all_reduce by payload + which predicate would take it. Never raises."""
+    global _GFX906_AR_N, _GFX906_AR_REPORTED
+    try:
+        nbytes = input_.numel() * input_.element_size()
+        weak = bool(__import__("vllm.distributed.device_communicators.custom_all_reduce",
+                                fromlist=["is_weak_contiguous"]).is_weak_contiguous(input_))
+        symm = False
+        try:
+            symm = bool(pynccl_comm is not None and not pynccl_comm.disabled
+                        and symm_pred(pynccl_comm.world_size, input_))
+        except Exception:
+            symm = False
+        custom = bool(ca_comm is not None and not ca_comm.disabled
+                      and ca_comm.should_custom_ar(input_))
+        # Why custom declined -- the three predicates that can split identical shapes.
+        why = "taken" if custom else (
+            "mod16" if nbytes % 16 else
+            "not_weak_contiguous" if not weak else "ceiling_or_disabled")
+        if not custom:
+            # Declined only: attribute the traffic to a caller and a phase (capture vs eager serve), so
+            # "the band is being hit" can be read as "by this code, in this mode".
+            try:
+                cap = bool(torch.cuda.is_current_stream_capturing())
+            except Exception:
+                cap = False
+            skey = (_gfx906_ar_call_site(), "capture" if cap else "serve", nbytes, why)
+            _GFX906_AR_SITES[skey] = _GFX906_AR_SITES.get(skey, 0) + 1
+        key = (nbytes, "pull" if custom else "declined", "symm_wins_ahead" if symm else "-", why)
+        _GFX906_AR_N += 1
+        _GFX906_AR_BY[key] = _GFX906_AR_BY.get(key, 0) + 1
+        # Print the FIRST call immediately, then every 64. This instrument's only report used to be the
+        # atexit line, and teardown stops workers with a signal -- so atexit never ran and a run that
+        # counted thousands of collectives printed exactly nothing, indistinguishable from a run that
+        # counted none. It is the same defect that silenced the no_rccl seam in a served window: the
+        # absence of a report was never evidence of the absence of calls.
+        if _GFX906_AR_N == 1 or _GFX906_AR_N - _GFX906_AR_REPORTED >= 64:
+            _GFX906_AR_REPORTED = _GFX906_AR_N
+            gfx906_ar_report(f"n={_GFX906_AR_N}")
+    except Exception:
+        pass
+
+
+def gfx906_ar_report(reason: str = "exit") -> None:
+    """Print the routing table: payload bytes -> route, with the decline reason. Prints even on 0."""
+    try:
+        print(f"[gfx906-ar] census pid={os.getpid()} {reason}: calls={_GFX906_AR_N} "
+              f"distinct={len(_GFX906_AR_BY)}", flush=True)
+        for (nbytes, route, symm, why), n in sorted(_GFX906_AR_BY.items(),
+                                                    key=lambda kv: -kv[1])[:14]:
+            tok = nbytes / 1024
+            print(f"  {nbytes:9d}B ({tok:6.1f}KiB) n={n:6d} route={route:8s} "
+                  f"ahead_of_custom={symm:16s} decline={why}", flush=True)
+        if _GFX906_AR_N == 0:
+            print("  [gfx906-ar] CENSUS NEVER REACHED -- this is not the path the engine uses",
+                  flush=True)
+        # Declined traffic by caller and phase. This is the column that says whether raising the two-shot
+        # ceiling is a c=1 lever, a concurrency lever, or a prefill-only lever.
+        if _GFX906_AR_SITES:
+            print("  [gfx906-ar] declined collectives by call site:", flush=True)
+            for (site, phase, nbytes, why), n in sorted(_GFX906_AR_SITES.items(),
+                                                        key=lambda kv: -kv[1])[:12]:
+                print(f"    n={n:6d} {nbytes / 1024:8.1f}KiB phase={phase:7s} "
+                      f"decline={why:20s} from {site}", flush=True)
+        else:
+            print("  [gfx906-ar] no declined collectives recorded (so the ceiling arm has nothing to "
+                  "change in this workload -- a null result about the workload, not the instrument)",
+                  flush=True)
+    except Exception as exc:
+        print(f"[gfx906-ar] report failed: {exc!r}", flush=True)
+
+
+try:
+    import atexit as _atexit
+    _atexit.register(lambda: gfx906_ar_report("atexit"))
+except Exception:
+    pass
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
@@ -379,7 +587,56 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 self.cpu_group, self.rank, self.ranks, lib
             )
 
+
     def all_reduce(self, input_):
+        if _gfx906_ar_census_enabled():
+            try:
+                from vllm.distributed.device_communicators.cuda_communicator import \
+                    should_nccl_symm_mem_allreduce as _symm_pred
+                gfx906_ar_census(input_, self.ca_comm, self.pynccl_comm, _symm_pred)
+            except Exception:
+                pass
+        # gfx906 `no_rccl` seam. Placed FIRST because every path below the custom ones ends in a
+        # collective we are trying to remove, and because should_custom_ar() is the same predicate the
+        # real dispatch uses -- deciding with a different predicate would mean measuring something
+        # other than what the shipping path routes.
+        try:
+            from vllm.gfx906_ablate import on as _gfx906_arm_on
+
+            if _gfx906_arm_on("no_rccl"):
+                _ca = self.ca_comm
+                _hostar = getattr(self, "gfx906_hostar", None)
+                _accepts = (_ca is not None and not _ca.disabled
+                            and _ca.should_custom_ar(input_)) or (
+                    _hostar is not None and _hostar.should_use(input_))
+                _d = gfx906_no_rccl_decision(True, _accepts)
+                _GFX906_NO_RCCL[_d] += 1
+                # Report EVERY outcome, not just the ones we acted on. The first version printed only
+                # on `skip`, so "every collective was already on the pull path" (a real finding about
+                # the routing) and "this guard is never reached" (a broken seam) produced byte-identical
+                # logs -- and a window came back unable to tell them apart. An instrument that reports
+                # one of its three outcomes is an instrument that reports nothing.
+                # Count calls in their own key. The first version used sum() over the dict, which
+                # also contained the `_reported` bookkeeping key -- so `guard_calls` counted the
+                # bookkeeping as traffic and the cadence arithmetic was wrong on every report.
+                _GFX906_NO_RCCL["calls"] = _GFX906_NO_RCCL.get("calls", 0) + 1
+                _tot = _GFX906_NO_RCCL["calls"]
+                # The FIRST call prints immediately: teardown stops workers with a signal, so an
+                # atexit-only report is silence whether or not the guard was reached.
+                if _tot == 1 or _tot - _GFX906_NO_RCCL.get("_reported", 0) >= 64:
+                    _GFX906_NO_RCCL["_reported"] = _tot
+                    print(f"[gfx906-ablate] no_rccl pid={os.getpid()} counts "
+                          f"skip={_GFX906_NO_RCCL['skip']} "
+                          f"pull={_GFX906_NO_RCCL['pull']} normal={_GFX906_NO_RCCL['normal']} "
+                          f"guard_calls={_tot} -- NUMERICS WRONG BY DESIGN, timing only",
+                          flush=True)
+                if _d == "skip":
+                    return input_.clone()
+        except Exception as _e:                                  # never break the real path
+            _GFX906_NO_RCCL["normal"] += 1
+            if _GFX906_NO_RCCL["normal"] == 1:
+                print(f"[gfx906-ablate] no_rccl seam disabled by its own error: {_e!r}",
+                      flush=True)
         hostar = getattr(self, "gfx906_hostar", None)
         if hostar is not None and hostar.should_use(input_):
             return hostar.all_reduce(input_)

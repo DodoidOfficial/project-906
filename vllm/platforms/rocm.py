@@ -606,6 +606,12 @@ def _get_backend_priorities(
     from vllm._aiter_ops import is_aiter_found_and_supported, rocm_aiter_ops
 
     if use_sparse:
+        # gfx906 (CDNA1) has no AITER, and ROCM_AITER_MLA_SPARSE hard-imports it.
+        # Route to the gfx906 gather+decode_attention_fwd sparse backend instead
+        # (see docs/gfx906/glm53-flash.md). Requires the sparse path
+        # to be enabled (VLLM_GLM5NEXT_DENSE_MLA off + VLLM_GLM5NEXT_DSA_FORCE=1).
+        if on_gfx906():
+            return [AttentionBackendEnum.GFX906_MLA_SPARSE]
         return [AttentionBackendEnum.ROCM_AITER_MLA_SPARSE]
 
     if use_mla:
@@ -1588,9 +1594,67 @@ class RocmPlatform(Platform):
         else:
             return torch.float8_e4m3fn
 
+    _gfx906_ar_logged = False
+
     @classmethod
     def use_custom_allreduce(cls) -> bool:
+        # The pull-model one-shot kernel was written for exactly this topology --
+        # PCIe-only, not fully connected -- so it is the one case where a gfx906
+        # box may take the custom path at all. Both switches must be set: see
+        # gfx906_pull_ar_selected() for why a half gate is worse than none.
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            apply_gfx906_pull_default, gfx906_pull_ar_selected)
+
+        # Resolve the algo HERE, not in check_and_update_config. Ordering is the whole
+        # reason: ParallelConfig's own validator calls THIS method and, if it says False,
+        # sets disable_custom_all_reduce=True for the run -- and that validator fires
+        # before VllmConfig.__post_init__ reaches check_and_update_config. Defaulting there
+        # therefore defaulted nothing: the probe that found this was a bare
+        # use_custom_allreduce() with the algo unset, and it said False. Doing it here
+        # makes "is the custom path allowed" and "which kernel" one decision, in whatever
+        # order the callers come, and it is idempotent.
+        if apply_gfx906_pull_default(envs.VLLM_GFX906_CUSTOM_AR):
+            logger.info_once(
+                "gfx906: defaulting custom all-reduce to %s (won the served gate: "
+                "TPOT 47.70 -> 25.69 ms at concurrency 1). Override with "
+                "VLLM_CUSTOM_ALLREDUCE_ALGO, or put every collective back on RCCL "
+                "with VLLM_GFX906_CUSTOM_AR=0.",
+                os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""))
+
+        if gfx906_pull_ar_selected():
+            logger.info_once(
+                "gfx906: custom all-reduce enabled with the pull-model kernel "
+                "(VLLM_CUSTOM_ALLREDUCE_ALGO=%s). Offline gate: "
+                "tests/gfx906_custom_ar_pull.py --algo %s.",
+                os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""),
+                os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", ""),
+            )
+            return True
+
         # We only enable custom allreduce for MI300 series
+        # Scoped to gfx906 rather than "anything that is not gfx94": the flag now
+        # defaults on, and on gfx908 or gfx1035 it would have logged a warning about
+        # a kernel they were never meant to run on. A default must not generate noise
+        # on machines it does not describe.
+        if envs.VLLM_GFX906_CUSTOM_AR and "gfx906" in _GCN_ARCH:
+            # NOTE (measured 2026-11-21): clearing THIS gate is not enough. On a
+            # PCIe-only mesh CustomAllreduce.__init__ and should_custom_ar()
+            # apply the same fully_connected condition, and the C++ kernel
+            # declines as well -- silently, because the low-level all_reduce()
+            # discards its status. So this flag currently changes nothing; the
+            # first line below says so instead of implying success.
+            if not RocmPlatform._gfx906_ar_logged:
+                RocmPlatform._gfx906_ar_logged = True
+                logger.warning(
+                    "gfx906: VLLM_GFX906_CUSTOM_AR=1 alone is a no-op on this "
+                    "box. arch=%s is 2-hop PCIe and not fully connected, so "
+                    "CustomAllreduce declines and every collective goes to RCCL "
+                    "(353 us per 24 kB, ~92 per step). The kernel it needed is "
+                    "now in the tree and is the default: VLLM_CUSTOM_ALLREDUCE_ALGO "
+                    "names it (2stage_pull = default, 1stage_pull = one-shot, wins "
+                    "only below 32 kB). Unset VLLM_GFX906_CUSTOM_AR to silence this. "
+                    "docs/gfx906/glm53-flash.md", _GCN_ARCH)
+            return False
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 
     @classmethod
@@ -1745,6 +1809,8 @@ class RocmPlatform(Platform):
             and not on_rdna4()
         ):
             rms_norm = ["aiter"] + default
+        elif os.environ.get("VLLM_GFX906_RMSNORM_VLLMC", "1") == "1":
+            rms_norm = ["vllm_c", "native"]
         else:
             rms_norm = default
 

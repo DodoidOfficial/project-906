@@ -3,6 +3,7 @@
 import functools
 import importlib
 import math
+import os
 from collections.abc import Callable
 from importlib.util import find_spec
 
@@ -22,8 +23,9 @@ from vllm.v1.attention.ops.common import pack_seq_triton, unpack_seq_triton
 from vllm.v1.worker.workspace import current_workspace_manager
 
 if current_platform.is_rocm():
-    from vllm.platforms.rocm import _ON_GFX942, _ON_GFX950
+    from vllm.platforms.rocm import _ON_GFX906, _ON_GFX942, _ON_GFX950
 else:
+    _ON_GFX906 = False
     _ON_GFX942 = False
     _ON_GFX950 = False
 
@@ -445,6 +447,7 @@ def fp8_paged_mqa_logits_torch(
     block_tables: torch.Tensor,
     max_model_len: int,
 ):
+    import os
     from vllm.utils.math_utils import cdiv
 
     batch_size, next_n, _, dim = q.size()
@@ -768,6 +771,35 @@ def rocm_fp8_paged_mqa_logits(
             q_fp8, kv_cache_fp8, weights, context_lens, block_tables, max_model_len
         )
 
+    # gfx906 has no AITER and the Triton branch above is gated on gfx942/gfx950,
+    # so without this the only thing reachable here is `fp8_paged_mqa_logits_torch`
+    # -- a Python loop over pages with `int(context_lens[i].item())` inside it.
+    # That is correct but host-syncing, which makes sparse decode impossible to
+    # capture and slow even when it runs eagerly.
+    if _ON_GFX906:
+        from vllm import envs
+
+        if envs.VLLM_GFX906_PAGED_MQA_TILED:
+            if block_size in (16, 32, 64, 128, 256) and q_fp8.shape[-1] == 128:
+                return fp8_paged_mqa_logits_tiled(
+                    q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
+                    max_model_len,
+                )
+            raise RuntimeError(
+                "gfx906 paged indexer logits: VLLM_GFX906_PAGED_MQA_TILED is set but "
+                f"this shape is outside the kernel's support (block_size={block_size}, "
+                f"head_dim={q_fp8.shape[-1]}); it needs a power-of-two page and "
+                "index_head_dim=128.")
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "gfx906 sparse indexer cannot run under CUDA graph capture: the only "
+                "implementation reachable on this architecture is "
+                "fp8_paged_mqa_logits_torch, which calls .item() on the context "
+                "lengths (rocm_aiter_mla_sparse.py:465) and so fails with "
+                "hipErrorStreamCaptureUnsupported. Set "
+                "VLLM_GFX906_PAGED_MQA_TILED=1 to use the Triton paged kernel "
+                "(gated offline by tests/gfx906_mqa_logits_tiled.py).")
+
     aiter_paged_mqa_logits_module = None
 
     if rocm_aiter_ops.is_enabled() or rocm_aiter_ops.is_rdna_aiter_enabled():
@@ -874,6 +906,355 @@ def fp8_mqa_logits_torch(
     return logits
 
 
+@triton.jit
+def _mqa_logits_tiled_kernel(
+    q_ptr,      # [M, H, D] fp16 (dequantised e4m3; exact, see wrapper)
+    k_ptr,      # [N, D] fp16
+    scale_ptr,  # [N] fp32, per-KV-token scale
+    w_ptr,      # [M, H] fp32, per-query per-head weight
+    ks_ptr, ke_ptr,   # [M] int32/int64, half-open valid K range per query row
+    out_ptr,    # [M, N] fp32, pre-filled with -inf
+    M, N,
+    stride_qm, stride_qh,
+    stride_kn,
+    stride_om,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """logits[m, n] = sum_h w[m, h] * relu(dot(q[m, h], k[n]) * scale[n]).
+
+    The relu sits *inside* the sum over heads, so the heads cannot be folded into
+    one GEMM: this loops H times over a [BLOCK_M, D] x [D, BLOCK_N] dot. What it
+    must NOT do is what the torch fallback does -- build [H, M, N] and reduce after
+    the fact. Only [M, N] is ever written, which is the tensor the caller (top-k)
+    needs anyway.
+    """
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    cols = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    row_ok = rows < M
+    col_ok = cols < N
+
+    # other= keeps masked rows out of both extremes.
+    ks = tl.load(ks_ptr + rows, mask=row_ok, other=2147483647)
+    ke = tl.load(ke_ptr + rows, mask=row_ok, other=0)
+    # A row block shares a causal-ish window, so whole column tiles often lie
+    # outside every row in it. The output is pre-filled with -inf, so returning
+    # here leaves the right values and skips the arithmetic: this is what keeps a
+    # grid over 1M columns from doing 1M columns of work per row block.
+    tile_lo = pid_n * BLOCK_N
+    if tile_lo >= tl.max(ke) or tile_lo + BLOCK_N <= tl.min(ks):
+        return
+
+    offs_d = tl.arange(0, D)
+    # Load K already transposed: [D, BLOCK_N]. tl.trans on a loaded tile works but
+    # costs a shuffle on CDNA1; striding it in directly is free.
+    kt = tl.load(k_ptr + offs_d[:, None] + cols[None, :] * stride_kn,
+                 mask=col_ok[None, :], other=0.0)
+    sc = tl.load(scale_ptr + cols, mask=col_ok, other=0.0)
+
+    acc = tl.zeros([BLOCK_M, BLOCK_N], dtype=tl.float32)
+    for h in range(H):
+        q = tl.load(q_ptr + rows[:, None] * stride_qm + h * stride_qh + offs_d[None, :],
+                    mask=row_ok[:, None], other=0.0)
+        s = tl.dot(q, kt)
+        s = s * sc[None, :]
+        wh = tl.load(w_ptr + rows * H + h, mask=row_ok, other=0.0)
+        acc += tl.maximum(s, 0.0) * wh[:, None]
+
+    valid = (cols[None, :] >= ks[:, None]) & (cols[None, :] < ke[:, None])
+    acc = tl.where(valid & col_ok[None, :], acc, float("-inf"))
+    tl.store(out_ptr + rows[:, None] * stride_om + cols[None, :], acc,
+             mask=row_ok[:, None] & col_ok[None, :])
+
+
+@triton.jit
+def _mqa_logits_paged_tiled_kernel(
+    q_ptr,       # e4m3 [M, H, D], M = B * next_n, rows of a seq contiguous
+    kv_ptr,      # e4m3 flat view of the paged cache [num_blocks * PAGE_ELEMS]
+    ks_ptr,      # fp32 flat view of the same buffer (per-token scales, page tail)
+    bt_ptr,      # int32 [B, max_pages] block table
+    w_ptr,       # fp32 [M, H] per-query per-head weights
+    ctx_ptr,     # int32 [M] exclusive K bound per query row
+    out_ptr,     # fp32 [M, N], pre-filled with -inf
+    stride_qm,   # elements per query row in q (H * D)
+    stride_bt,   # elements per seq row in the block table
+    stride_om,   # elements per row in out
+    next_n,
+    scale_base,        # fp32-element offset of the scale array inside a page
+    BLOCK_SIZE: tl.constexpr,
+    H: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_NN: tl.constexpr,   # next_n rounded up to a power of 2
+    BLOCK_MH: tl.constexpr,   # (next_n * H) rounded up to a power of 2
+    PRESHUFFLE: tl.constexpr,
+):
+    """logits[m, n] = sum_h w[m, h] * relu(dot(q[m, h], k[n]) * scale[n]), paged.
+
+    One program is one (sequence, page). Two things drive the shape:
+
+    * The page is the tile, so `BLOCK_SIZE == page tokens` and the whole K tile is
+      contiguous in the cache. The page is loaded **once** per program and
+      converted e4m3 -> fp16 in registers; on CDNA1 there is no hardware e4m3
+      convert, so doing it here rather than in the head loop is what keeps it off
+      the critical path, and doing it here at all (rather than in a host-side
+      dequant pass) avoids a round trip through HBM per step.
+    * The relu sits inside the sum over heads, so heads cannot be folded into one
+      GEMM -- but they can be folded into the GEMM's *M* dimension: the A tile's
+      rows are the (next_n, H) pairs of this sequence, which is 32 rows at
+      next_n=1 and 64 at next_n=2, i.e. comfortably above the MFMA minimum. The
+      head sum then happens as a 3-axis reduction on the accumulator.
+
+    The alternative -- loading K per query row -- multiplies cache traffic by
+    BLOCK_M and was rejected; folding heads into M costs nothing instead.
+    """
+    seq = tl.program_id(0)
+    tile = tl.program_id(1)
+
+    j = tl.arange(0, BLOCK_NN)
+    j_ok = j < next_n
+    ke = tl.load(ctx_ptr + seq * next_n + j, mask=j_ok, other=0)
+    page_start = tile * BLOCK_SIZE
+    # Beyond every row of this sequence: out stays -inf, which is the answer.
+    if page_start >= tl.max(ke):
+        return
+
+    page = tl.load(bt_ptr + seq * stride_bt + tile).to(tl.int64)
+    tok = tl.arange(0, BLOCK_SIZE)
+    offs_d = tl.arange(0, D)
+
+    # A page is BLOCK_SIZE*(D+4) fp8 elements wide: the D-byte values per token,
+    # then the 4-byte scale per token in the tail. Striding by BLOCK_SIZE*D -- the
+    # value array alone -- walks off into the wrong page from tile 1 on.
+    page_elems: tl.constexpr = BLOCK_SIZE * (D + 4)
+    if PRESHUFFLE:
+        k_off = (
+            (tok[None, :] // 16) * (16 * D)
+            + (offs_d[:, None] // 16) * (16 * 16)
+            + (tok[None, :] % 16) * 16
+            + (offs_d[:, None] % 16)
+        )
+    else:
+        k_off = tok[None, :] * D + offs_d[:, None]
+    kt = tl.load(kv_ptr + page * page_elems + k_off).to(tl.float16)
+    sc = tl.load(ks_ptr + page * (page_elems // 4) + scale_base + tok)
+
+    mh = tl.arange(0, BLOCK_MH)
+    n_mh_rows = next_n * H
+    mh_ok = mh < n_mh_rows
+    m_j = mh // H                       # which of this seq's query rows
+    m_h = mh % H
+    q = tl.load(q_ptr + ((seq * next_n + m_j) * stride_qm + m_h * D)[:, None]
+                + offs_d[None, :], mask=mh_ok[:, None], other=0.0).to(tl.float16)
+
+    a = tl.dot(q, kt)                   # [BLOCK_MH, BLOCK_SIZE] fp32
+    a = tl.maximum(a * sc[None, :], 0.0)
+    w = tl.load(w_ptr + (seq * next_n + m_j) * H + m_h, mask=mh_ok, other=0.0)
+    a = a * w[:, None]
+
+    acc = tl.sum(tl.reshape(a, (BLOCK_MH // H, H, BLOCK_SIZE)), axis=1)
+
+    nn = tl.arange(0, BLOCK_MH // H)
+    m_idx = seq * next_n + nn
+    m_ok = nn < next_n
+    ke_r = tl.load(ctx_ptr + m_idx, mask=m_ok, other=0)
+    n_idx = page_start + tok
+    valid = n_idx[None, :] < ke_r[:, None]
+    acc = tl.where(valid, acc, float("-inf"))
+    tl.store(out_ptr + m_idx[:, None] * stride_om + n_idx[None, :], acc,
+             mask=m_ok[:, None])
+
+
+def fp8_paged_mqa_logits_tiled(
+    q: torch.Tensor,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    context_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_model_len: int,
+    preshuffle: bool | None = None,
+) -> torch.Tensor:
+    """Paged sibling of `fp8_mqa_logits_tiled`, for the indexer's score scan.
+
+    Same contract as `fp8_paged_mqa_logits_torch`: [B * next_n, max_model_len]
+    fp32 logits, -inf outside each row's context. It exists because the paged
+    dispatcher only routes to Triton under `(_ON_GFX950 or _ON_GFX942)`, so on
+    gfx906 every indexer call landed on the torch reference -- whose
+    `int(context_lens[i].item())` is a host sync, which is precisely why sparse
+    decode could not be captured in a CUDA graph
+    (`hipErrorStreamCaptureUnsupported` at
+    rocm_aiter_mla_sparse.py:465 in window 20261124-0632/03_dsa_cg) and why it
+    was slow when it did run.
+
+    No host sync, no per-step allocation: the block table, page addresses and
+    context lengths are read on-device, and the output comes from the workspace
+    manager, so the call is capture-legal.
+    """
+    import os
+    from vllm.utils.math_utils import cdiv
+
+    batch, next_n, heads, dim = q.shape
+    block_size = kv_cache.shape[1]
+    m_rows = batch * next_n
+    # The kernel folds heads into the GEMM's M rows, which hard-codes "successive
+    # heads are D elements apart". Everything except that is handled by a copy.
+    if q.stride(-1) != 1 or q.stride(-2) != dim:
+        q = q.contiguous()
+    if weights.stride(-1) != 1:
+        weights = weights.contiguous()
+
+    kv_flat = kv_cache.reshape(-1, block_size * (dim + 4))
+    kv_val = kv_flat.view(FP8_DTYPE)
+    kv_scale = kv_flat.view(torch.float32)
+    page_elems = block_size * (dim + 4)
+
+    # [B] -> [B * next_n] as a view: an expand/reshape copy would allocate and is
+    # exactly the kind of per-step host-side work that breaks capture.
+    ctx = context_lens
+    if ctx.dim() == 1:
+        ctx = ctx.unsqueeze(-1).expand(-1, next_n).reshape(-1)
+    ctx = ctx.contiguous() if not ctx.is_contiguous() else ctx
+
+    (out,) = current_workspace_manager().get_simultaneous(
+        ((m_rows, max_model_len), torch.float32),
+    )
+    if m_rows == 0 or batch == 0:
+        out.fill_(float("-inf"))
+        return out
+
+    use_preshuffle = (block_size > 1) if preshuffle is None else bool(preshuffle)
+    if (
+        os.environ.get("VLLM_GFX906_PAGED_MQA_HIP", "1") != "0"
+        and dim == 128
+        and heads <= 64
+        and block_size in (16, 32, 64, 128, 256)
+        and kv_cache.dim() == 4
+        and kv_cache.shape[3] == 132
+        and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906")
+    ):
+        if (
+            os.environ.get("VLLM_GFX906_PAGED_MQA_V2", "1")[:1] == "1"
+            and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906_v2")
+        ):
+            torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906_v2(
+                q.view(torch.uint8),
+                kv_cache,
+                weights.reshape(-1, heads),
+                ctx.reshape(-1),
+                block_tables.contiguous(),
+                out,
+                use_preshuffle,
+            )
+        else:
+            torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906(
+                q.view(torch.uint8),
+                kv_cache,
+                weights.reshape(-1, heads),
+                ctx.reshape(-1),
+                block_tables.contiguous(),
+                out,
+                use_preshuffle,
+            )
+        return out
+
+    out.fill_(float("-inf"))
+    block_mh = triton.next_power_of_2(max(next_n * heads, 16))
+    block_nn = triton.next_power_of_2(next_n)
+    grid = (batch, cdiv(max_model_len, block_size))
+    _mqa_logits_paged_tiled_kernel[grid](
+        q, kv_val, kv_scale, block_tables, weights, ctx, out,
+        q.stride(-3),          # elements per query row (m), not per batch
+        block_tables.stride(0),
+        out.stride(0),
+        next_n,
+        block_size * dim // 4,
+        BLOCK_SIZE=block_size,
+        H=heads,
+        D=dim,
+        BLOCK_NN=block_nn,
+        BLOCK_MH=block_mh,
+        PRESHUFFLE=use_preshuffle,
+    )
+    return out
+
+
+def fp8_mqa_logits_tiled(
+    q: torch.Tensor,
+    kv: tuple[torch.Tensor, torch.Tensor],
+    weights: torch.Tensor,
+    cu_seqlen_ks: torch.Tensor,
+    cu_seqlen_ke: torch.Tensor,
+    block_m: int = 32,
+    block_n: int = 128,
+) -> torch.Tensor:
+    """Memory-bounded replacement for fp8_mqa_logits_torch on gfx906.
+
+    Same signature, same [M, N] fp32 result, no [H, M, N] intermediate. The caller
+    hands us e4m3 values; we dequantise to fp16 on the host first because (a) every
+    e4m3 value is exactly representable in fp16, so this is a change of container
+    and not of number -- the torch reference does the same thing to bf16 -- and (b)
+    e4m3 -> fp16 conversion has no hardware instruction on CDNA1, so doing it inside
+    the kernel trades a cheap linear copy for software conversion in the hot loop.
+    The scratch is linear in N and M (a few MB), against the fallback's H*M*N.
+
+    Accumulation differs from the reference in one honest way: torch's bf16 einsum
+    rounds each score to the bf16 grid before the relu and the weighting, and this
+    kernel keeps fp32 after the dot. It is the more accurate of the two, and since
+    top-k selection follows, "more accurate" means it can pick a different token
+    set. tests/gfx906_mqa_logits_tiled.py therefore gates on selection-set overlap,
+    not just closeness -- the same gate shape the indexer dtype port needs.
+    """
+    from vllm import envs
+    import os
+
+    if os.environ.get("VLLM_GFX906_MQA_LOGITS_TUNE", "0") == "1":
+        block_m = 16
+        block_n = 64
+        num_warps = 2
+    else:
+        num_warps = 4
+
+    k_fp8, scale = kv
+    M, H, D = q.shape
+    N = k_fp8.shape[0]
+    out = torch.full((M, N), float("-inf"), dtype=torch.float32, device=q.device)
+    if M == 0 or N == 0:
+        return out
+
+    # dtype policy, and it is a correctness choice rather than a speed one: e4m3
+    # must become fp16 (every e4m3 value is exactly representable, max 448, and it is
+    # the container CDNA1 can actually dot), but anything wider is passed through and
+    # Triton specialises on it. Casting bf16 or fp32 down to fp16 clamps the exponent
+    # at 65504 and turns a large score into +inf -- and on a path whose output is a
+    # top-k, an inf is a token chosen and a token dropped, silently. Same trap as the
+    # bf16->fp16 weight cast rejected in docs/gfx906/glm53-flash.md.
+    _FP8 = (torch.float8_e4m3fn,
+            getattr(torch, "float8_e4m3fnuz", torch.float8_e4m3fn))
+
+    def _narrow_for_cdna1(t):
+        return t.to(torch.float16) if t.dtype in _FP8 else t
+
+    q16 = _narrow_for_cdna1(q).contiguous()
+    k16 = _narrow_for_cdna1(k_fp8).contiguous()
+    sc = scale.reshape(-1).to(torch.float32).contiguous()
+    w = weights.to(torch.float32).contiguous()
+    ks = cu_seqlen_ks.contiguous()
+    ke = cu_seqlen_ke.contiguous()
+
+    grid = (triton.cdiv(M, block_m), triton.cdiv(N, block_n))
+    _mqa_logits_tiled_kernel[grid](
+        q16, k16, sc, w, ks, ke, out, M, N,
+        q16.stride(0), q16.stride(1),
+        k16.stride(0),
+        out.stride(0),
+        H=H, D=D, BLOCK_M=block_m, BLOCK_N=block_n, num_warps=num_warps,
+    )
+    return out
+
+
 @functools.lru_cache
 def mqa_logits_module():
     mqa_logits_module_path = None
@@ -935,6 +1316,15 @@ def rocm_fp8_mqa_logits(
         fp8_mqa_logits = aiter_mqa_logits_module.fp8_mqa_logits
         return fp8_mqa_logits(q, k_fp8, scale, weights, cu_seqlen_ks, cu_seqlen_ke)
     else:
+        # gfx906 and every other AITER-less target land here. The torch reference
+        # builds [H, M, N] fp32 scores, which is ~32x the output size and OOMs at
+        # 32k context on this box; the tiled kernel is opt-in until it wins in situ.
+        from vllm import envs
+
+        if envs.VLLM_GFX906_MQA_LOGITS_TILED:
+            return fp8_mqa_logits_tiled(
+                q, kv, weights, cu_seqlen_ks, cu_seqlen_ke
+            )
         return fp8_mqa_logits_torch(q, kv, weights, cu_seqlen_ks, cu_seqlen_ke)
 
 
@@ -1289,6 +1679,23 @@ def rocm_aiter_sparse_attn_indexer(
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
                     topk_indices,
+                    topk_tokens,
+                )
+            elif (
+                os.environ.get("VLLM_GFX906_TOPK_2048_HIP", "1")[:1] == "1"
+                and topk_tokens == 2048
+                and logits.dtype == torch.float32
+                and logits.stride(1) == 1
+                and hasattr(torch.ops._rocm_C, "top_k_per_row_2048_gfx906")
+            ):
+                torch.ops._rocm_C.top_k_per_row_2048_gfx906(
+                    logits,
+                    chunk.cu_seqlen_ks,
+                    chunk.cu_seqlen_ke,
+                    topk_indices,
+                    num_rows,
+                    logits.stride(0),
+                    logits.stride(1),
                     topk_tokens,
                 )
             else:

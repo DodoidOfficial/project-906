@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+
 import torch
 import torch.nn.functional as F
 from torch import nn
 from transformers import Glm5NextTextConfig
 
+from vllm import envs
+from vllm import gfx906_ablate as _ablate
 from vllm.config import (
     CacheConfig,
     VllmConfig,
@@ -15,8 +19,10 @@ from vllm.distributed import (
 )
 from vllm.logger import init_logger
 from vllm.model_executor.layers.layernorm import LayerNorm, RMSNorm
+from vllm.model_executor.layers.utils import dispatch_unquantized_gemm
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    DCPGroupColumnParallelLinear,
     MergedColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
@@ -38,6 +44,43 @@ from vllm.v1.attention.backends.mla.indexer import Glm5NextIndexerBackend
 from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
 
 logger = init_logger(__name__)
+
+# The kpool indexer runs in BF16 regardless of the model's activation dtype:
+# its kernels round the FWHT/Hadamard rotations through BF16 on purpose
+# (bit-exact with the reference quantization) and assert BF16 for q, k, the
+# gate score and the tail cache -- see models/glm5next/{nvidia,amd}/ops/
+# kpool_compress.py. On BF16-only-less targets (gfx906, where vLLM forces
+# fp16 because there is no native BF16) we therefore cast at this seam rather
+# than port the kernels: numerics stay the upstream ones, and on BF16 targets
+# every cast below is a no-op. Keeping the *caches* BF16 has the same reason.
+_INDEXER_DTYPE = torch.bfloat16
+
+
+def _dense_mla_requested() -> bool:
+    """Whether to serve GLM-5.3-Flash's DSA layers as full (non-sparse) MLA.
+
+    On ROCm the only sparse-MLA backend is ``ROCM_AITER_MLA_SPARSE``
+    (``platforms/rocm.py::_get_backend_priorities`` returns it alone when the
+    layer is sparse), and the kpool indexer that produces its top-k is AITER-only
+    as well (``models/glm5next/amd/sparse_indexer.py::forward_hip``). AITER is
+    CDNA3+ (``vllm/_aiter_ops.py::is_aiter_found_and_supported`` ->
+    ``get_cdna_version() > 2``), so on gfx906 (CDNA1) neither exists.
+    ``VLLM_GLM5NEXT_DENSE_MLA=1`` drops the top-k path and serves those layers
+    on ``TRITON_MLA`` with full attention instead.
+
+    Opt-in because it changes attention semantics for a DSA-trained checkpoint
+    (full attention is a superset of what it attends to, not what it was trained
+    on) and costs O(n^2) in context length. Quality is unvalidated.
+    """
+    if not envs.VLLM_GLM5NEXT_DENSE_MLA:
+        return False
+    logger.warning_once(
+        "VLLM_GLM5NEXT_DENSE_MLA=1: running GLM-5.3-Flash's sparse-attention "
+        "layers as full attention (indexer built, never run). Attention semantics "
+        "differ from the DSA-trained checkpoint and long context costs O(n^2); "
+        "quality is unvalidated."
+    )
+    return True
 
 # Shared torch.compile config for the indexer's small-kernel leaves. The MLA
 # indexer runs under breakable-CG (CompilationMode.NONE), which blocks FX-graph
@@ -172,7 +215,9 @@ class Glm5NextTailCache(DeepseekV32IndexerCache):
             num_kv_heads=2,
             head_size=self.head_dim,
             head_size_v=0,
-            dtype=torch.bfloat16,
+            # BF16 on purpose, whatever the activation dtype: the kpool kernels
+            # that read/write this ring assert BF16 (see Indexer._INDEXER_DTYPE).
+            dtype=_INDEXER_DTYPE,
             # Tiny per-request ring; every DCP rank keeps the full tail so the
             # rank owning a pool can compress it.
             dcp_sharded=False,
@@ -221,9 +266,18 @@ class Indexer(nn.Module):
         )
         # Keep the checkpoint name ``index_kpool_compress_gate`` without a
         # ``.weight`` suffix. F.linear consumes its [head_dim, hidden_size] shape.
+        # BF16 by design (see _INDEXER_DTYPE): the gate score it produces feeds
+        # the kpool kernels, which assert BF16. Indexer.forward casts its input.
         self.index_kpool_compress_gate = nn.Parameter(
-            torch.empty(self.head_dim, hidden_size, dtype=torch.bfloat16)
+            torch.empty(self.head_dim, hidden_size, dtype=_INDEXER_DTYPE)
         )
+        self._use_kpool_gate_gemv = (
+            os.environ.get("VLLM_GFX906_KPOOL_GATE_GEMV", "1") == "1"
+        )
+        self._kpool_gate_gemm = (
+            dispatch_unquantized_gemm() if self._use_kpool_gate_gemv else None
+        )
+        self._kpool_gate_fp16: torch.Tensor | None = None
 
         # no tensor parallel, just replicated
         self.wq_b = ReplicatedLinear(
@@ -270,7 +324,7 @@ class Indexer(nn.Module):
         # so the decode side sees the prefill tail. See CircularBufferManager.
         self.tail_cache = Glm5NextTailCache(
             head_dim=self.head_dim,
-            dtype=torch.bfloat16,
+            dtype=_INDEXER_DTYPE,
             prefix=f"{prefix}.tail_cache",
             cache_config=cache_config,
             index_kpool=self.index_kpool,
@@ -346,7 +400,7 @@ class Indexer(nn.Module):
         # round-trip and bf16 matrix-rounding bias.
         assert self.head_dim == 128 and self.quant_block_size == 128
         assert self.scale_fmt == "ue8m0"
-        q = q.view(-1, self.head_dim)
+        q = q.view(-1, self.head_dim).to(_INDEXER_DTYPE)
         q_fp8, q_scale = fwht128_quant_fp8(q)
         q_fp8 = q_fp8.view(-1, self.n_head, self.head_dim)
         q_scale = q_scale.view(-1, self.n_head, 1)
@@ -358,7 +412,23 @@ class Indexer(nn.Module):
         # kpool: per-token gate score driving the softmax-weighted pool. Computed
         # from the same hidden_states that produced `k`, so it stays token-aligned.
         # F.linear(x, gate) = x @ gate.T  with gate [head_dim, hidden_size].
-        gate_score = F.linear(hidden_states, self.index_kpool_compress_gate)
+        if (
+            self._use_kpool_gate_gemv
+            and self._kpool_gate_gemm is not None
+            and hidden_states.dtype == torch.float16
+        ):
+            if self._kpool_gate_fp16 is None:
+                self._kpool_gate_fp16 = (
+                    self.index_kpool_compress_gate.data.to(torch.float16).contiguous()
+                )
+            gate_score = self._kpool_gate_gemm(
+                None, hidden_states, self._kpool_gate_fp16
+            ).to(self.index_kpool_compress_gate.dtype)
+        else:
+            gate_score = F.linear(
+                hidden_states.to(self.index_kpool_compress_gate.dtype),
+                self.index_kpool_compress_gate,
+            )
 
         # DeepGEMM's MQA-logits kernels (fp8_mqa_logits /
         # fp8_fp4_paged_mqa_logits) require num_heads in {32, 64}; this
@@ -373,7 +443,7 @@ class Indexer(nn.Module):
         return self.indexer_op(
             hidden_states,
             q_fp8,
-            k,
+            k.to(_INDEXER_DTYPE),
             weights,
             gate_score=gate_score,
             compress_ape=self.index_kpool_compress_ape,
@@ -440,9 +510,22 @@ class Glm5NextMLAAttention(nn.Module):
                 prefix=f"{prefix}.kv_a_proj_with_mqa",
             )
 
+        qrep_requested = (
+            envs.VLLM_DCP_Q_REPLICATE
+            if envs.is_set("VLLM_DCP_Q_REPLICATE")
+            else bool(vllm_config.parallel_config.dcp_q_replicate)
+        )
+        qrep_enabled = (
+            qrep_requested
+            and vllm_config.parallel_config.decode_context_parallel_size > 1
+            and vllm_config.parallel_config.prefill_context_parallel_size <= 1
+        )
+        q_proj_cls = (
+            DCPGroupColumnParallelLinear if qrep_enabled else ColumnParallelLinear
+        )
         if self.q_lora_rank is not None:
             self.q_a_layernorm = RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
-            self.q_b_proj = ColumnParallelLinear(
+            self.q_b_proj = q_proj_cls(
                 self.q_lora_rank,
                 self.num_heads * self.qk_head_dim,
                 bias=False,
@@ -450,7 +533,7 @@ class Glm5NextMLAAttention(nn.Module):
                 prefix=f"{prefix}.q_b_proj",
             )
         else:
-            self.q_proj = ColumnParallelLinear(
+            self.q_proj = q_proj_cls(
                 proj_input_size,
                 self.num_heads * self.qk_head_dim,
                 bias=False,
@@ -505,6 +588,10 @@ class Glm5NextMLAAttention(nn.Module):
             self.rotary_emb = None
 
         self.is_v32 = config.index_topk is not None
+        # Whether this layer actually runs the DSA path. The indexer is still
+        # constructed when the checkpoint has one (so its weights load); it is
+        # just not wired into MLA -- see _dense_mla_requested.
+        self.is_sparse = self.is_v32 and not _dense_mla_requested()
 
         if self.is_v32:
             self.indexer_rope_emb: RotaryEmbedding | None = get_rope(
@@ -545,9 +632,9 @@ class Glm5NextMLAAttention(nn.Module):
             q_a_layernorm=self.q_a_layernorm if self.q_lora_rank is not None else None,
             q_b_proj=self.q_b_proj if self.q_lora_rank is not None else None,
             q_proj=self.q_proj if self.q_lora_rank is None else None,
-            indexer=self.indexer,
+            indexer=self.indexer if self.is_sparse else None,
             indexer_rotary_emb=self.indexer_rope_emb,
-            is_sparse=self.is_v32,
+            is_sparse=self.is_sparse,
             topk_indices_buffer=topk_indices_buffer,
         )
 
@@ -572,4 +659,12 @@ class Glm5NextMLAAttention(nn.Module):
         self, hidden_states: torch.Tensor, positions: torch.Tensor
     ) -> torch.Tensor:
         # The wrapper also runs the sparse indexer before MLA attention.
+        if _ablate.on("attn_mla"):
+            # Marginal-cost seam: latent projections, the QSA indexer, the FA
+            # decode kernel, o_proj and this block's all-reduce. Note the KV
+            # CACHE READ disappears with it -- that is the point (it is the one
+            # O(S) term in the step), but it means the arm is not "attention
+            # math", it is "attention including its memory traffic".
+            # See vllm/gfx906_ablate.py.
+            return torch.zeros_like(hidden_states)
         return self.mla_attn(positions, hidden_states)

@@ -16,7 +16,16 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm import gfx906_step_timer
+from vllm import gfx906_ablate, gfx906_att, gfx906_skew_log, gfx906_step_timer
+from vllm.gfx906_triton_map import bootstrap_if_enabled as _gfx906_triton_map_bootstrap
+
+# Installed at module import, i.e. before this worker compiles or loads a single kernel, and in
+# every worker process whether it was forked or spawned. Both halves of that matter: a hook
+# registered only in the API-server process is absent from a spawned worker, and a hook
+# installed after warmup misses every kernel the warmup loaded -- either way the graph inventory
+# still has its nodes, they are just anonymous, which is indistinguishable from a graph full of
+# unnamed work. No-ops unless VLLM_GFX906_TRITON_MAP or GFX906_HIP_TRACE_FILE is set.
+_gfx906_triton_map_bootstrap()
 from vllm.config import (
     CUDAGraphMode,
     VllmConfig,
@@ -677,6 +686,14 @@ class Worker(WorkerBase):
 
         # Execute a forward pass with dummy inputs to profile the memory usage
         # of the model.
+        #
+        # The allocator timeline is recorded across this pass when
+        # VLLM_GFX906_MEM_ATTRIB is set, because `peak_activation_memory` is
+        # (torch_peak - torch_allocated) measured AFTER the pass: the blocks are
+        # already freed by then, so only a recording taken DURING the pass can
+        # attribute them. No-op when the variable is unset.
+        from vllm import gfx906_mem_attrib
+
         with (
             memory_profiling(
                 self.init_snapshot,
@@ -692,7 +709,10 @@ class Worker(WorkerBase):
             self._scoped_allocator_max_split(max_split_size_mb=20),
             set_current_vllm_config(self.vllm_config),
         ):
-            self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            with gfx906_mem_attrib.record():
+                self.model_runner.profile_run(
+                    randomize_inputs=self.randomize_dummy_inputs
+                )
 
         # Profile CUDA graph memory if graphs will be captured.
         # ROCm is included: #44825 moved the profiler to
@@ -908,6 +928,30 @@ class Worker(WorkerBase):
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
+        # Last moment before CUDA graphs freeze what actually runs: an ablation
+        # seam decided after this point would change Python but not the replayed
+        # graph, so announce the arms here and leave them in the log.
+        # See vllm/gfx906_ablate.py.
+        if gfx906_ablate.active():
+            print(gfx906_ablate.banner(), flush=True)
+        # Same reason the seam banner is here: this is the last moment Python structure still
+        # determines what runs. Module hooks added after capture would bracket nothing at replay
+        # time. Gated on VLLM_GFX906_REGION_TIMER; no-ops otherwise.
+        try:
+            from vllm.gfx906_region_timer import install_module_hooks_if_enabled
+            install_module_hooks_if_enabled(self.model_runner.get_model())
+            # Inventory marker. Anything instantiated after this line and before the speculator's own
+            # mark is a TARGET-model graph; the speculator's prefill/decode marks then separate its
+            # phases. Needed because the all-reduce path is chosen by Python at capture time and
+            # frozen, so the inventory must know which runner a graph belongs to.
+            try:
+                from vllm.gfx906_triton_map import mark as _gfx906_mark
+                _gfx906_mark("phase=target_capture")
+            except Exception:
+                pass
+        except Exception:                       # an instrument never breaks a boot
+            pass
+
         warmup_sizes: list[int] = []
 
         if (
@@ -1304,21 +1348,33 @@ class Worker(WorkerBase):
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        # ATT kernel-trace span bracketing (opt-in, VLLM_GFX906_ATT=1). Called at the TOP of the step so
+        # that the span closes before the step after the last traced one executes, and so arming never
+        # lands inside a CUDA-graph capture. No-ops, never raises, and prints a named reason if it is
+        # enabled but the collector is not preloaded.
+        gfx906_att.gfx906_att_step(scheduler_output.total_num_scheduled_tokens)
+        _skew = gfx906_skew_log.enabled()
+        _t_start = time.perf_counter() if _skew else 0.0
+        _t_prev = time.perf_counter() if _skew else 0.0
         # Wait for the previous step's sends so this forward pass cannot
         # overwrite buffers they are still reading.
         if self._pp_send_work:
             for handle in self._pp_send_work:
                 handle.wait()
             self._pp_send_work = []
+        _wait_prev_ms = (time.perf_counter() - _t_prev) * 1e3 if _skew else 0.0
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        _t_rcv = time.perf_counter() if _skew else 0.0
+        _irecv_ms = 0.0
         if forward_pass and not get_pp_group().is_first_rank:
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
                     all_gather_group=get_tp_group(),
                 )
             )
+            _irecv_ms = (time.perf_counter() - _t_rcv) * 1e3 if _skew else 0.0
             assert tensor_dict is not None
             intermediate_tensors = AsyncIntermediateTensors(
                 tensor_dict,
@@ -1326,11 +1382,13 @@ class Worker(WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
+        _t_model = time.perf_counter() if _skew else 0.0
         with self.annotate_profile(scheduler_output):
             with gfx906_step_timer.step():
                 output = self.model_runner.execute_model(
                     scheduler_output, intermediate_tensors
                 )
+            _model_ms = (time.perf_counter() - _t_model) * 1e3 if _skew else 0.0
             if (
                 self.use_v2_model_runner
                 and self.model_runner.is_pooling_model
@@ -1340,6 +1398,17 @@ class Worker(WorkerBase):
             if isinstance(
                 output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
             ):
+                if _skew:
+                    _pp = get_pp_group().rank_in_group
+                    _tp = get_tp_group().rank_in_group
+                    gfx906_skew_log.log_worker(
+                        _pp, _tp, total=int(scheduler_output.total_num_scheduled_tokens),
+                        nreq=len(scheduler_output.num_scheduled_tokens),
+                        wait_prev_ms=round(_wait_prev_ms, 4),
+                        irecv_ms=round(_irecv_ms, 4),
+                        model_ms=round(_model_ms, 4),
+                        isend_ms=0.0,
+                    )
                 return output
 
         assert isinstance(output, IntermediateTensors)
@@ -1352,11 +1421,25 @@ class Worker(WorkerBase):
         # Non-blocking send of the intermediate tensors. The metadata handle
         # is reaped lazily by the GroupCoordinator; the device handles are
         # waited at the top of the next step.
+        _t_send = time.perf_counter() if _skew else 0.0
         handles = get_pp_group().isend_tensor_dict(
             output.tensors,
             all_gather_group=get_tp_group(),
         )
+        _isend_ms = (time.perf_counter() - _t_send) * 1e3 if _skew else 0.0
         self._pp_send_work = handles[1:]
+
+        if _skew:
+            _pp = get_pp_group().rank_in_group
+            _tp = get_tp_group().rank_in_group
+            gfx906_skew_log.log_worker(
+                _pp, _tp, total=int(scheduler_output.total_num_scheduled_tokens),
+                nreq=len(scheduler_output.num_scheduled_tokens),
+                wait_prev_ms=round(_wait_prev_ms, 4),
+                irecv_ms=round(_irecv_ms, 4),
+                model_ms=round(_model_ms, 4),
+                isend_ms=round(_isend_ms, 4),
+            )
 
         if self.use_v2_model_runner and self.model_runner.is_pooling_model:
             return self.model_runner.pool()  # type: ignore

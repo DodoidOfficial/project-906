@@ -756,14 +756,26 @@ def moe_gptq_gemm_gfx906(
     mul_topk_weight: bool,
     output_topk: int = 0,
     zero_offset: int = 0,
+    act_limit: float = -1.0,
+    act_alpha: float = 1.0,
+    fused2: bool = False,
 ) -> None:
     """Fused MoE W4A16 GEMM for gfx906 (see csrc/rocm/moe_q_gemm_gfx906.cu).
 
     ``c`` must be pre-zeroed; the kernel atomic-adds partial K-splits into it.
+    The exception is ``fused2`` (path 6), which direct-stores.
 
     ``b_qzeros`` may be ``None`` for symmetric (no-zero-point) weights: an
     empty tensor is passed and the kernel inlines the constant zero point 8
     instead of streaming a packed zp tensor.
+
+    ``fused2=True`` runs the fused gated-activation + gemm2 + top-k reduce
+    (dispatch path 6): ``a`` is then the GEMM1 output ``[em, 2*size_k]``
+    (``[gate | up]``), ``c`` must NOT be pre-zeroed, and ``act_limit`` /
+    ``act_alpha`` carry the model's swiglu clamp/alpha (``act_limit <= 0`` for
+    no clamp). The caller must skip the activation kernel and the output
+    zeroing itself — see
+    ``vllm/model_executor/layers/fused_moe/experts/gfx906_w4a16_moe.py``.
     """
     if b_qzeros is None:
         b_qzeros = _GFX906_EMPTY_INT32
@@ -782,6 +794,9 @@ def moe_gptq_gemm_gfx906(
         mul_topk_weight,
         output_topk,
         zero_offset,
+        act_limit,
+        act_alpha,
+        fused2,
     )
 
 
@@ -805,6 +820,9 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         mul_topk_weight: bool,
         output_topk: int = 0,
         zero_offset: int = 0,
+        act_limit: float = -1.0,
+        act_alpha: float = 1.0,
+        fused2: bool = False,
     ) -> None:
         return
 
@@ -812,7 +830,9 @@ if hasattr(torch.ops, "_rocm_C") and hasattr(
         """Test-only: read-and-reset the M=1 gemm dispatch-path marker set by
         the most recent moe_gptq_gemm_gfx906 call (0 = legacy <1,4> gemm1
         opt-out, 1 = v2 512-thread gemm2, 2 = legacy <1,4> gemm2 fallback,
-        3 = default <1,2> gemm1). The M=1 kernels are atomic-accumulated and
+        3 = default <1,2> gemm1, 4 = v2 gemm1 direct-store, 5 = v3 single-CTA
+        gemm2, 6 = fused act+gemm2+reduce). The M=1 kernels are
+        atomic-accumulated and
         not bit-reproducible run-to-run, so tests use this to verify which
         tile actually ran (see csrc/rocm/moe_q_gemm_gfx906.cu)."""
         return int(torch.ops._rocm_C.take_moe_m1_dispatch_path())
@@ -3449,8 +3469,44 @@ def register_graph_buffers(
     torch.ops._C_custom_ar.register_graph_buffers(fa, handles, offsets)
 
 
-def allocate_shared_buffer_and_handle(size: int) -> tuple[int, torch.Tensor]:
-    return torch.ops._C_custom_ar.allocate_shared_buffer_and_handle(size)
+def allocate_shared_buffer_and_handle(
+    size: int, uncached: bool = True
+) -> tuple[int, torch.Tensor]:
+    """IPC-shareable device allocation.
+
+    `uncached` maps to hipDeviceMallocUncached on ROCm, which upstream needs for
+    *signals* on MI200 but which costs ~3x on cross-link READ bandwidth -- see
+    the comment at the allocation in csrc/custom_all_reduce.cu.
+    """
+    return torch.ops._C_custom_ar.allocate_shared_buffer_and_handle(
+        size, uncached)
+
+
+def set_pull_buffers(fa: int, pull_ptrs: list[int]) -> None:
+    """Hand the gfx906 pull all-reduce its payload slots (one per rank).
+
+    These must come from a CACHED allocation: the payload is streamed once and reads
+    ~3x faster from cached memory, unlike the sequence numbers, which are polled
+    across the link and must stay uncached.
+    """
+    return torch.ops._C_custom_ar.set_pull_buffers(fa, pull_ptrs)
+
+
+def set_pull_stats(fa: int, stats: int) -> None:
+    """Install the device pointer of the gfx906 AR spin counter (ns, per phase).
+
+    Must be called before any CUDA-graph capture: the pointer is baked into the captured
+    launch, so enabling it afterwards silently measures nothing in the replays.
+    """
+    return torch.ops._C_custom_ar.set_pull_stats(fa, stats)
+
+
+def pull_stats_fields(fa: int) -> int:
+    """Number of counter fields the extension was built with.
+
+    Python mirrors the field ORDER in an enum that lives in C++; this is the one piece it
+    can verify, so a mismatch is refused rather than guessed at."""
+    return torch.ops._C_custom_ar.pull_stats_fields(fa)
 
 
 def open_mem_handle(mem_handle: torch.Tensor):

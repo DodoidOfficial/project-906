@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
+import os
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -135,8 +136,20 @@ class DraftModelSpeculator(BaseSpeculator):
         self.vocab_size = self.draft_model_config.get_vocab_size()
         self.dtype = vllm_config.model_config.dtype
         self.use_fp64_gumbel = vllm_config.model_config.use_fp64_gumbel
+        local_argmax_env = os.environ.get("VLLM_GFX906_MTP_LOCAL_ARGMAX")
+        self._auto_local_argmax = (
+            not self.speculative_config.use_local_argmax_reduction
+            and local_argmax_env is None
+            and self.speculative_config.draft_sample_method == "greedy"
+            and not self.speculative_config.enable_adaptive_verification
+        )
         self.use_local_argmax_reduction = (
             self.speculative_config.use_local_argmax_reduction
+            or (
+                local_argmax_env == "1"
+                if local_argmax_env is not None
+                else self._auto_local_argmax
+            )
         )
 
         # DP configuration
@@ -226,6 +239,11 @@ class DraftModelSpeculator(BaseSpeculator):
         )
 
         self.model = self.load_draft_model(target_model, target_attn_layer_names)
+        if self._auto_local_argmax and (
+            self.use_acceptance_estimator
+            or not hasattr(self.model, "get_top_tokens")
+        ):
+            self.use_local_argmax_reduction = False
         self._validate_local_argmax_reduction()
 
         all_attn_layers = get_layers_from_vllm_config(
@@ -313,6 +331,28 @@ class DraftModelSpeculator(BaseSpeculator):
                 if not attn_group.supports_draft_decode_metadata_update
             }
         )
+        # WHICH group refuses matters: the fused-draft path is enabled only if
+        # EVERY group can refresh its metadata in place, so naming the refuser
+        # is what tells us the scope of the DCP work.
+        try:
+            from vllm import gfx906_step_timer as _gst
+            _gst.TIMER.counts["dcp_groups_total"] = sum(
+                len(g) for g in self.attn_groups
+            )
+            _gst.TIMER.counts["dcp_groups_unsupported"] = sum(
+                1
+                for attn_groups in self.attn_groups
+                for attn_group in attn_groups
+                if not attn_group.supports_draft_decode_metadata_update
+            )
+            _gst.TIMER.counts["dcp_unsupported_names"] = "|".join(
+                f"{g.backend.get_name()}"
+                for attn_groups in self.attn_groups
+                for g in attn_groups
+                if not g.supports_draft_decode_metadata_update
+            )
+        except Exception:
+            pass
         self.supports_decode_metadata_update = not unsupported_backends
         if unsupported_backends:
             logger.info_once(

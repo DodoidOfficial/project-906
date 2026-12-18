@@ -71,6 +71,33 @@ class GlmMoeDsaForCausalLM(VerifyAndUpdateConfig):
         )
 
 
+class Glm5NextConfig(VerifyAndUpdateConfig):
+    """GLM-5.3-Flash config hook.
+
+    Historically this rejected ``--pipeline-parallel-size > 1``: Glm5Next*
+    declared ``SupportsPP`` but implemented no ``make_empty_intermediate_tensors``
+    and dropped the deferred mHC ``post``/``comb`` state at the PP boundary.
+    That is now fixed (cherry-pick of upstream #66828 + #57639): Glm5NextModel
+    implements ``make_empty_intermediate_tensors`` and ``forward`` propagates
+    ``post``/``comb`` across ranks, so PP is accepted.
+
+    On gfx906 with DCP, query replication (qrep) is the default: it removes the
+    per-layer query exchange without changing the model weights or quantization.
+    ``VLLM_DCP_Q_REPLICATE=0`` (or ``--dcp-q-replicate false``) opts out.
+    """
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.platforms import current_platform
+
+        if current_platform.is_rocm():
+            # Keep the tested ag_rs combine (a2a measured slightly slower on
+            # GLM5Next); qrep is the default decode/prefill query path.
+            vllm_config.parallel_config.set_dcp_defaults(
+                comm_backend="ag_rs", q_replicate=True
+            )
+
+
 class Ernie4_5_VLMoeForConditionalGenerationConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -1118,6 +1145,9 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Gemma4ForCausalLM": Gemma4Config,
     "Gemma4ForConditionalGeneration": Gemma4Config,
     "Gemma4UnifiedForConditionalGeneration": Gemma4Config,
+    "Glm5NextForCausalLM": Glm5NextConfig,
+    "Glm5NextForConditionalGeneration": Glm5NextConfig,
+    "Glm5NextMTPModel": Glm5NextConfig,
     "GlmMoeDsaForCausalLM": GlmMoeDsaForCausalLM,
     "GptOssForCausalLM": GptOssForCausalLMConfig,
     "LongcatFlashNgramForCausalLM": LongcatFlashNgramForCausalLMConfig,

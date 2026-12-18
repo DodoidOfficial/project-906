@@ -1001,6 +1001,26 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
         min(runner.max_num_reqs, runner.compilation_config.max_cudagraph_capture_size)
         or 1
     )
+    # Hierarchical allocation groups small blocks into parents of N, and a mamba
+    # state needs a whole parent (N consecutive ids), so a probe config smaller
+    # than N cannot form one. Raise the floor to a whole number of parents. The
+    # factor is read from the SPECS: the worker's cache_config does not carry it.
+    _lbf = max(
+        (int(getattr(sp, "large_block_factor", 1) or 1)
+         for sp in kv_cache_spec.values()),
+        default=1,
+    )
+    if _lbf > 1:
+        # `min_blocks` is "one block per sequence" in SMALL units, and it is
+        # derived from max_num_reqs AND the capture list. Hierarchically a
+        # sequence needs one parent PER MAMBA STATE (1 + num_spec tokens), plus
+        # one parent for the null block, and the count must cover max_num_reqs --
+        # measured: the probe pool was sized from the capture list while the
+        # capture run allocates per max_num_reqs, so it overran.
+        _spec = getattr(runner, "speculative_config", None)
+        _n_spec = int(getattr(_spec, "num_speculative_tokens", 0) or 0)
+        _parents = int(runner.max_num_reqs) * (1 + _n_spec) + 1
+        min_blocks = max(_parents, -(-min_blocks // _lbf) + 1) * _lbf
     saved_override = runner.cache_config.num_gpu_blocks_override
     runner.cache_config.num_gpu_blocks_override = min_blocks
     try:
