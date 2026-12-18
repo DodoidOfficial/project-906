@@ -61,16 +61,49 @@ def ws():
         reset_workspace_manager()
 
 
+def _preshuffle_index(block_size: int, head_dim: int, device) -> torch.Tensor:
+    """Flat cache position of logical (token, dim) under the 16x16 tile shuffle.
+
+    This is the convention `kpool_compress._cache_k_offset` writes and
+    `_mqa_logits_paged_tiled_kernel` reads when `PRESHUFFLE` is on, which the
+    kernel selects whenever `block_size > 1`:
+
+        off = (t//16)*16*head_dim + (d//16)*16*16 + (t%16)*16 + (d%16)
+
+    Added 2026-11-30: the reference below is written in LOGICAL (token, dim)
+    order, so the packing has to carry the layout convention. Without this the
+    gate compares a flat write against a preshuffled read and fails with ~400 %
+    relative error on every case, which is a property of the test, not of the
+    kernel (commit 4e5fa35a60 turned `use_preshuffle = block_size > 1` on and
+    this gate never learned about it).
+    """
+    t = torch.arange(block_size, device=device)[:, None]
+    d = torch.arange(head_dim, device=device)[None, :]
+    return ((t // 16) * 16 * head_dim + (d // 16) * 16 * 16
+            + (t % 16) * 16 + (d % 16))
+
+
 def _pack(vals_e4m3: torch.Tensor, scales: torch.Tensor,
-          block_size: int) -> torch.Tensor:
+          block_size: int, preshuffle: bool = True) -> torch.Tensor:
     """Build the packed cache the real path uses: per page, block_size*D fp8 value
     bytes, then block_size*4 scale bytes -- reinterpreted as
-    [num_blocks, block_size, 1, D+4] uint8."""
+    [num_blocks, block_size, 1, D+4] uint8.
+
+    `preshuffle` defaults to True because that is what the kernel does for every
+    block_size > 1 (the shipped config uses 128). See `_preshuffle_index`.
+    """
     nb = vals_e4m3.shape[0]
     page = torch.empty(nb, block_size * (D + 4), dtype=torch.uint8,
                        device=vals_e4m3.device)
-    page[:, : block_size * D] = (vals_e4m3.reshape(nb, block_size * D)
-                                 .view(torch.uint8))
+    vals_u8 = (vals_e4m3.reshape(nb, block_size * D).view(torch.uint8))
+    if preshuffle:
+        perm = (_preshuffle_index(block_size, D, vals_e4m3.device)
+                .reshape(1, -1).expand(nb, -1))
+        laid_out = torch.empty_like(vals_u8)
+        laid_out.scatter_(1, perm, vals_u8)
+        page[:, : block_size * D] = laid_out
+    else:
+        page[:, : block_size * D] = vals_u8
     page[:, block_size * D:] = (scales.contiguous().view(torch.uint8)
                                 .reshape(nb, block_size * 4))
     return page.reshape(nb, block_size, 1, D + 4)
@@ -309,6 +342,27 @@ def test_result_is_workspace_owned_and_reused(ws):
     assert not torch.equal(first, first_val), (
         "the second call did not overwrite the first; if that changed on purpose, "
         "delete this test and say why in the commit message")
+
+
+@needs_cuda
+def test_long_context_matches_float64_reference(ws):
+    """The served regime, not just the toy one: ~13 K tokens of context.
+
+    The other cases use 384-token contexts, which verifies the layout but says
+    nothing about addresses at the depth the serving bug appears in. 210 pages *
+    64 = 13,440 tokens, i.e. the size of the 16 K binding probe's prompt, where
+    this kernel is the one scoring the decode steps that answer the question.
+    """
+    block_size = 64
+    pages = 210
+    cache, vals, scales, ctx, bt, max_len = _make(
+        block_size, 1, 1, pages_per_seq=pages)
+    q, w = _q_w(1, 1)
+    got = R.fp8_paged_mqa_logits_tiled(q, cache, w, ctx, bt, max_len)
+    ref = _reference(q, vals, scales, ctx.reshape(-1), bt, block_size, max_len, w)
+    _check(got, ref, f"long ctx {max_len} bs={block_size}")
+    assert int(torch.isfinite(got).sum()) == max_len, (
+        f"{int(torch.isfinite(got).sum())} finite scores, expected {max_len}")
 
 
 @needs_cuda

@@ -585,3 +585,64 @@ def test_rocm_unquantized_gemm_fp32_m_not_div4_stays_triton(monkeypatch):
     llmm1_mock.assert_not_called()
     triton_mock.assert_called_once()
     assert torch.allclose(out, ref, atol=1e-3, rtol=1e-3)
+
+
+# --- M=2..16 GEMV split-K chunk selection -------------------------------------------
+# `_gemv_m4_kchunk` decides KSPLIT for every dense projection on the spec-decode path.
+# Measured at rows=3 / hidden 4096 in a captured graph, split-K never pays: at
+# K=4096, N=512 it is 2.77x slower (63.4 -> 22.9 us) because a split run also needs a
+# pre-zeroed output and a CAS epilogue. These tests pin the rule and the invariants the
+# kernel's TORCH_CHECKs depend on.
+
+LEGAL = (512, 1024, 2048, 4096)
+
+
+def test_gemv_m4_kchunk_default_rule_is_unchanged(monkeypatch):
+    monkeypatch.delenv("VLLM_GFX906_GEMVM_KC", raising=False)
+    monkeypatch.delenv("VLLM_GFX906_GEMVM_KC_NOSPLIT", raising=False)
+    assert utils._gemv_m4_kchunk(4096) == 2048
+    assert utils._gemv_m4_kchunk(2048) == 2048
+    assert utils._gemv_m4_kchunk(1024) == 1024
+    assert utils._gemv_m4_kchunk(512) == 512
+
+
+def test_gemv_m4_kchunk_nosplit_is_the_largest_legal_single_pass(monkeypatch):
+    monkeypatch.delenv("VLLM_GFX906_GEMVM_KC", raising=False)
+    monkeypatch.setenv("VLLM_GFX906_GEMVM_KC_NOSPLIT", "1")
+    assert utils._gemv_m4_kchunk(4096) == 4096
+    assert utils._gemv_m4_kchunk(2048) == 2048
+    assert utils._gemv_m4_kchunk(1024) == 1024
+    assert utils._gemv_m4_kchunk(512) == 512
+    # the property the win rests on: no split, ever
+    for k in (512, 1024, 2048, 4096):
+        assert k % utils._gemv_m4_kchunk(k) == 0
+        assert utils._gemv_m4_kchunk(k) == k
+
+
+def test_gemv_m4_kchunk_explicit_override_and_its_refusals(monkeypatch):
+    monkeypatch.setenv("VLLM_GFX906_GEMVM_KC_NOSPLIT", "1")
+    monkeypatch.setenv("VLLM_GFX906_GEMVM_KC", "1024")
+    assert utils._gemv_m4_kchunk(4096) == 1024  # explicit wins over nosplit
+    # a chunk that does not divide K is refused, and the fallback is the nosplit rule
+    monkeypatch.setenv("VLLM_GFX906_GEMVM_KC", "4096")
+    assert utils._gemv_m4_kchunk(1024) == 1024
+    # an illegal value is ignored rather than passed to the kernel (it TORCH_CHECKs)
+    monkeypatch.setenv("VLLM_GFX906_GEMVM_KC", "777")
+    assert utils._gemv_m4_kchunk(4096) in LEGAL
+    monkeypatch.setenv("VLLM_GFX906_GEMVM_KC", "not-a-number")
+    assert utils._gemv_m4_kchunk(4096) in LEGAL
+
+
+def test_gemv_m4_kchunk_is_always_kernel_legal(monkeypatch):
+    """Whatever the flags say, the value must satisfy the kernel's contract:
+    one of {512,1024,2048,4096} and a divisor of K -- otherwise the launcher aborts
+    mid-serving instead of returning None."""
+    for env in ({}, {"VLLM_GFX906_GEMVM_KC_NOSPLIT": "1"}, {"VLLM_GFX906_GEMVM_KC": "512"}):
+        for k, v in env.items():
+            monkeypatch.setenv(k, v)
+        for k in (512, 1024, 2048, 4096, 8192):
+            kc = utils._gemv_m4_kchunk(k)
+            assert kc in LEGAL, (env, k, kc)
+            assert k % kc == 0, (env, k, kc)
+        monkeypatch.delenv("VLLM_GFX906_GEMVM_KC_NOSPLIT", raising=False)
+        monkeypatch.delenv("VLLM_GFX906_GEMVM_KC", raising=False)
