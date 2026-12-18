@@ -82,6 +82,19 @@ __device__ __forceinline__ void gfx906_dot4_i8_ilp4(
   acc3 += r3;
 }
 
+// Direct-accumulate form: acc = dot4(a, b) + acc in one instruction, with the
+// accumulator used as the VOP3 src0 addend. Avoids the extra 4 vector adds per
+// ilp4 call that the =v(0) form needs.
+__device__ __forceinline__ void gfx906_dot4_i8_ilp4_acc(
+    int32_t wa0, int32_t wb0, int32_t wa1, int32_t wb1,
+    int32_t wa2, int32_t wb2, int32_t wa3, int32_t wb3,
+    int32_t& acc0, int32_t& acc1, int32_t& acc2, int32_t& acc3) {
+  asm volatile("v_dot4_i32_i8 %0, %1, %2, %0" : "+v"(acc0) : "v"(wa0), "v"(wb0));
+  asm volatile("v_dot4_i32_i8 %0, %1, %2, %0" : "+v"(acc1) : "v"(wa1), "v"(wb1));
+  asm volatile("v_dot4_i32_i8 %0, %1, %2, %0" : "+v"(acc2) : "v"(wa2), "v"(wb2));
+  asm volatile("v_dot4_i32_i8 %0, %1, %2, %0" : "+v"(acc3) : "v"(wa3), "v"(wb3));
+}
+
 // ---------------------------------------------------------------------------
 // Converting the checkpoint's packed int4 weights into int8 dot operands.
 //

@@ -123,6 +123,22 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
       "dense_gemv_i8_m4_gfx906(Tensor weight, Tensor scale, Tensor x, int kchunk) -> Tensor");
   rocm_ops.impl("dense_gemv_i8_m4_gfx906", torch::kCUDA, &dense_gemv_i8_m4_gfx906);
 
+  // W4A8 dense GEMV/GEMM for gfx906 (group size 128, Exllama-shuffled int4
+  // weights, dynamically quantised int8 activations, v_dot4_i32_i8).
+  rocm_ops.def(
+      "w4a8_dense_gfx906(Tensor x, Tensor wq, Tensor ws, Tensor? wz, int gs, int ksplit) -> Tensor");
+  rocm_ops.impl("w4a8_dense_gfx906", torch::kCUDA, &w4a8_dense_gfx906);
+
+  rocm_ops.def(
+      "w4a8_single_gemm_gfx906(Tensor weight_tile, Tensor weight_scale, Tensor x) -> Tensor");
+  rocm_ops.impl("w4a8_single_gemm_gfx906", torch::kCUDA,
+                &w4a8_single_gemm_gfx906);
+
+  rocm_ops.def(
+      "moe_gptq_gemm_w4a8_gfx906(Tensor a, Tensor! c, Tensor b_q_weight, Tensor b_scales, Tensor b_qzeros, Tensor topk_weights, Tensor sorted_token_ids, Tensor expert_ids, Tensor num_tokens_post_padded, int top_k, int block_size_m, bool mul_topk_weight, int output_topk, int zero_offset) -> ()");
+  rocm_ops.impl("moe_gptq_gemm_w4a8_gfx906", torch::kCUDA,
+                &moe_gptq_gemm_w4a8_gfx906);
+
   rocm_ops.def(
       "mla_sparse_paged_prefill_gfx906(Tensor q, Tensor kv_c_cache, Tensor logical_indices, Tensor block_table, Tensor token_to_req) -> Tensor");
   rocm_ops.impl("mla_sparse_paged_prefill_gfx906", torch::kCUDA,

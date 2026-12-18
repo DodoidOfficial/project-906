@@ -87,6 +87,36 @@ torch::Tensor dense_gemv_i8_gfx906(torch::Tensor weight, torch::Tensor scale,
 torch::Tensor dense_gemv_i8_m4_gfx906(torch::Tensor weight, torch::Tensor scale,
                                       torch::Tensor x, int64_t kchunk);
 
+// W4A8 dense GEMV/GEMM for gfx906 (GPTQ/Exllama-shuffled int4 weights, group
+// size 128, dynamically quantised int8 activations + v_dot4_i32_i8). x [M,K]
+// fp16, wq [K/8,N] int32, ws [K/128,N] fp16, wz optional [K/128,N/8] int32.
+// Returns out [M,N] fp16. See csrc/rocm/w4a8_gemm_gfx906.cuh.
+torch::Tensor w4a8_dense_gfx906(torch::Tensor x, torch::Tensor wq,
+                                torch::Tensor ws,
+                                std::optional<torch::Tensor> wz, int64_t gs,
+                                int64_t ksplit);
+
+// Single-layout W4A8 dense GEMV/GEMM for gfx906. weight_tile is uint8
+// [K/32, N, 16] (pre-baked nibble tile), weight_scale is fp16 [K/128, N]
+// (per-128-group scales), x is fp16 [M, K]. Returns fp16 [M, N]. Handles all
+// M >= 1 (fused M=1, lane-col M=2..8, rows8 M=9..64, pg44 M>64).
+torch::Tensor w4a8_single_gemm_gfx906(torch::Tensor weight_tile,
+                                      torch::Tensor weight_scale,
+                                      torch::Tensor x);
+
+// W4A8 MoE prefill GEMM (block_size_m=8) for gfx906. Same argument convention
+// as moe_gptq_gemm_gfx906 for the prefill path.
+void moe_gptq_gemm_w4a8_gfx906(torch::Tensor a, torch::Tensor c,
+                               torch::Tensor b_q_weight,
+                               torch::Tensor b_scales, torch::Tensor b_qzeros,
+                               torch::Tensor topk_weights,
+                               torch::Tensor sorted_token_ids,
+                               torch::Tensor expert_ids,
+                               torch::Tensor num_tokens_post_padded,
+                               int64_t top_k, int64_t block_size_m,
+                               bool mul_topk_weight, int64_t output_topk,
+                               int64_t zero_offset);
+
 // M=1 W16A16 dense GEMV for gfx906 (P3-2b; see dense_gemv_gfx906.cu).
 // weight [N, K] row-major fp16, x [1, K] fp16, kchunk 512|1024|2048|4096 (divides K).
 // Returns out [1, N] fp16.

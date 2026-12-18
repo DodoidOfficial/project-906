@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+import os
+
 import torch
 
 from vllm import _custom_ops as ops
@@ -47,6 +49,57 @@ def _gfx906_w4_skinny(
         return None
     kw = 256 if (k % 1024 == 0 and n >= 8192) else 128
     return torch.ops.gfx906_skinny.w4gemm(x.contiguous(), w_q, w_zp, w_s, kw, 14)
+
+
+def _gfx906_w4a8_dense(
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    w_zp: torch.Tensor | None,
+    w_s: torch.Tensor,
+    group_size: int,
+) -> torch.Tensor | None:
+    """Shape-gated gfx906 W4A8 dense GEMM (v_dot4_i32_i8, gs=128, M=2..4).
+
+    Measured wins over Exllama W4A16 on the decode verify shapes: M=2..4 with
+    N<=4096 (1.2-1.8x on N=1536/2048/4096; M=1 and large-N streaming lose and
+    stay on Exllama). VLLM_GFX906_W4A8_DENSE=0 is the kill switch.
+    """
+    if os.environ.get("VLLM_GFX906_W4A8_DENSE", "1")[:1] != "1":
+        return None
+    if not on_gfx906() or not hasattr(
+        torch.ops._rocm_C, "w4a8_dense_gfx906"
+    ):
+        return None
+    if group_size != 128:
+        return None
+    if x.dtype != torch.float16 or w_q.dtype != torch.int32 or w_s.dtype != torch.float16:
+        return None
+    if x.dim() != 2 or w_q.dim() != 2 or w_s.dim() != 2:
+        return None
+    m, k = x.shape
+    n = w_q.shape[1]
+    if not (2 <= m <= 4 and k % 128 == 0 and n % 64 == 0 and n <= 4096):
+        return None
+    groups = k // 128
+    ksplit = groups // 4 if groups % 4 == 0 else 1
+    if groups % ksplit != 0 or (groups // ksplit) % 4 != 0:
+        return None
+    wz = None
+    if w_zp is not None and w_zp.numel() > 0:
+        if (
+            w_zp.dtype != torch.int32
+            or not w_zp.is_cuda
+            or not w_zp.is_contiguous()
+            or tuple(w_zp.shape) != (groups, n // 8)
+        ):
+            return None
+        wz = w_zp
+    try:
+        return torch.ops._rocm_C.w4a8_dense_gfx906(
+            x.contiguous(), w_q, w_s, wz, 128, ksplit
+        )
+    except Exception:
+        return None
 
 
 def _gfx906_gptq_gemm_w4_impl(
@@ -206,11 +259,14 @@ class ExllamaLinearKernel(MPLinearKernel):
             else x_2d
         )
 
+        output = None
         if use_v2_format and c.weight_type.size_bits == 4 and c.group_size == 32:
             # Opaque op: the M-dependent kernel choice must happen at run time,
             # not when torch.compile traces this method.
             output = torch.ops.vllm.gfx906_gptq_gemm_w4(x_2d_fp16, w_q, w_zp, w_s)
-        else:
+        elif use_v2_format and c.weight_type.size_bits == 4 and c.group_size == 128:
+            output = _gfx906_w4a8_dense(x_2d_fp16, w_q, w_zp, w_s, c.group_size)
+        if output is None:
             output = ops.gptq_gemm(
                 x_2d_fp16,
                 w_q,

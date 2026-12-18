@@ -3,6 +3,7 @@
 """Utilities for selecting and loading models."""
 
 import inspect
+import os
 import time
 import warnings
 from contextlib import contextmanager, nullcontext
@@ -202,6 +203,18 @@ def process_weights_after_loading(
     # Model-level post-load hook, after the per-layer quant finalize.
     if hasattr(model, "process_weights_after_loading"):
         model.process_weights_after_loading()
+
+    # Experimental load-time W8A16 quantization of selected dense linears.
+    if os.environ.get("VLLM_GFX906_W8_TEST"):
+        from vllm.gfx906_quant_w8 import apply_w8_quant_test
+
+        apply_w8_quant_test(model)
+
+    # Experimental load-time single-layout W4A8 quantization of dense linears.
+    if os.environ.get("VLLM_GFX906_W4A8_TEST"):
+        from vllm.gfx906_quant_w4a8 import apply_w4a8_quant_test
+
+        apply_w4a8_quant_test(model)
 
     # Needed for torchao model reloading via model.reload_weights
     # @kylesayrs @jerryzh168 this can be removed if callers move to `reload_weights`
