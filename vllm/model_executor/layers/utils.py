@@ -741,6 +741,22 @@ def rocm_unquantized_gemm_impl(
         out = _gfx906_skinny8(x, weight)
         if out is not None:
             return out
+        if (
+            os.environ.get("VLLM_GFX906_SKINNY_FP16", "1")[:1] == "1"
+            and x.dtype == torch.float16
+            and weight.dtype == torch.float16
+            and weight.is_contiguous()
+            and 1 <= n <= 9
+            and k % 8 == 0
+            and (k >= 16384 or (n >= 2 and m >= 32768) or (n >= 8 and m >= 4096))
+            and hasattr(torch.ops._rocm_C, "fp16_gemm_skinny_gfx906")
+        ):
+            x_2d = x.reshape(n, k)
+            if not x_2d.is_contiguous():
+                x_2d = x_2d.contiguous()
+            return torch.ops._rocm_C.fp16_gemm_skinny_gfx906(
+                x_2d, weight, None
+            ).reshape(*x.shape[:-1], m)
 
     cu_count = 0
     if not on_gfx906():

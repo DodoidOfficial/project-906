@@ -175,6 +175,46 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("moe_align_block_size_m1_gfx906", torch::kCUDA,
                 &moe_align_block_size_m1_gfx906);
 
+  rocm_ops.def(
+      "fp16_gemm_skinny_gfx906(Tensor x, Tensor w, Tensor? out=None) -> Tensor");
+  rocm_ops.impl("fp16_gemm_skinny_gfx906", torch::kCUDA,
+                &fp16_gemm_skinny_gfx906);
+
+  rocm_ops.def(
+      "fp8_paged_mqa_logits_gfx906_v2(Tensor q, Tensor kv_cache, Tensor weights, Tensor context_lens, Tensor block_tables, Tensor! out, bool preshuffle) -> ()");
+  rocm_ops.impl("fp8_paged_mqa_logits_gfx906_v2", torch::kCUDA,
+                &fp8_paged_mqa_logits_gfx906_v2);
+
+  rocm_ops.def(
+      "top_k_per_row_2048_gfx906(Tensor logits, Tensor row_starts, Tensor row_ends, Tensor! indices, int num_rows, int stride0, int stride1, int topk) -> ()");
+  rocm_ops.impl("top_k_per_row_2048_gfx906", torch::kCUDA,
+                &top_k_per_row_2048_gfx906);
+
+  rocm_ops.def(
+      "mla_sparse_paged_decode_gfx906_v2(Tensor q, Tensor kv_c_cache, Tensor topk_indices, Tensor block_table, float scale) -> (Tensor, Tensor)");
+  rocm_ops.impl("mla_sparse_paged_decode_gfx906_v2", torch::kCUDA,
+                &mla_sparse_paged_decode_gfx906_v2);
+
+  rocm_ops.def(
+      "pack_router_weight_gfx906(Tensor w_gate, int CE=64) -> Tensor");
+  rocm_ops.impl("pack_router_weight_gfx906", torch::kCUDA,
+                &pack_router_weight_gfx906);
+
+  rocm_ops.def(
+      "router_gemm_topk_gfx906(Tensor x, Tensor w_gate, Tensor e_bias, int topk, float routed_scaling_factor, bool renormalize, Tensor? logits_out=None, int num_experts=-1) -> (Tensor, Tensor)");
+  rocm_ops.impl("router_gemm_topk_gfx906", torch::kCUDA,
+                &router_gemm_topk_gfx906);
+
+  rocm_ops.def(
+      "moe_gemm1_m9_gfx906(Tensor x, Tensor w1, Tensor w1_s, Tensor w1_zp, Tensor topk_ids, Tensor? out=None) -> Tensor");
+  rocm_ops.impl("moe_gemm1_m9_gfx906", torch::kCUDA,
+                &moe_gemm1_m9_gfx906);
+
+  rocm_ops.def(
+      "moe_fused2_m9_res_gfx906(Tensor a, Tensor w2, Tensor w2_s, Tensor w2_zp, Tensor topk_w, Tensor topk_ids, float act_limit=-1.0, float act_alpha=1.0, Tensor? residual=None, Tensor? out=None) -> Tensor");
+  rocm_ops.impl("moe_fused2_m9_res_gfx906", torch::kCUDA,
+                &moe_fused2_m9_res_gfx906);
+
   // Custom attention op
   // Compute the attention between an input query and the cached
   // keys/values using PagedAttention.

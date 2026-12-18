@@ -3,6 +3,7 @@
 import functools
 import importlib
 import math
+import os
 from collections.abc import Callable
 from importlib.util import find_spec
 
@@ -1134,15 +1135,29 @@ def fp8_paged_mqa_logits_tiled(
         and kv_cache.shape[3] == 132
         and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906")
     ):
-        torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906(
-            q.view(torch.uint8),
-            kv_cache,
-            weights.reshape(-1, heads),
-            ctx.reshape(-1),
-            block_tables.contiguous(),
-            out,
-            use_preshuffle,
-        )
+        if (
+            os.environ.get("VLLM_GFX906_PAGED_MQA_V2", "1")[:1] == "1"
+            and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906_v2")
+        ):
+            torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906_v2(
+                q.view(torch.uint8),
+                kv_cache,
+                weights.reshape(-1, heads),
+                ctx.reshape(-1),
+                block_tables.contiguous(),
+                out,
+                use_preshuffle,
+            )
+        else:
+            torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906(
+                q.view(torch.uint8),
+                kv_cache,
+                weights.reshape(-1, heads),
+                ctx.reshape(-1),
+                block_tables.contiguous(),
+                out,
+                use_preshuffle,
+            )
         return out
 
     out.fill_(float("-inf"))
@@ -1664,6 +1679,23 @@ def rocm_aiter_sparse_attn_indexer(
                     chunk.cu_seqlen_ks,
                     chunk.cu_seqlen_ke,
                     topk_indices,
+                    topk_tokens,
+                )
+            elif (
+                os.environ.get("VLLM_GFX906_TOPK_2048_HIP", "1")[:1] == "1"
+                and topk_tokens == 2048
+                and logits.dtype == torch.float32
+                and logits.stride(1) == 1
+                and hasattr(torch.ops._rocm_C, "top_k_per_row_2048_gfx906")
+            ):
+                torch.ops._rocm_C.top_k_per_row_2048_gfx906(
+                    logits,
+                    chunk.cu_seqlen_ks,
+                    chunk.cu_seqlen_ke,
+                    topk_indices,
+                    num_rows,
+                    logits.stride(0),
+                    logits.stride(1),
                     topk_tokens,
                 )
             else:

@@ -309,9 +309,15 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         # That holds here ONLY because apply() zeroes fused_out and runs gemm2
         # after the activation has fully consumed w1_out — do not reorder.
         # (workspace2 is a separate allocation.)
-        if self._fused2_path(
-            M=M, N=N, K=K, topk=topk, activation=activation,
-            expert_map=None, apply_router_weight_on_input=False,
+        if (
+            self._m6_path(
+                M=M, N=N, K=K, topk=topk, activation=activation,
+                expert_map=None, apply_router_weight_on_input=False,
+            )
+            or self._fused2_path(
+                M=M, N=N, K=K, topk=topk, activation=activation,
+                expert_map=None, apply_router_weight_on_input=False,
+            )
         ):
             # Path 6 (fused act+gemm2+reduce) reads the gemm1 output *while*
             # other CTAs are direct-storing `output`, so the two must not share
@@ -379,6 +385,38 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         except (AttributeError, TypeError):
             return False
         return groups > 0 and (K // groups) % 32 == 0
+
+    def _m6_path(
+        self,
+        *,
+        M: int,
+        N: int,
+        K: int,
+        topk: int,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+    ) -> bool:
+        if os.environ.get("VLLM_GFX906_MOE_M6", "1")[:1] != "1":
+            return False
+        if not (3 <= M <= 4) or K != 4096 or N != 1024 or topk != 8:
+            return False
+        if expert_map is not None or apply_router_weight_on_input or self.zero_offset != 0:
+            return False
+        if activation != MoEActivation.SILU:
+            return False
+        cfg = getattr(self, "activation_config", None)
+        if cfg is None or cfg.beta != 0.0:
+            return False
+        if (
+            (self.quant_config.w1_zp is not None and self.quant_config.w1_zp.numel() != 0)
+            or (self.quant_config.w2_zp is not None and self.quant_config.w2_zp.numel() != 0)
+        ):
+            return False
+        return (
+            hasattr(torch.ops._rocm_C, "moe_gemm1_m9_gfx906")
+            and hasattr(torch.ops._rocm_C, "moe_fused2_m9_res_gfx906")
+        )
 
     def _fused2_path(
         self,
@@ -525,6 +563,56 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         # vllm/gfx906_ablate.py before quoting a number from this arm.
         if _ablate.on("moe_kernels"):
             output.zero_()
+            return
+
+        if self._m6_path(
+            M=M, N=N, K=K, topk=topk, activation=activation,
+            expert_map=expert_map,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        ):
+            em = M * topk
+            empty_zp = torch.empty(
+                0, dtype=torch.int32, device=hidden_states.device
+            )
+            topk_ids_i32 = (
+                topk_ids
+                if topk_ids.dtype == torch.int32
+                else topk_ids.to(torch.int32)
+            )
+            topk_w_f32 = (
+                topk_weights
+                if topk_weights.dtype == torch.float32
+                else topk_weights.to(torch.float32)
+            )
+            w1_out = _resize_cache(workspace2, (em, N))
+            act_cfg = self.activation_config
+            clamp_limit = (
+                -1.0
+                if act_cfg.clamp_limit is None
+                else float(act_cfg.clamp_limit)
+            )
+            with gfx906_step_timer.region("moe_gemm1"):
+                torch.ops._rocm_C.moe_gemm1_m9_gfx906(
+                    hidden_states,
+                    w1,
+                    self.quant_config.w1_scale,
+                    empty_zp,
+                    topk_ids_i32,
+                    w1_out,
+                )
+            with gfx906_step_timer.region("moe_gemm2"):
+                torch.ops._rocm_C.moe_fused2_m9_res_gfx906(
+                    w1_out,
+                    w2,
+                    self.quant_config.w2_scale,
+                    empty_zp,
+                    topk_w_f32,
+                    topk_ids_i32,
+                    clamp_limit,
+                    float(act_cfg.alpha),
+                    None,
+                    output,
+                )
             return
 
         # BM=8 (NPT=2, 3 blocks/CU) beats BM=16 at prefill sizes: measured

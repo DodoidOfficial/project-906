@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, cast
@@ -595,6 +596,78 @@ class MoERunner(MoERunnerInterface):
             assert shared_experts_input is not None
             self._shared_experts(shared_experts_input, order)
 
+    def _try_m6_fused_router(
+        self, hidden_states: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        import os
+        from vllm.model_executor.layers.fused_moe.router.grouped_topk_router import (
+            GroupedTopKRouter,
+        )
+
+        if os.environ.get("VLLM_GFX906_ROUTER_M6", "1")[:1] != "1":
+            return None
+        if not current_platform.is_rocm():
+            return None
+        if (
+            self.gate is None
+            or self._fse_fuse_gate
+            or self.moe_config.dp_size > 1
+            or self.moe_config.is_sequence_parallel
+            or self.routed_experts.quant_method.is_monolithic
+            or not isinstance(self.router, GroupedTopKRouter)
+        ):
+            return None
+        if (
+            hidden_states.dtype != torch.float16
+            or self.gate.weight.dtype != torch.float16
+            or getattr(self.gate, "bias", None) is not None
+            or self.router.num_expert_group != 1
+            or self.router.topk_group != 1
+            or self.router.scoring_func != "sigmoid"
+            or self.router.e_score_correction_bias is None
+            or self.router.skip_padding
+            or not hasattr(torch.ops._rocm_C, "router_gemm_topk_gfx906")
+        ):
+            return None
+        w_packed = getattr(self, "_m6_gate_packed", None)
+        if w_packed is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            w_packed = torch.ops._rocm_C.pack_router_weight_gfx906(
+                self.gate.weight, 64
+            )
+            self._m6_gate_packed = w_packed
+        e_bias = getattr(self, "_m6_e_bias_f32", None)
+        if e_bias is None:
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            e_bias = self.router.e_score_correction_bias.data.to(
+                torch.float32
+            ).contiguous()
+            self._m6_e_bias_f32 = e_bias
+        m = hidden_states.shape[0]
+        if (
+            not (1 <= m <= 9)
+            or hidden_states.dim() != 2
+            or not hidden_states.is_contiguous()
+        ):
+            return None
+        num_experts = int(self.gate.weight.shape[0])
+        topk_weights, topk_ids = torch.ops._rocm_C.router_gemm_topk_gfx906(
+            hidden_states,
+            w_packed,
+            e_bias,
+            int(self.router.top_k),
+            float(self.router.routed_scaling_factor),
+            bool(self.router.renormalize),
+            None,
+            num_experts,
+        )
+        req_dtype = self._quant_method.topk_indices_dtype
+        if req_dtype is not None and topk_ids.dtype != req_dtype:
+            topk_ids = topk_ids.to(req_dtype)
+        return topk_weights, topk_ids
+
     def _apply_quant_method(
         self,
         hidden_states: torch.Tensor,
@@ -602,6 +675,7 @@ class MoERunner(MoERunnerInterface):
         shared_experts_input: torch.Tensor | None,
         input_ids: torch.Tensor | None = None,
         shared_experts_overlapping: bool = False,
+        precomputed_topk: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | UnfinalizedMoEOutput]:
         """Run expert routing and the fused MoE kernel via the quant method.
 
@@ -626,12 +700,15 @@ class MoERunner(MoERunnerInterface):
             )
         else:
             # Modular kernels: select experts first, then call routed_experts
-            topk_weights, topk_ids = self.router.select_experts(
-                hidden_states=hidden_states,
-                router_logits=router_logits,
-                topk_indices_dtype=self._quant_method.topk_indices_dtype,
-                input_ids=input_ids,
-            )
+            if precomputed_topk is not None:
+                topk_weights, topk_ids = precomputed_topk
+            else:
+                topk_weights, topk_ids = self.router.select_experts(
+                    hidden_states=hidden_states,
+                    router_logits=router_logits,
+                    topk_indices_dtype=self._quant_method.topk_indices_dtype,
+                    input_ids=input_ids,
+                )
 
             fused_out = self.routed_experts.forward_modular(
                 x=hidden_states,
@@ -903,7 +980,8 @@ class MoERunner(MoERunnerInterface):
         # If the Runner holds the gate, apply it after the stream sync,
         # so it can run overlapped with the
         # NOTE: in future PR, MoE runner will always hold the gate.
-        if self.gate is not None:
+        precomputed_topk = self._try_m6_fused_router(hidden_states)
+        if self.gate is not None and precomputed_topk is None:
             if self._fse_fuse_gate:
                 self._maybe_fuse_gate_weights()
                 router_logits = dispatch_unquantized_gemm()(
@@ -927,6 +1005,7 @@ class MoERunner(MoERunnerInterface):
                 shared_experts_input=shared_experts_input,
                 input_ids=input_ids,
                 shared_experts_overlapping=shared_experts_overlapping,
+                precomputed_topk=precomputed_topk,
             )
 
             return self._maybe_combine(

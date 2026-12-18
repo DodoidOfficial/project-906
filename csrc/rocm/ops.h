@@ -164,3 +164,38 @@ void fp8_paged_mqa_logits_gfx906(
     torch::Tensor q, torch::Tensor kv_cache, torch::Tensor weights,
     torch::Tensor context_lens, torch::Tensor block_tables,
     torch::Tensor out, bool preshuffle);
+
+torch::Tensor fp16_gemm_skinny_gfx906(
+    torch::Tensor x, torch::Tensor w, std::optional<torch::Tensor> out_opt);
+
+void fp8_paged_mqa_logits_gfx906_v2(
+    torch::Tensor q, torch::Tensor kv_cache, torch::Tensor weights,
+    torch::Tensor context_lens, torch::Tensor block_tables,
+    torch::Tensor out, bool preshuffle);
+
+void top_k_per_row_2048_gfx906(
+    torch::Tensor logits, torch::Tensor row_starts, torch::Tensor row_ends,
+    torch::Tensor indices, int64_t num_rows, int64_t stride0, int64_t stride1,
+    int64_t topk);
+
+std::tuple<torch::Tensor, torch::Tensor> mla_sparse_paged_decode_gfx906_v2(
+    torch::Tensor q, torch::Tensor kv_c_cache, torch::Tensor topk_indices,
+    torch::Tensor block_table, double scale);
+
+at::Tensor pack_router_weight_gfx906(const at::Tensor& w_gate, int64_t CE);
+
+std::tuple<at::Tensor, at::Tensor> router_gemm_topk_gfx906(
+    const at::Tensor& x, const at::Tensor& w_gate, const at::Tensor& e_bias,
+    int64_t topk, double routed_scaling_factor, bool renormalize,
+    std::optional<at::Tensor> logits_opt, int64_t num_experts);
+
+at::Tensor moe_gemm1_m9_gfx906(
+    const at::Tensor& x, const at::Tensor& w1, const at::Tensor& w1_s,
+    const at::Tensor& w1_zp, const at::Tensor& topk_ids,
+    std::optional<at::Tensor> out_opt);
+
+at::Tensor moe_fused2_m9_res_gfx906(
+    const at::Tensor& a, const at::Tensor& w2, const at::Tensor& w2_s,
+    const at::Tensor& w2_zp, const at::Tensor& topk_w,
+    const at::Tensor& topk_ids, double act_limit, double act_alpha,
+    std::optional<at::Tensor> residual_opt, std::optional<at::Tensor> out_opt);

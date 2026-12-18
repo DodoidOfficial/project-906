@@ -13,6 +13,7 @@ Opt-in: selected only when ``VLLM_GLM5NEXT_DENSE_MLA`` is off and
 """
 import functools
 import math
+import os
 from typing import Any
 
 import torch
@@ -765,13 +766,25 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
                 0, attn_metadata.req_id_per_token[:B]
             )
             with gfx906_step_timer.region("attn_sparse_decode"):
-                o, lse = torch.ops._rocm_C.mla_sparse_paged_decode_gfx906(
-                    q.contiguous(),
-                    kv_c_and_k_pe_cache,
-                    topk_indices.contiguous(),
-                    bt.contiguous(),
-                    float(self.scale),
-                )
+                if (
+                    os.environ.get("VLLM_GFX906_MLA_SPARSE_DECODE_V2", "1")[:1] == "1"
+                    and hasattr(torch.ops._rocm_C, "mla_sparse_paged_decode_gfx906_v2")
+                ):
+                    o, lse = torch.ops._rocm_C.mla_sparse_paged_decode_gfx906_v2(
+                        q.contiguous(),
+                        kv_c_and_k_pe_cache,
+                        topk_indices.contiguous(),
+                        bt.contiguous(),
+                        float(self.scale),
+                    )
+                else:
+                    o, lse = torch.ops._rocm_C.mla_sparse_paged_decode_gfx906(
+                        q.contiguous(),
+                        kv_c_and_k_pe_cache,
+                        topk_indices.contiguous(),
+                        bt.contiguous(),
+                        float(self.scale),
+                    )
             return o, lse if self.dcp_world_size > 1 else lse.to(q.dtype)
 
         kv_rows, block_stride_rows = flat_kv_row_view(

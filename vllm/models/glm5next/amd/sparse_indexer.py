@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Custom Sparse Attention Indexer layers."""
 
+import os
+
 import torch
 
 import vllm.envs as envs
@@ -753,16 +755,34 @@ def sparse_attn_indexer_kpool(
                 topk_dst.fill_(-1)
             else:
                 assert logits is not None
-                torch.ops._C.top_k_per_row_prefill(
-                    logits,
-                    chunk.cu_seqlen_ks,
-                    chunk.cu_seqlen_ke,
-                    topk_dst,
-                    num_rows,
-                    logits.stride(0),
-                    logits.stride(1),
-                    select_k,
-                )
+                if (
+                    os.environ.get("VLLM_GFX906_TOPK_2048_HIP", "1")[:1] == "1"
+                    and select_k == 2048
+                    and logits.dtype == torch.float32
+                    and logits.stride(1) == 1
+                    and hasattr(torch.ops._rocm_C, "top_k_per_row_2048_gfx906")
+                ):
+                    torch.ops._rocm_C.top_k_per_row_2048_gfx906(
+                        logits,
+                        chunk.cu_seqlen_ks,
+                        chunk.cu_seqlen_ke,
+                        topk_dst,
+                        num_rows,
+                        logits.stride(0),
+                        logits.stride(1),
+                        select_k,
+                    )
+                else:
+                    torch.ops._C.top_k_per_row_prefill(
+                        logits,
+                        chunk.cu_seqlen_ks,
+                        chunk.cu_seqlen_ke,
+                        topk_dst,
+                        num_rows,
+                        logits.stride(0),
+                        logits.stride(1),
+                        select_k,
+                    )
             if dcp_world_size > 1:
                 assert logits is not None
                 _merge_dcp_topk_global(
