@@ -53,6 +53,7 @@ def _get_dspark_parallel_config(
             parallel_config,
             pipeline_parallel_size=1,
             tensor_parallel_size=tensor_parallel_size,
+            decode_context_parallel_size=1,
             enable_elastic_ep=False,
         )
 
@@ -60,6 +61,7 @@ def _get_dspark_parallel_config(
         parallel_config,
         pipeline_parallel_size=1,
         tensor_parallel_size=tensor_parallel_size,
+        decode_context_parallel_size=1,
         enable_eplb=False,
         eplb_config=replace(
             parallel_config.eplb_config,

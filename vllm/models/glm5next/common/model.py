@@ -794,6 +794,8 @@ class Glm5NextDecoderLayer(nn.Module):
 
 
 class Glm5NextModel(nn.Module, EagleModelMixin):
+    supports_aux_hidden_states_over_pp = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
 
@@ -1012,13 +1014,17 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 post = intermediate_tensors.tensors.get("post")
                 comb = intermediate_tensors.tensors.get("comb")
 
+        remote_aux = self.collect_remote_aux_hidden_states(intermediate_tensors)
+
         full_num_tokens = positions.shape[0]
         if self.is_sequence_parallel:
             hidden_states = sp_shard(hidden_states)
 
         aux_hidden_states: list[torch.Tensor] = []
         for idx, layer in enumerate(self._active_layers, start=self.start_layer):
-            if idx in self.aux_hidden_state_layers:
+            if idx in self.aux_hidden_state_layers and (
+                idx != self.start_layer or get_pp_group().is_first_rank
+            ):
                 aux_hidden_state = self._aux_hidden_state(
                     hidden_states, residual, post, comb
                 )
@@ -1029,7 +1035,14 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                 positions, hidden_states, residual, post, comb
             )
 
+        if self.end_layer in self.aux_hidden_state_layers:
+            final_aux = self._aux_hidden_state(hidden_states, residual, post, comb)
+            if self.is_sequence_parallel:
+                final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+            aux_hidden_states.append(final_aux)
+
         if not get_pp_group().is_last_rank:
+            packed_aux = self.pack_local_aux_hidden_states(aux_hidden_states)
             if self._pp_pack_mhc and post is not None:
                 assert comb is not None and residual is not None
                 B = hidden_states.shape[0]
@@ -1042,24 +1055,20 @@ class Glm5NextModel(nn.Module, EagleModelMixin):
                     ],
                     dim=1,
                 )
-                return IntermediateTensors({"mhc_packed": packed})
+                return IntermediateTensors({"mhc_packed": packed, **packed_aux})
             tensors = {"hidden_states": hidden_states, "residual": residual}
             if post is not None:
                 assert comb is not None
                 tensors["post"] = post
                 tensors["comb"] = comb
+            tensors.update(packed_aux)
             return IntermediateTensors(tensors)
-
-        if self.end_layer in self.aux_hidden_state_layers:
-            final_aux = self._aux_hidden_state(hidden_states, residual, post, comb)
-            if self.is_sequence_parallel:
-                final_aux = sp_all_gather(final_aux)[:full_num_tokens]
-            aux_hidden_states.append(final_aux)
 
         if self.is_sequence_parallel:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
 
         hidden_states = self.norm(hidden_states)
+        aux_hidden_states = remote_aux + aux_hidden_states
         if aux_hidden_states:
             return hidden_states, aux_hidden_states
         return hidden_states
