@@ -1,12 +1,19 @@
-# Running & building the gfx906 fork (Debian-native / 8× MI50)
+# Running & building the gfx906 fork (Debian-native, 8× MI50/MI60)
 
 This is the tested recipe for the current 8× MI50/MI60 (`gfx906`) development
-and GLM-5.3-Flash serving configuration. It replaces the older single-MI60
-Docker recipe: upstream and most third-party gfx906 documentation assume AMD's
-ROCm installed under `/opt/rocm`, which no longer supports `gfx906`. On this
-box ROCm comes from **Debian packages** (mixed `forky/sid` + `experimental`,
-installed under `/usr`, with no `/opt/rocm`), and a few host bridges are needed
-to use the community gfx906 PyTorch stack with it.
+and GLM-5.3-Flash serving configuration. Most gfx906 vLLM documentation assumes
+AMD's ROCm installed under `/opt/rocm` (often built from source or modified for
+gfx906). On Debian, ROCm is packaged under `/usr` and a few host bridges are
+needed to use a community gfx906 PyTorch build with it. This page describes
+that setup and the serving configuration used for the fork.
+
+The helper scripts referenced below live in the repository under
+[`tools/gfx906_debian/`](../../tools/gfx906_debian/):
+
+- `env.sh` — environment exports for building/running
+- `bootstrap_debian.sh` — package/shims/venv/build bootstrap (review before running)
+- `build_shims.sh` and `shims/` — sources and build for the two host shims
+- `build_rccl_gfx906.sh` — source build of RCCL for gfx906 (needed for TP > 1)
 
 Verified 2026-12-18 on `glm53-moe-m1-zeros` with the recommended GLM-5.3-Flash
 command below: cold boot from a stopped service reached `/v1/models` and
@@ -20,32 +27,35 @@ command below: cold boot from a stopped service reached `/v1/models` and
 
 | Component | Version / location |
 |---|---|
-| Host | Debian GNU/Linux `forky/sid` (mixed); 8× AMD Instinct MI60/MI50 (`gfx906`), 32 GiB each |
+| Host | Debian GNU/Linux `forky/sid`; 8× AMD Instinct MI60/MI50 (`gfx906`), 32 GiB each |
 | ROCm userspace | Debian packages: HIP runtime `libamdhip64-7 7.2.4-1~exp1`, `hipcc 7.0.2+dfsg-4`, LLVM/Clang `21.1.8`, rocBLAS/hipBLAS/hipBLASLt/rocFFT/hipFFT/hipRAND/rocRAND/hipSPARSE/hipSOLVER/hipSPARSELt `7.2.4`, HSA runtime `7.2.4`, `rocm-device-libs-21`; prefix `/usr` |
-| PyTorch stack | `torch 2.13.0+gfx906` (`torch.version.hip == 7.14.60850`), `triton 3.8.0`, `flash_attn 2.8.3` (Triton-only), `amdsmi 26.5.0`, copied from the `unverbraucht/vllm-gfx906:0.31.0-rocm-7.14` image |
-| Python | `3.12.16` in repo-local `.venv` |
-| vLLM | `0.31.0` editable install, extensions built in-tree |
-| Local RCCL | upstream `ROCm/RCCL` tag `rocm-7.2.4` built for `gfx906` in `~/local/rccl-gfx906` |
+| PyTorch stack | `torch 2.13.0+gfx906` (`torch.version.hip == 7.14.60850`), `triton 3.8.0`, `flash_attn 2.8.3` (Triton-only), `amdsmi 26.5.0`, from a community gfx906 ROCm 7.14 image (`unverbraucht/vllm-gfx906:0.31.0-rocm-7.14` was used for testing; set `TORCH_SRC_IMG` to use another image with the same Python package layout) |
+| Python | `3.12` in a repo-local `.venv` |
+| vLLM | editable install, extensions built in-tree |
+| Local RCCL | upstream `ROCm/RCCL` tag `rocm-7.2.4` built for `gfx906` (see below; required for TP > 1) |
 
 Debian's own `python3-torch` is CPU-only. The gfx906 `torch`/`triton`/`flash_attn`
-stack here is the community wheel set from the Docker image above; do not
-replace it with Debian's Python torch package.
+stack must come from a gfx906 ROCm 7.14 build; do not replace it with Debian's
+Python torch package.
 
 ## Debian ROCm packages
 
-Enable Debian `experimental` alongside `forky` (on this box it is already in
-`/etc/apt/sources.list`), then install the ROCm stack. The math/comm libraries
-below are the `7.2.4` experimental line that matches `libamdhip64.so.7`:
+Enable Debian `experimental` alongside `forky` (for example, add
+`deb http://deb.debian.org/debian experimental main contrib non-free` to apt
+sources), then install the ROCm stack. The math/comm libraries below are the
+`7.2.4` experimental line that matches `libamdhip64.so.7`:
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
-  git cmake ninja-build ccache curl rsync python3-venv \
+  build-essential gcc g++ git cmake ninja-build ccache curl rsync \
+  python3-venv python3-numba python3-numpy pkg-config \
   hipcc hipify-perl rocm-cmake rocm-core rocminfo rocm-smi \
   clang-21 llvm-21 llvm-21-dev rocm-device-libs-21 \
   libamdhip64-dev libhiprtc7 libamd-comgr-dev \
   libhsa-runtime-dev libhsa-runtime64-1 libhsakmt1 \
-  libnuma-dev libdrm-dev libsqlite3-dev libfmt-dev
+  libnuma-dev libdrm-dev libsqlite3-dev libfmt-dev \
+  libboost-atomic1.92.0
 
 sudo apt-get install -y --no-install-recommends -t experimental \
   libhipblas3 libhipblas-dev libhipblaslt1 libhipblaslt-dev \
@@ -59,24 +69,22 @@ sudo apt-get install -y --no-install-recommends -t experimental \
   librocprofiler-register-0-dev
 ```
 
-`libmiopen1` is needed by the gfx906 torch stack's `dlopen` fallback, but on
-Debian its `libboost-atomic1.90.0` dependency conflicts with the current Boost
-1.92 suite; see the MIOpen bridge below. The workstation's bootstrap script,
-kept outside the repo at `~/vllm-native-setup.sh`, records the package,
-venv, and shim steps used to bring this host up (adjust it if Debian's
-experimental dependency resolution changes).
+`tools/gfx906_debian/bootstrap_debian.sh` performs these steps together with
+the host bridges and venv setup below. Adjust package names if a later Debian
+upload changes them; the package versions above are the tested set.
 
 ## Required Debian bridges
 
-### 1. `/opt/rocm`-shaped CMake prefix: `~/rocm-debian`
+### 1. `/opt/rocm`-shaped CMake prefix (`$HOME/rocm-debian`)
 
 PyTorch's/vLLM's CMake `FindHIP` expects `${ROCM_PATH}/lib/llvm` and
-`${ROCM_PATH}/amdgcn/bitcode`, while Debian puts them under `/usr/lib/llvm-21`
-and `/usr/lib/llvm-21/lib/clang/21/amdgcn/bitcode`. Create a symlink farm:
+`${ROCM_PATH}/amdgcn/bitcode`, while Debian puts them under
+`/usr/lib/llvm-21` and `/usr/lib/llvm-21/lib/clang/21/amdgcn/bitcode`. Create a
+symlink farm:
 
 ```bash
 R=$HOME/rocm-debian
-mkdir -p "$R/lib" "$R/include" "$R/bin" "$R/amdgcn"
+mkdir -p "$R/lib/cmake/rocm_smi" "$R/include" "$R/bin" "$R/amdgcn"
 ln -sfn /usr/lib/llvm-21 "$R/lib/llvm"
 ln -sfn /usr/lib/llvm-21/lib/clang/21/amdgcn/bitcode "$R/amdgcn/bitcode"
 ln -sfn /usr/include "$R/include"
@@ -85,87 +93,126 @@ for so in libamdhip64 libhipblas libhipblaslt librocblas libhiprtc \
           libhiprtc-builtins libroctx64; do
   ln -sfn "/usr/lib/x86_64-linux-gnu/$so.so" "$R/lib/$so.so"
 done
+# Map PyTorch's expected rocm_smi64 target onto Debian's libamd_smi:
+ln -sfn /usr/lib/x86_64-linux-gnu/libamd_smi.so "$R/lib/libamd_smi.so"
+ln -sfn /usr/lib/x86_64-linux-gnu/libamd_smi.so "$R/lib/librocm_smi64.so"
+cat > "$R/lib/cmake/rocm_smi/rocm_smi-config.cmake" <<'CMAKE'
+if(NOT TARGET rocm_smi64)
+  add_library(rocm_smi64 SHARED IMPORTED)
+  set_target_properties(rocm_smi64 PROPERTIES
+    IMPORTED_LOCATION "/usr/lib/x86_64-linux-gnu/libamd_smi.so"
+    INTERFACE_INCLUDE_DIRECTORIES "/usr/include")
+endif()
+set(rocm_smi_FOUND TRUE)
+CMAKE
 ```
 
-The full bootstrap also creates `lib/cmake/rocm_smi/rocm_smi-config.cmake`,
-which maps PyTorch's expected `rocm_smi64` CMake target onto Debian's
-`libamd_smi.so` (`librocm_smi64.so` is legacy). See
-`~/vllm-native-setup.sh` for the complete file list.
+Use `$HOME/rocm-debian` (or another directory you choose) as the build-time
+`ROCM_PATH`; it is not meant to be the runtime `ROCM_PATH`.
 
-Debian's HIP is not under `/opt/rocm` and the `/opt/rocm` ROCm 7.14 runtime
-layout does not apply. Do **not** set `HSA_OVERRIDE_GFX_VERSION` on this stack —
-`gfx906` is native in LLVM 21/the Debian ROCm packages.
+Debian's HIP is not under `/opt/rocm`. Do **not** set
+`HSA_OVERRIDE_GFX_VERSION` on this stack — `gfx906` is native in LLVM 21 and
+the Debian ROCm packages.
 
-### 2. Host shims in `/usr/local/lib`
+### 2. Host shims in `/usr/local/lib` (sources in `tools/gfx906_debian/shims/`)
 
-Three gaps are filled outside the repo:
+Debian's ROCm packages are missing two things a gfx906 PyTorch build links
+against. Build and install the shims with:
 
-- **`librocprofiler-sdk.so.1`** — Debian has no `rocprofiler-sdk` package, but
-  `libtorch_cpu.so` has a hard `DT_NEEDED` on it. A no-op provider in
-  `/usr/local/lib` makes torch import and reports profiling unavailable.
-  Consequence: native `rocprofv3`/rocprofiler-sdk attribution does **not**
-  work on this Debian stack (the Debian HSA/HIP runtime is not linked to
+```bash
+sudo tools/gfx906_debian/build_shims.sh /tmp/gfx906-shims /usr/local/lib
+```
+
+This compiles two small libraries from the checked-in sources:
+
+- **`librocprofiler-sdk.so.1`** from
+  `tools/gfx906_debian/shims/rocprofiler_sdk_stub.c`. Debian has no
+  `rocprofiler-sdk` package (only `librocprofiler-register`), but
+  `libtorch_cpu.so` has a hard `DT_NEEDED` on `librocprofiler-sdk.so.1` and
+  imports 19 `rocprofiler_*` entry points, so `import torch` fails without a
+  provider. The stub exports those entry points and returns
+  `ROCPROFILER_STATUS_ERROR` ("unavailable") to PyTorch, and also implements
+  `rocprofiler_set_api_table` so rocprofiler-register clients built with
+  `RCCL_ROCPROFILER_REGISTER=ON` do not abort. Profiling stays disabled.
+  Consequence: native `rocprofv3`/rocprofiler-sdk attribution does not work on
+  this Debian stack (the Debian HSA/HIP runtime is not linked to
   rocprofiler-register, so even a source-built `rocprofv3` collects zero
   records). Use the in-tree step timer, host timer, skew logs, and
   CUDA-event/HIP-trace methods instead; see
   [`diagnostics.md`](diagnostics.md).
-- **`libgfx906-nccl-shim.so`** — the gfx906 torch build links six newer NCCL
-  entry points (`ncclCommResume`, `ncclCommSuspend`, `ncclCommMemStats`,
-  `ncclSignal`, `ncclWaitSignal`, `ncclPutSignal`, plus `ncclCommDump`) that
-  Debian's `librccl 7.2.4` does not export. Build a tiny stub returning
-  `ncclResult_t NOT_SUPPORTED` and preload it via `LD_PRELOAD` (see the env
-  block below). Without this, `import torch` fails with
-  `undefined symbol: ncclCommResume`.
-- **MIOpen / Boost compatibility** — Debian's experimental `libmiopen1`
-  depends on `libboost-atomic1.90.0`, while this suite ships Boost 1.92.
-  Extract the runtime directly from the experimental `.deb` if apt refuses the
-  boost dependency, then add a local compatibility symlink:
+  The build command is also:
+  `cc -O2 -fPIC -shared -Wall -Wl,-soname,librocprofiler-sdk.so.1 -o librocprofiler-sdk.so.1.0.0 tools/gfx906_debian/shims/rocprofiler_sdk_stub.c`,
+  then install the file to `/usr/local/lib/` and point
+  `librocprofiler-sdk.so.1` at it.
+- **`libgfx906-nccl-shim.so`** from
+  `tools/gfx906_debian/shims/nccl_shim.cc`. The gfx906 torch build links seven
+  newer NCCL entry points removed from/absent in Debian's `librccl 7.2.4`:
+  `ncclCommResume`, `ncclCommSuspend`, `ncclCommMemStats`, `ncclSignal`,
+  `ncclWaitSignal`, `ncclPutSignal`, and C++ `ncclCommDump`. The shim returns
+  `ncclInvalidUsage` for those torch-side calls; actual collectives still use
+  Debian/locally built `librccl.so.1`. Preload it via `LD_PRELOAD` (the env
+  script does this); without it, `import torch` fails with
+  `undefined symbol: ncclCommResume`. Build command:
+  `c++ -O2 -fPIC -shared -Wall -Wl,-soname,libgfx906-nccl-shim.so -o libgfx906-nccl-shim.so tools/gfx906_debian/shims/nccl_shim.cc`.
 
-  ```bash
-  cd /tmp && apt-get download -t experimental libmiopen1
-  dpkg -x libmiopen1_*_amd64.deb /tmp/mio
-  sudo cp /tmp/mio/usr/lib/x86_64-linux-gnu/libMIOpen.so.1.0 \
-           /usr/lib/x86_64-linux-gnu/
-  sudo ln -sf libMIOpen.so.1.0 /usr/lib/x86_64-linux-gnu/libMIOpen.so.1
-  sudo ln -sf /usr/lib/x86_64-linux-gnu/libboost_atomic.so.1.92.0 \
-              /usr/local/lib/libboost_atomic.so.1.90.0
-  sudo ldconfig
-  ```
+MIOpen is needed by the torch stack's `dlopen` fallback, but Debian's
+experimental `libmiopen1` depends on `libboost-atomic1.90.0` while the current
+suite ships Boost 1.92. Extract the MIOpen runtime from the `.deb` if apt
+refuses the dependency, and provide the compatibility symlink:
 
-  (and make sure `libMIOpen.so.1` is on the loader path).
+```bash
+cd /tmp && apt-get download -t experimental libmiopen1
+dpkg -x libmiopen1_*_amd64.deb /tmp/mio
+sudo install -m 644 "$(find /tmp/mio -name libMIOpen.so.1.0 | head -1)" \
+     /usr/lib/x86_64-linux-gnu/
+sudo ln -sfn libMIOpen.so.1.0 /usr/lib/x86_64-linux-gnu/libMIOpen.so.1
+sudo ln -sfn /usr/lib/x86_64-linux-gnu/libboost_atomic.so.1.92.0 \
+     /usr/local/lib/libboost_atomic.so.1.90.0
+sudo ldconfig
+```
 
 ### 3. Real gfx906 RCCL (required for TP > 1)
 
 Debian's `librccl1 7.2.4-1~exp3` contains no usable `gfx906` device code: the
 first collective fails (`hipFuncGetAttributes -> hipErrorInvalidKernelFile`,
 then a segfault in `hipExtLaunchKernel`). Single-GPU runs work; TP=4 serving
-does not. Upstream RCCL supports `gfx906`; build it from source with
-`~/vllm-native/build-rccl-gfx906.sh`:
+does not. Upstream RCCL supports `gfx906`; build it from source with:
 
-- `ROCm/RCCL` tag `rocm-7.2.4`, `GPU_TARGETS=gfx906`, `EXPLICIT_ROCM_VERSION=7.2.4`,
-  `RCCL_ROCPROFILER_REGISTER=OFF` (the no-op profiling stub would otherwise
-  abort it via `rocprofiler_set_api_table`).
-- Build-time only: legacy `rocm_smi` headers/library from a ROCm image at
-  `~/local/rocm-smi-shim` (Debian ships the newer `amd_smi` API).
-- Device-code link uses `lld` and peaks around 9–12 GiB RSS for 20–30 min. Have
-  swap active before building; the script refuses to link without it and kills
-  `lld` if free RAM+swap drops below 2.5 GiB.
-- Output: `~/local/rccl-gfx906/lib/librccl.so.1`. Prepend that directory to
-  `LD_LIBRARY_PATH` (the env script below does this). Debian's `/usr` copy is
-  left untouched.
+```bash
+tools/gfx906_debian/build_rccl_gfx906.sh
+```
+
+Key points (details in the script header):
+
+- Builds `ROCm/RCCL` tag `rocm-7.2.4` with `GPU_TARGETS=gfx906`,
+  `EXPLICIT_ROCM_VERSION=7.2.4`, `RCCL_ROCPROFILER_REGISTER=OFF` (the no-op
+  profiling stub would otherwise reject its API table).
+- Needs legacy `rocm_smi` headers/library at `ROCM_SMI_SHIM`
+  (default `~/local/rocm-smi-shim`): Debian ships only the newer `amd_smi`
+  API. Extract `include/rocm_smi` (and `librocm_smi64.so` if required by your
+  RCCL tree) from any AMD ROCm 7.x image/SDK; RCCL only calls into SMI when
+  `NCCL_USE_ROCM_SMI_LIB=1`, so this is build-time only. The script header
+  shows an example `docker run` from a ROCm image.
+- The device-code link uses `lld` and peaks around 9–12 GiB RSS for 20–30 min.
+  Ensure swap or equivalent headroom is available; the script refuses to link
+  without swap and kills `lld` if free RAM+swap drops below 2.5 GiB.
+- Output: `~/local/rccl-gfx906/lib/librccl.so.1` (override `PREFIX`). The env
+  script prepends that directory to `LD_LIBRARY_PATH` when present; Debian's
+  `/usr` copy is left untouched.
 
 ## Environment
 
-Source the workstation environment (or reproduce the exports below):
+Source the in-repo environment script:
 
 ```bash
-source ~/vllm-native-env.sh
+source tools/gfx906_debian/env.sh
 ```
 
-The essential exports on this box are:
+It exports (for the tested Debian/LLVM-21 layout; override `GFX906_*`
+variables for other Debian releases):
 
 ```bash
-export PATH="$HOME/.local/bin:/home/user/vllm-gfx906-mobydick/.venv/bin:$PATH"
+export PATH="$HOME/.local/bin:$GFX906_REPO_ROOT/.venv/bin:$PATH"
 export ROCM_PATH=/usr
 export HIP_PATH=/usr
 export HIPCXX=/usr/lib/llvm-21/bin/clang
@@ -173,11 +220,9 @@ export HIP_CLANG_PATH=/usr/lib/llvm-21/bin
 export PYTORCH_ROCM_ARCH=gfx906
 export VLLM_GFX906_HIP_LIB_PATH=/usr/lib/x86_64-linux-gnu/libamdhip64.so.7
 export LD_LIBRARY_PATH="/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# plus ~/local/rccl-gfx906/lib when built
 export LD_PRELOAD="/usr/local/lib/libgfx906-nccl-shim.so${LD_PRELOAD:+:$LD_PRELOAD}"
 export FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE
-if [ -f "$HOME/local/rccl-gfx906/lib/librccl.so.1" ]; then
-  export LD_LIBRARY_PATH="$HOME/local/rccl-gfx906/lib:$LD_LIBRARY_PATH"
-fi
 export MAX_JOBS=${MAX_JOBS:-12}
 export CMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE:-Release}
 ```
@@ -186,54 +231,59 @@ Notes:
 
 - `FLASH_ATTENTION_TRITON_AMD_ENABLE=TRUE` must be the bare word `TRUE`, not
   `"TRUE"` (literal quotes fail the strict checks in `vllm/platforms/rocm.py`
-  and the gfx906 flash-attention shim). The venv's `flash_attn` is Triton-only.
-- Do **not** export `ROCM_PATH=$HOME/rocm-debian` in a serving shell; keep that
+  and the gfx906 flash-attention shim). The gfx906 `flash_attn` package is
+  Triton-only.
+- Do not export `ROCM_PATH=$HOME/rocm-debian` in a serving shell; keep that
   override only on the build command. Runtime `ROCM_PATH=/usr` keeps
-  `rocm-smi`/`hipconfig` working.
-- The `.pth` file `docs/gfx906/gfx906-blocking-sync.pth` is installed into the
-  venv's `site-packages/` and flips HIP's device flags to blocking sync before
-  torch initialises; without it TP workers can spin-wait on the host. Re-copy
-  it after recreating the venv.
+  `rocm-smi`/`hipconfig` resolving normally.
+- `docs/gfx906/gfx906-blocking-sync.pth` is installed into the venv's
+  `site-packages/` and flips HIP's device flags to blocking sync before torch
+  initialises; without it TP workers can spin-wait on the host. Re-copy it
+  after recreating the venv.
 - `VLLM_GFX906_HIP_LIB_PATH` points at the real Debian `libamdhip64.so.7` so
-  that the shim can find it before ordinary library resolution.
+  the early HIP shim can find it before ordinary library resolution.
 
 ## Python environment
 
+`tools/gfx906_debian/bootstrap_debian.sh` automates the steps below (and the
+Debian package/shims sections above). The essential manual steps are:
+
 ```bash
-cd ~/vllm-gfx906-mobydick
+cd /path/to/vllm-gfx906-mobydick
 uv venv --python 3.12 .venv
 ```
 
-Install the gfx906 PyTorch stack from the Docker image, not Debian's CPU torch:
+Install the gfx906 PyTorch stack from a gfx906 ROCm 7.14 image, not Debian's
+CPU torch. The tested image is
+`unverbraucht/vllm-gfx906:0.31.0-rocm-7.14`; set `TORCH_SRC_IMG` to use
+another image with the same `/usr/local/lib/python3.12/dist-packages` layout:
 
 ```bash
 mkdir -p ~/gfx906-pkgs
 docker run --rm --entrypoint bash \
   -v ~/gfx906-pkgs:/out \
   unverbraucht/vllm-gfx906:0.31.0-rocm-7.14 -c \
-  'cd /usr/local/lib/python3.12/dist-packages && cp -a torch torchvision torchaudio triton flash_attn* amdsmi torchgen functorch* /out/'
+  'cd /usr/local/lib/python3.12/dist-packages && cp -a torch torchvision torchaudio triton flash_attn* amdsmi torchgen functorch* torch_c_dlpack_ext torch-*.dist-info torchvision-*.dist-info torchaudio-*.dist-info triton-*.dist-info flash_attn-*.dist-info amdsmi-*.dist-info torchgen-*.dist-info torch_c_dlpack_ext-*.dist-info /out/ 2>/dev/null || true'
 cp -a ~/gfx906-pkgs/* .venv/lib/python3.12/site-packages/
 ```
 
-Then install the Python dependencies (the set used to bootstrap this host is
-recorded in `~/vllm-native-setup.sh`; it includes the project's pinned
-pure-Python packages), symlink Debian's system `numba`/`llvmlite` because
-their source build does not support Python 3.12 here, and make the editable
-install:
+Install the Python runtime dependencies (the package list used to bootstrap
+this host is in `bootstrap_debian.sh`), symlink Debian's system
+`numba`/`llvmlite` if pip cannot build numba for Python 3.12 on this stack,
+then make the editable install and install the test dependency `tblib`
+(already included in `requirements/test/rocm.txt`):
 
 ```bash
-# after copying the image packages + installing the pure-Python deps:
 uv pip install --python .venv/bin/python --no-build-isolation --no-deps -e .
 cp docs/gfx906/gfx906-blocking-sync.pth \
    .venv/lib/python3.12/site-packages/gfx906-blocking-sync.pth
-# test dependencies: requirements/test/rocm.txt includes tblib, pytest, etc.
 uv pip install --python .venv/bin/python tblib
 ```
 
 Verify the interpreter and device:
 
 ```bash
-source ~/vllm-native-env.sh
+source tools/gfx906_debian/env.sh
 .venv/bin/python - <<'PY'
 import torch, triton
 print(torch.__version__, torch.version.hip, triton.__version__)
@@ -249,17 +299,17 @@ Expected: `torch 2.13.0+gfx906...`, `hip 7.14.60850`, `triton 3.8.0`, and
 `pip install -e .` does not compile the extensions. Build them in-tree:
 
 ```bash
-cd ~/vllm-gfx906-mobydick
-source ~/vllm-native-env.sh
-ROCM_PATH=$HOME/rocm-debian \
+cd /path/to/vllm-gfx906-mobydick
+source tools/gfx906_debian/env.sh
+ROCM_PATH="$HOME/rocm-debian" \
   .venv/bin/python setup.py build_ext --inplace -j 8
 ```
 
 Why the override differs from the runtime exports:
 
-- The sourced env sets `ROCM_PATH=/usr` for normal Debian tooling, but
-  `/usr` lacks the `/opt/rocm`-shaped `lib/llvm` and `amdgcn/bitcode` paths
-  that PyTorch's build expects. `ROCM_PATH=$HOME/rocm-debian` supplies those
+- The sourced env sets `ROCM_PATH=/usr` for normal Debian tooling, but `/usr`
+  lacks the `/opt/rocm`-shaped `lib/llvm` and `amdgcn/bitcode` paths that
+  PyTorch's build expects. `ROCM_PATH=$HOME/rocm-debian` supplies those
   symlinks plus the `rocm_smi` CMake bridge.
 - `HIP_CLANG_PATH=/usr/lib/llvm-21/bin` is needed because Debian keeps clang
   and the device bitcode in the versioned LLVM tree.
@@ -273,31 +323,34 @@ the same command are much faster.
 
 ## Recommended GLM-5.3-Flash serving command
 
-This is the tested production recipe adapted from the lab's `RUN_GLM.sh`
-(cleaned up; qrep is now default-on in this tree):
+This is the tested production recipe for 8× 32 GiB gfx906 GPUs (cleaned up
+from the development launcher; qrep is now default-on in this tree).
 
 ### Checkpoint
 
-- **Local path:** `/llm/vllm/GLM-5.3-Flash-W4A16-MTP` (~178 GiB; 9 model shards
-  plus `model-mtp-00001.safetensors`).
-- **Provenance:** the community
-  [`canada-quant/GLM-5.3-Flash-W4A16-MTP`](https://huggingface.co/canada-quant/GLM-5.3-Flash-W4A16-MTP)
-  checkpoint (the official `zai-org/GLM-5.3-Flash` is FP8). Routed MoE experts
-  are checkpoint INT4 (group-128 symmetric, memoryless min-max); dense/shared/
-  MLA/KDA linears are BF16 in the checkpoint and are loaded with
-  `VLLM_GFX906_W4A8_TEST=all` into the single-layout W4A8 kernel at load time.
-  That dense W4A8 quantization is lossy relative to the checkpoint's BF16
-  dense weights; routed experts are not requantized.
+- **Checkpoint:** [`canada-quant/GLM-5.3-Flash-W4A16-MTP`](https://huggingface.co/canada-quant/GLM-5.3-Flash-W4A16-MTP)
+  (~178 GiB; 9 model shards plus `model-mtp-00001.safetensors`). Set `MODEL_DIR`
+  to a local copy (the reference layout downloads the repository snapshot to
+  one directory). The official `zai-org/GLM-5.3-Flash` is FP8; this is the
+  community W4A16-MTP checkpoint.
+- Routed MoE experts are checkpoint INT4 (group-128 symmetric, memoryless
+  min-max); dense/shared/MLA/KDA linears are BF16 in the checkpoint and are
+  loaded with `VLLM_GFX906_W4A8_TEST=all` into the single-layout W4A8 kernel at
+  load time. That dense W4A8 quantization is lossy relative to the
+  checkpoint's BF16 dense weights; routed experts are not requantized.
 - **Model type:** `Glm5NextForConditionalGeneration` (`glm5_next`).
 
 ### Launch
 
-Run this only when all eight GPUs are idle (stop `vllm.service`/`castagna-veloce`
-and any other GPU process first). `--gpu-memory-utilization 0.98` expects the
-cards to be essentially free at startup.
+Run this only when all eight GPUs are idle (stop other vLLM/llama.cpp
+services first). `--gpu-memory-utilization 0.98` expects the cards to be
+essentially free at startup.
+
+Run from the repository root:
 
 ```bash
-source ~/vllm-native-env.sh
+source tools/gfx906_debian/env.sh
+MODEL_DIR=/path/to/GLM-5.3-Flash-W4A16-MTP
 
 HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 \
 VLLM_WORKER_MULTIPROC_METHOD=fork \
@@ -327,8 +380,8 @@ VLLM_GFX906_MIXED_PREFILL_MS=700 \
 VLLM_GFX906_MIXED_DECODE_MS=1000 \
 VLLM_GFX906_MIXED_WAIT_PRIORITY_MS=50 \
 VLLM_GFX906_PP_PHASE_PACK=2 \
-  ~/vllm-gfx906-mobydick/.venv/bin/vllm serve \
-      /llm/vllm/GLM-5.3-Flash-W4A16-MTP \
+  "$GFX906_REPO_ROOT/.venv/bin/vllm" serve \
+      "$MODEL_DIR" \
       --served-model-name GLM-5.3-Flash \
       --enable-auto-tool-choice \
       --tool-call-parser glm47 \
@@ -356,14 +409,14 @@ VLLM_GFX906_PP_PHASE_PACK=2 \
 - **Topology:** TP=4 × PP=2 (layers `26,19`), DCP=4 on 8 GPUs; MTP depth 2
   (`--speculative-config` with the checkpoint's built-in MTP head).
 - **DCP:** `VLLM_GFX906_DCP_DIRECT=1` uses the gfx906 pull-based direct
-  exchange for the DCP collectives; `--dcp-q-replicate` is now **on by
-  default** for Glm5Next on ROCm (opt out with `VLLM_DCP_Q_REPLICATE=0` or
+  exchange for the DCP collectives; `--dcp-q-replicate` is now **on by default**
+  for Glm5Next on ROCm (opt out with `VLLM_DCP_Q_REPLICATE=0` or
   `--dcp-q-replicate false`), so it is intentionally not repeated here.
 - **Quantization:** `VLLM_GFX906_W4A8_TEST=all` quantizes the BF16 dense/
   shared/MLA/KDA/lm_head linears to the W4A8 single-layout kernel at load.
   Routed MoE prefill W4A8 is default-on (`VLLM_GFX906_W4A8_MOE_PREFILL=1` by
-  default). Both are documented further in
-  [`diagnostics.md`](diagnostics.md) and the W4A8 findings.
+  default). Both are documented further in [`diagnostics.md`](diagnostics.md)
+  and the W4A8 findings.
 - **Mixed prefill/decode scheduling:** `VLLM_GFX906_MIXED_WINDOWS=1` with a
   700 ms prefill window, 1000 ms decode window, 50 ms wait-priority cut-in,
   plus `--long-prefill-token-threshold 512`. Without the 512-token threshold,
@@ -372,8 +425,8 @@ VLLM_GFX906_PP_PHASE_PACK=2 \
   requests on the same decode phase; it is a throughput/latency policy knob
   for the common C=2 case.
 - **Serving protocol:** `glm47` tool-call and reasoning parsers, auto tool
-  choice, multimodal limits matching the production launcher, and no
-  `--enable-prefix-caching` (the model card recipe has it off on this rig).
+  choice, multimodal limits matching the tested recipe, and no
+  `--enable-prefix-caching` (tested with it off on this rig).
 
 On a successful boot the log prints the GPU KV cache size (on the verified
 2026-12-18 boot: `3,663,489 tokens`, `3.49x` concurrency for 1,048,576-token
@@ -386,7 +439,7 @@ Install `tblib` (already in `requirements/test/rocm.txt`) before invoking
 pytest, otherwise `tests/conftest.py` fails during collection:
 
 ```bash
-source ~/vllm-native-env.sh
+source tools/gfx906_debian/env.sh
 uv pip install --python .venv/bin/python tblib
 .venv/bin/python -m pytest -q tests/v1/core/test_scheduler_phase_pack.py
 ```
@@ -403,8 +456,8 @@ HIP_VISIBLE_DEVICES=0 .venv/bin/python tests/gfx906_moe_tp4_opt.py
 ## Known caveats
 
 - **RCCL is locally rebuilt.** Debian's packaged `librccl1` cannot do TP>1 on
-  `gfx906`; keep `~/local/rccl-gfx906` ahead of `/usr` in `LD_LIBRARY_PATH` (the
-  env script does). The local build must be redone after a ROCm/RCCL upgrade.
+  `gfx906`; build/keep `~/local/rccl-gfx906` ahead of `/usr` in
+  `LD_LIBRARY_PATH` (the env script does). Rebuild after a ROCm/RCCL upgrade.
 - **Profiling is limited by the stub.** Native `rocprofv3`/rocprofiler-sdk
   collection is not reliable on this Debian ROCm stack. Use the in-tree
   `VLLM_GFX906_STEP_TIMER`/`VLLM_GFX906_HOST_TIMER`, `VLLM_GFX906_SKEW_LOG_DIR`,
@@ -417,5 +470,5 @@ HIP_VISIBLE_DEVICES=0 .venv/bin/python tests/gfx906_moe_tp4_opt.py
   GLM-5.3-Flash layout on 8× 32 GiB cards; startup fails if other processes
   hold GPU memory.
 - Older Docker/`/opt/rocm` notes live in git history and in the per-model
-  `DEVLOG-*.md` / `RELEASE-*.md` records; they do not describe this Debian
+  `DEVLOG-*.md` / `RELEASE-*.md` records; they may not describe this Debian
   host.
