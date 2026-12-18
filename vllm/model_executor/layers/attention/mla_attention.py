@@ -1000,16 +1000,37 @@ class MLAAttention(nn.Module, AttentionLayerBase):
                 mha_output = output
                 mha_output_scale = None
 
-            self.impl.forward_mha(  # type: ignore[attr-defined]
-                q[num_mqa_tokens:],
-                k_c_normed[num_mqa_tokens:],
-                k_pe[num_mqa_tokens:],
-                kv_cache,
-                attn_metadata,
-                self._k_scale,
-                output=mha_output[num_mqa_tokens:num_actual_toks],
-                output_scale=mha_output_scale,
-            )
+            if (
+                self.dcp_q_replicate
+                and q_dcp_replicated is not None
+                and self.W_UK_T_dcp_qrep is not None
+                and hasattr(self.impl, "forward_mha_dcp_qrep")
+                and not getattr(self.impl, "_dsa_dense_prefill", False)
+                and mha_output_scale is None
+            ):
+                self.impl.forward_mha_dcp_qrep(
+                    q_dcp_replicated[num_mqa_tokens:num_actual_toks],
+                    k_c_normed[num_mqa_tokens:],
+                    k_pe[num_mqa_tokens:],
+                    kv_cache,
+                    attn_metadata,
+                    self._k_scale,
+                    output=mha_output[num_mqa_tokens:num_actual_toks],
+                    output_scale=mha_output_scale,
+                    W_UK_T_full=self.W_UK_T_dcp_qrep,
+                    W_UV_local=self.W_UV,
+                )
+            else:
+                self.impl.forward_mha(  # type: ignore[attr-defined]
+                    q[num_mqa_tokens:],
+                    k_c_normed[num_mqa_tokens:],
+                    k_pe[num_mqa_tokens:],
+                    kv_cache,
+                    attn_metadata,
+                    self._k_scale,
+                    output=mha_output[num_mqa_tokens:num_actual_toks],
+                    output_scale=mha_output_scale,
+                )
 
         if num_mqa_tokens > 0:
             if q_dcp_replicated is not None:

@@ -668,6 +668,63 @@ class Gfx906MLASparseImpl(SparseMLACommonImpl[SparseMLACommonMetadata]):
         attn_out = torch.einsum("snl,lnv->snv", sdpa_o, W_UV)  # [Sq, N, v_head_dim]
         output.copy_(attn_out.flatten(start_dim=-2))
 
+    def forward_mha_dcp_qrep(
+        self,
+        q_full: torch.Tensor,
+        kv_c_normed: torch.Tensor,
+        k_pe: torch.Tensor,
+        kv_c_and_k_pe_cache: torch.Tensor,
+        attn_metadata: "SparseMLACommonMetadata",
+        k_scale: torch.Tensor,
+        output: torch.Tensor,
+        output_scale: torch.Tensor | None = None,
+        W_UK_T_full: torch.Tensor | None = None,
+        W_UV_local: torch.Tensor | None = None,
+    ) -> None:
+        """DCP prefill with query replication: q_full already holds all DCP
+        heads, so compute ql_nope locally with the full W_UK and skip the
+        32 MiB/rank query all-gather. Output is reduced/scattered to this
+        rank's local head shard as in forward_mha."""
+        if W_UK_T_full is None or W_UV_local is None:
+            raise ValueError("forward_mha_dcp_qrep requires full W_UK_T and local W_UV")
+        Sq = q_full.shape[0]
+        if Sq == 0:
+            return
+        qk_nope = self.qk_nope_head_dim
+        D = self.kv_lora_rank
+        q_nope = q_full[..., :qk_nope]
+        ql_nope = torch.bmm(
+            q_nope.transpose(0, 1), W_UK_T_full
+        ).transpose(0, 1).contiguous()
+        ql_nope.mul_(self.scale * math.sqrt(D))
+        num_decode = attn_metadata.num_decode_tokens
+        logical_indices = self.topk_indices_buffer[
+            num_decode : num_decode + Sq
+        ].to(torch.int32)
+        req_ids = attn_metadata.req_id_per_token[num_decode : num_decode + Sq]
+        from vllm.v1.attention.ops.dcp import cp_lse_ag_out_rs
+
+        local_indices = _filter_dcp_logical_indices(
+            logical_indices,
+            self.dcp_rank,
+            self.dcp_world_size,
+            attn_metadata.cp_kv_cache_interleave_size,
+        )
+        with gfx906_step_timer.region("attn_sparse_prefill"):
+            sdpa_o, lse = mla_sparse_paged_prefill(
+                ql_nope,
+                kv_c_and_k_pe_cache[..., :D],
+                local_indices,
+                attn_metadata.block_table,
+                req_ids,
+                return_lse=True,
+            )
+        sdpa_o = cp_lse_ag_out_rs(
+            sdpa_o, lse, get_dcp_group(), is_lse_base_on_e=True
+        )
+        attn_out = torch.bmm(sdpa_o.transpose(0, 1), W_UV_local).transpose(0, 1)
+        output.copy_(attn_out.reshape(Sq, -1))
+
     def forward_mqa(
         self,
         q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
