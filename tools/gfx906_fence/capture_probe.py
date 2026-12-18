@@ -4,7 +4,7 @@
 Why this exists
 ---------------
 The captured graph is the only trustworthy answer to "what is in a decode step" (kernel-level
-profiling is unavailable on this GPU -- docs/gfx906/FINDINGS-rocprofv3-silence.md), and a
+profiling is unavailable on this GPU -- docs/gfx906/glm53-flash.md), and a
 served window is a stupid way to ask that question: capture happens during boot, before a
 single token is generated, so a window spends ~5 minutes and a boot-budget slot to reach a
 point it passed anyway, and pays for a measurement we do not want.
@@ -33,7 +33,7 @@ What it does not fake
   (a shape chosen from a tensor), the probe's own numbers would change with the seed, and the
   probe re-runs cheaply enough to notice that.
 * Capture must be PROVEN, not assumed. This box has already produced a run where CUDA graphs were
-  silently off (FINDINGS-sparse-runs-eager-cudagraph-none.md). PASS therefore requires graph
+  silently off (docs/gfx906/glm53-flash.md). PASS therefore requires graph
   inventory records with a plausible node count, not a happy log line.
 
 Usage
@@ -752,7 +752,7 @@ def main() -> int:
     if not captured:
         print("\nCAPTURE-PROBE: FAIL -- no captured graph met --min-nodes "
               f"{args.min_nodes}. Read that as a result: either CUDA graphs did not engage "
-              "(check VLLM_GFX906_SPARSE_CG, and see FINDINGS-sparse-runs-eager-cudagraph-none.md) "
+              "(check VLLM_GFX906_SPARSE_CG, and see docs/gfx906/glm53-flash.md) "
               "or the tiny config took a different code path than serving.", flush=True)
         h = health()
         print(f"[probe] llama-server health after run: {h} (must be 200)", flush=True)

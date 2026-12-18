@@ -15,7 +15,7 @@ WHY THIS EXISTS
     against a 257.5 ms wall step in the *same* boot, counts 121.8 MoE calls per
     step where serving runs 44, and prices a MoE call at 2 330 us against the
     ~110 us the kernels actually need (measured, graph-replayed,
-    ``docs/gfx906/plan-moe-megakernel.md`` sec.7). See also
+    ``docs/gfx906/glm53-flash.md``). See also
     ``PROFILE-k4-step-ledger.md``: "the ledger's relative breakdown is
     trustworthy ... its absolute per-bucket numbers overstate eager-only costs".
 

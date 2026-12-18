@@ -13,7 +13,7 @@ properties holds. These tests pin all of them, because the failure mode of
 each is a *silently wrong decode* (wrong rows gathered, plausible output), not
 a crash -- the failure class this port has been burned by repeatedly.
 
-See docs/gfx906/plan-sparse-mla-mtp-metadata.md.
+See docs/gfx906/glm53-flash.md.
 """
 
 import ast

@@ -677,7 +677,7 @@ class Gfx906WNA16Experts(FusedMoEExpertsModular):
         # Computed once here because it drives THREE things below (gemm1's
         # output buffer, whether the activation runs, whether `output` is
         # zeroed) — they must not disagree. See
-        # csrc/rocm/moe_q_gemm_gfx906.cu (fused2 branch) + plan-moe-megakernel.
+        # csrc/rocm/moe_q_gemm_gfx906.cu (fused2 branch) + docs/gfx906/glm53-flash.md.
         fused2 = self._fused2_path(
             M=M, N=N, K=K, topk=topk, activation=activation,
             expert_map=expert_map,

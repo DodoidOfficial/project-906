@@ -19,7 +19,7 @@ ms (windows 20261128-1636 and -1834, two instruments agreeing). So the slack is 
 speculation. But "host time" is not yet a diagnosis: the same 8 ms is produced by a host turn with
 the device IDLE (a bubble -- fixable by fusing the target/draft hand-off into one graph or by
 deepening the queue) and by host work that OVERLAPS device work (pace-keeping -- the
-`FINDINGS-host-time-is-graph-launch-blocking.md` regime, where removing host calls is worth
+the host-blocked regime described in docs/gfx906/glm53-flash.md, where removing host calls is worth
 nothing, and where this project already retracted a 4.4x "host win").
 
 So every window here is timed twice: by `time.perf_counter()` on the host, and by a CUDA event pair
@@ -213,7 +213,7 @@ class _Split:
                        f"host/dev {ratio:5.2f}  n={len(dev)}  -> {read}")
         out.append(
             "  why ratio~1 is NOT called a bubble: this project already measured the other regime "
-            "that produces it (FINDINGS-host-time-is-graph-launch-blocking.md: 80.1% of traced host "
+            "that produces it (docs/gfx906/glm53-flash.md: 80.1% of traced host "
             "time sits inside hipGraphLaunch, p50 62 us but p90 123 ms, because a launch blocks when "
             "the queue is full). Host-blocked-on-a-full-queue and device-idle-waiting-for-a-launch "
             "give the same ratio, so this instrument locates the slack between the marks and stops "

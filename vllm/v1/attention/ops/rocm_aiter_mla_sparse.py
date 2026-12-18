@@ -1230,7 +1230,7 @@ def fp8_mqa_logits_tiled(
     # Triton specialises on it. Casting bf16 or fp32 down to fp16 clamps the exponent
     # at 65504 and turns a large score into +inf -- and on a path whose output is a
     # top-k, an inf is a token chosen and a token dropped, silently. Same trap as the
-    # bf16->fp16 weight cast rejected in FINDINGS-long-context-ceilings.md.
+    # bf16->fp16 weight cast rejected in docs/gfx906/glm53-flash.md.
     _FP8 = (torch.float8_e4m3fn,
             getattr(torch, "float8_e4m3fnuz", torch.float8_e4m3fn))
 

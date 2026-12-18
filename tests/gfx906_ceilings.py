@@ -62,7 +62,7 @@ def test_most_of_the_file_is_never_touched_per_token(model):
 
 @needs_ckpt
 def test_weight_traffic_cross_checks_the_independent_byte_floor(model):
-    """FINDINGS-decode-is-not-bandwidth-bound.md derived 21.28 GiB/step across the
+    """An earlier gfx906 capacity model derived 21.28 GiB/step across the
     box by a different route. Two independent derivations agreeing is the reason
     the rest of the model gets believed; 2x disagreement must fail loudly."""
     all8 = model["weights_per_token_GiB_gpu"] * 8
@@ -196,7 +196,7 @@ def test_dcp_is_what_actually_fits_a_million():
 
 @needs_ckpt
 def test_the_old_flop_model_is_not_reproduced(model):
-    """The retired model in FINDINGS-context-capacity-vs-allreduce.md put dense
+    """The retired gfx906 capacity model put dense
     attention at 77.3 ms/token at 131k and 'equal to the whole step' by ~110-130k.
     Both readings are an order of magnitude out. This assertion exists so that if
     someone re-derives a number like that, the model here disagrees on the record."""

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # 30-second, bootless repro for "rocprofv3 writes nothing". One GPU, no vLLM, no window.
-# See docs/gfx906/FINDINGS-rocprofv3-silence.md for what this has already ruled out.
+# See docs/gfx906/glm53-flash.md for what this has already ruled out.
 # Run from anywhere EXCEPT /tmp: a stray /tmp/*.py can shadow stdlib imports (it did, twice).
 set -uo pipefail
 D=${1:-$HOME/probe_tmp}

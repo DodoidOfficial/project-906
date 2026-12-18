@@ -5,7 +5,7 @@
 WHY THIS IS NOT "MEASURING MY OWN REPRODUCTION"
 -----------------------------------------------
 The decode step is not paced by device work (~17.4 ms/step removed for a 3.5 ms served win,
-see FINDINGS-sparse-decode-step-attribution.md), and the priceable host path -- sparse
+see docs/gfx906/glm53-flash.md), and the priceable host path -- sparse
 metadata building -- is 20 us/step. Two suspects remain: the per-step multiproc executor RPC
 and device-side peer waiting. I earlier dismissed pricing the RPC offline because reproducing
 vLLM's transport would measure the reproduction. That was too pessimistic: the transport is

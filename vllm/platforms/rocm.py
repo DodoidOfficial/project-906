@@ -608,7 +608,7 @@ def _get_backend_priorities(
     if use_sparse:
         # gfx906 (CDNA1) has no AITER, and ROCM_AITER_MLA_SPARSE hard-imports it.
         # Route to the gfx906 gather+decode_attention_fwd sparse backend instead
-        # (docs/gfx906/plan-glm5-dsa-gfx906.md route b). Requires the sparse path
+        # (see docs/gfx906/glm53-flash.md). Requires the sparse path
         # to be enabled (VLLM_GLM5NEXT_DENSE_MLA off + VLLM_GLM5NEXT_DSA_FORCE=1).
         if on_gfx906():
             return [AttentionBackendEnum.GFX906_MLA_SPARSE]
@@ -1651,7 +1651,7 @@ class RocmPlatform(Platform):
                     "now in the tree and is the default: VLLM_CUSTOM_ALLREDUCE_ALGO "
                     "names it (2stage_pull = default, 1stage_pull = one-shot, wins "
                     "only below 32 kB). Unset VLLM_GFX906_CUSTOM_AR to silence this. "
-                    "docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md", _GCN_ARCH)
+                    "docs/gfx906/glm53-flash.md", _GCN_ARCH)
             return False
         return any(gfx in _GCN_ARCH for gfx in ["gfx94", "gfx95"])
 

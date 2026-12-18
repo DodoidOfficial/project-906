@@ -206,8 +206,8 @@ std::tuple<fptr_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
   // system-scope release/acquire atomics rather than relying on an uncached
   // signal line, and that protocol was measured on plain hipMalloc (cached)
   // buffers with zero ordering violations:
-  // docs/gfx906/FINDINGS-pcie-fence-gate.md and
-  // docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md.
+  // docs/gfx906/glm53-flash.md and
+  // docs/gfx906/glm53-flash.md.
   if (uncached) {
     STD_CUDA_CHECK(
         hipExtMallocWithFlags((void**)&buffer, size, hipDeviceMallocUncached));

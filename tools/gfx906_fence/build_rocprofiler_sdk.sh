@@ -3,7 +3,7 @@
 # Build rocprofiler-sdk into a PRIVATE prefix against the Debian ROCm stack, without touching
 # /usr/local/lib (which holds the 16 KB stub that made kineto silently return nothing).
 #
-# See docs/gfx906/FINDINGS-why-no-kernel-profiler.md: this builds successfully and STILL yields
+# See docs/gfx906/glm53-flash.md: this builds successfully and STILL yields
 # zero kernel records, because Debian's libhsa-runtime64 exports no aqlprofile entry points.
 # Keep this script so that when an AQL-profiling-capable HSA runtime exists, the SDK side is a
 # one-liner rather than an afternoon.

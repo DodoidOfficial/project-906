@@ -5,7 +5,7 @@ WHY
   The decode step's composition has been argued three ways and each instrument
   disagreed with the others: the steptimer said deleting the Sinkhorn loop saved
   119 ms/step, end-to-end decode rate said ~45 ms, and the ablation deltas could
-  not be reconciled with either (see docs/gfx906/FINDINGS-hc-iters-numerics.md and
+  not be reconciled with either (see docs/gfx906/glm53-flash.md and
   the corrected ledger in glm_ablate/20261121-1544). In-situ per-kernel
   attribution is not available on this host (docs/gfx906/dvfs-mi50.md: the vLLM
   torch-profiler emits zero GPU kernel events; rocprofv3 yields no records for a
@@ -172,7 +172,7 @@ def attest(mode: str, call, residual, fn, iters: int) -> int:
     This function exists because the bench spent a week pricing the SUPERSEDED path while appearing to
     measure mHC. ``mhc_pre_torch`` falls through to the torch body whenever the fused kernel is disabled
     OR reports itself unsupported for the tensors, and printed nothing about which branch it had taken;
-    every number in FINDINGS-mhc-preop-pathological-gemm.md is therefore a torch-path number, including
+    the earlier mHC pre-op measurements were torch-path numbers, including
     after the fused kernel became the default on 2026-11-24. A timing without an attested path is not a
     measurement of the thing it names, so a mismatch here is fatal rather than a warning.
     """
@@ -325,7 +325,7 @@ def measure_mode(mode: str, res, fn, hc_scale, hc_base, args):
                   f"{MHC_CALLS_PER_STEP * slope * SINKHORN_ITERS / 1e6:.2f} ms "
                   f"({(slope * SINKHORN_ITERS) / (fixed + slope * SINKHORN_ITERS):.0%})")
             print("  Historical reference only -- the ~45 ms/step of a ~133 ms step cited in\n"
-              "  FINDINGS-mhc-preop-pathological-gemm.md was measured on the TORCH path.\n"
+              "  the earlier mHC pre-op benchmark was measured on the TORCH path.\n"
               "  Only the number printed above for THIS path describes the live kernel.")
 
 
@@ -356,7 +356,7 @@ def main() -> int:
     ap.add_argument("--path", default="both", choices=("both", "triton", "torch"),
                     help="which mHC pre to price. 'triton' is the production default since 2026-11-24 "
                          "(fused, two launches); 'torch' is the superseded path the ~48 ms figures in "
-                         "FINDINGS-mhc-preop-pathological-gemm.md were measured on. 'both' prices them "
+                         "the earlier mHC pre-op benchmark measured on. 'both' prices them "
                          "back to back on identical shapes and prints the difference.")
     args = ap.parse_args()
 

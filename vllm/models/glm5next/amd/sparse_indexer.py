@@ -334,7 +334,7 @@ def _reject_host_sync_under_capture(what: str) -> None:
 
     Worth the two call sites: on this box the failure mode of a sync during CUDA
     graph capture is indistinguishable from the TP8 freeze we have never root-caused
-    (docs/gfx906/FINDINGS-tp8-worker-freeze.md) -- a wedged worker at 100% busy and
+    (docs/gfx906/glm53-flash.md) -- a wedged worker at 100% busy and
     0% memory. A named RuntimeError costs nothing and is readable after the fact.
     """
     if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
@@ -1504,7 +1504,7 @@ class SparseAttnIndexerKpool(CustomOp):
             # torch / in-tree Triton fallbacks (fp8_mqa_logits_torch,
             # deep_select_topk) -- opt in via VLLM_GLM5NEXT_DSA_FORCE=1. The
             # index_kpool<=1 path calls an AITER-only op and still can't run.
-            # See docs/gfx906/plan-glm5-dsa-gfx906.md.
+            # See docs/gfx906/glm53-flash.md.
             if index_kpool <= 1 or not envs.VLLM_GLM5NEXT_DSA_FORCE:
                 raise RuntimeError(
                     "Sparse attention indexer ROCm path is only supported on AITER. "

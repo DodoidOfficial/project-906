@@ -62,7 +62,7 @@ _PSTAT_NAMES = (
 # wall time -- which is exactly what the gate's bound check proved. Inter-collective idle inside a
 # decode step is a real open question (~50 ms of a ~73 ms step has neither kernel work nor measured
 # spin in it), but any replacement must be checkable against wall time before it reports anything.
-# Read FINDINGS-ar-spin-counter.md before re-adding an idle field.
+# Read docs/gfx906/glm53-flash.md before re-adding an idle field.
 
 _PSTAT_FIELDS = len(_PSTAT_NAMES)
 
@@ -178,7 +178,7 @@ def gfx906_2shot_ceiling_bytes() -> int:
 
 # The pull family: nothing is ever pushed into a peer, so no cross-link store
 # ordering is required -- the reason the generic kernels fail here, see
-# docs/gfx906/FINDINGS-pcie-fence-gate.md. 1stage_pull reads every peer's full
+# docs/gfx906/glm53-flash.md. 1stage_pull reads every peer's full
 # payload; 2stage_pull reduces each rank's own chunk and then gathers, trading one
 # extra launch for (W-1)/W of the payload per phase instead of (W-1).
 PULL_ALGOS = ("1stage_pull", "pull", "2stage_pull", "2stage_pull_fused")
@@ -220,7 +220,7 @@ def gfx906_pull_ar_selected() -> bool:
     may use the custom all-reduce path at all; VLLM_CUSTOM_ALLREDUCE_ALGO must name
     the pull kernel, because that is the only custom kernel that is correct on a
     2-hop PCIe mesh (csrc/custom_all_reduce.cuh, and
-    docs/gfx906/FINDINGS-pcie-fence-gate.md for the measurements).
+    docs/gfx906/glm53-flash.md for the measurements).
 
     Clearing the connectivity gates below without the kernel selected is the
     mistake this function exists to prevent: the generic kernel silently declines
@@ -489,7 +489,7 @@ class CustomAllreduce:
             # zero is the worst possible failure mode for a reduction.
             #
             # Consequence: enabling custom all-reduce on this box is kernel
-            # work, not configuration. See docs/gfx906/plan-allreduce-one-shot.md
+            # work, not configuration. See docs/gfx906/glm53-flash.md
             # for the measurements that size the prize (RCCL 353 us per 24 kB vs
             # a 28.7 us peer copy, ~92 collectives per decode step).
             logger.warning(
@@ -525,7 +525,7 @@ class CustomAllreduce:
             # Consistent with two independent records: upstream's comment that
             # buffers must be uncached "for signal on MI200", and the fence probe's
             # volatile peer spin-reads that never became visible
-            # (FINDINGS-pcie-fence-gate.md). Leading explanation: with a cached
+            # (docs/gfx906/glm53-flash.md). Leading explanation: with a cached
             # allocation the cross-link read is satisfied from local L2, which
             # nothing invalidates when the peer writes -- so the poll spins on a
             # stale line forever. Not bisected further (an L2-bypass load variant
@@ -534,7 +534,7 @@ class CustomAllreduce:
             # The payload side of that trade is real though, and it is the reason
             # for the split below: reading 24 kB x 7 peers costs 75.7 us from cached
             # registered memory (the generic 1-stage path) and 223.1 us from this
-            # uncached staging -- see FINDINGS-one-shot-ar-pull-kernel.md. The fix
+            # uncached staging -- see docs/gfx906/glm53-flash.md. The fix
             # is therefore NOT to flip this flag: keep the polled flags uncached and
             # give the pull kernel a SEPARATE cached payload allocation
             # (peer bases handed to the kernel alongside RankSignals). Until that
@@ -594,7 +594,7 @@ class CustomAllreduce:
             # meta_ptrs stays uncached because it carries the words peers poll -- a
             # cross-link spin read on a cached line is served from local L2 and never
             # observes the peer's write, which measured as a deadlock
-            # (FINDINGS-one-shot-ar-pull-kernel.md). Payload has the opposite profile:
+            # (docs/gfx906/glm53-flash.md). Payload has the opposite profile:
             # read once, across the link, by seven peers, and cached reads measured 3x
             # cheaper (24 kB: 75.7 us cached vs 223.1 us uncached). No single
             # allocation serves both.
@@ -609,7 +609,7 @@ class CustomAllreduce:
             # fabric rule that made cached *signals* deadlock (see above). The
             # apparent reward for caching was an artefact: "3x faster cached reads"
             # is what not crossing the link costs, which is nothing. See
-            # docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md.
+            # docs/gfx906/glm53-flash.md.
             self.pull_buffer_ptrs = self.create_shared_buffer(
                 PULL_REGIONS * PULL_SLOT_BYTES, group=group, uncached=True
             )

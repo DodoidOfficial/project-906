@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """gfx906 (CDNA1, no AITER) sparse-MLA decode for GLM-5.3-Flash.
 
-Route (b) from docs/gfx906/plan-glm5-dsa-gfx906.md: the sparse-MLA *decode*
+See docs/gfx906/glm53-flash.md: the sparse-MLA *decode*
 gathers the indexer's top-k pool-K rows into a compact buffer and runs the
 already-working Triton MLA decode kernel (``decode_attention_fwd``) over that
 compact set -- no new attention kernel. Prefill falls back to dense MLA
@@ -162,7 +162,7 @@ class Gfx906MLASparseMetadataBuilder(SparseMLACommonMetadataBuilder):
         # (`_generate_draft`) with host-side metadata rebuilds in between; with
         # it, `TargetDependentARSpeculator` captures `_generate_fused_drafts`,
         # i.e. the whole draft loop in one graph. See
-        # docs/gfx906/plan-sparse-mla-mtp-metadata.md.
+        # docs/gfx906/glm53-flash.md.
         # DCP local seq lens are not advanced between draft steps, so the same
         # `dcp_world_size == 1` guard used by mla/triton_mla.py and
         # flash_attn.py applies.

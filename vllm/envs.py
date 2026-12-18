@@ -1542,7 +1542,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_GFX906_FUSED_DRAFT": lambda: os.environ.get("VLLM_GFX906_FUSED_DRAFT", "0") == "1",
     # gfx906 sparse MLA: let the MTP speculator capture the whole draft loop in
     # one CUDA graph instead of one graph per draft step. See
-    # docs/gfx906/plan-sparse-mla-mtp-metadata.md.
+    # docs/gfx906/glm53-flash.md.
     # DEFAULT-ON after serving gate 20261124-2156: together with VLLM_GFX906_SPARSE_CG this
     # took TPOT at 32k from 147.91 ms to 41.67 ms (p99 167.01 -> 43.71) at an identical
     # request shape, and accept_len rose 1.447 -> 1.732 -- the witness that the fused draft
@@ -1562,7 +1562,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Triton paged kernel instead of fp8_paged_mqa_logits_torch, whose .item()
     # both syncs the host and makes CUDA-graph capture of sparse decode
     # impossible. Off until it wins a served A/B; see
-    # docs/gfx906/FINDINGS-sparse-mla-long-context-oom.md and
+    # docs/gfx906/glm53-flash.md and
     # tests/gfx906_mqa_logits_tiled.py.
     # Default-on: these Triton kernels are what made the trained sparse path runnable
     # on gfx906 at all (AITER's fp8 logits kernels are CDNA3+, and the torch fallback
@@ -1587,8 +1587,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         # Default moved 1 -> auto on window 20261126-1719: paired served A/B, TPOT 174.16 ->
         # 166.36 ms (-4.5%) with accept_len 1.724 -> 1.749 (+1.45%, inside the +/-2% rule), text
         # witnesses non-empty on both arms, and an offline fp64-reference witness showing identical
-        # worst-case error to splits=1. Limits recorded in docs/gfx906/FINDINGS-sparse-decode-step-
-        # attribution.md: that window ran at --max-concurrency 3, so it is evidence for multi-stream,
+        # worst-case error to splits=1. Limits recorded in docs/gfx906/glm53-flash.md: that
+        # window ran at --max-concurrency 3, so it is evidence for multi-stream,
         # not the c=1 case; the c=1 evidence remains the earlier cross-window -3.5 ms. `auto` is a
         # selection rule rather than a constant -- it resolves 16 at the served shape and degrades to
         # 1 when the CU count is unknown or the grid already fills the machine, so an unconfigured box
@@ -1650,7 +1650,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # gfx906 sparse MLA: declare UNIFORM_BATCH graph support for the sparse backend
     # instead of inheriting NEVER from the base builder.
     # DEFAULT-ON after serving gate 20261124-2156 (docs/gfx906/
-    # SERVED-sparse-cuda-graphs-20261124-2156.md). While this was off the whole 45-layer
+    # docs/gfx906/glm53-flash.md). While this was off the whole 45-layer
     # sparse model ran cudagraph_mode=NONE -- NEVER -> PIECEWISE -> "Overriding to NONE"
     # -> eager dispatch of every layer every step -- ~160 ms of a 214 ms step, against
     # ~52 ms of named per-step kernel work and a ~2 ms/token weight-traffic floor. The
@@ -1717,7 +1717,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # AITER). The indexer's kpool>1 path degrades to torch / in-tree Triton
     # fallbacks (fp8_mqa_logits_torch, deep_select_topk); without this the ROCm
     # indexer raises. See models/glm5next/amd/sparse_indexer.py::forward_hip and
-    # docs/gfx906/plan-glm5-dsa-gfx906.md. SLOW (torch fallbacks) -- capability,
+    # docs/gfx906/glm53-flash.md. SLOW (torch fallbacks) -- capability,
     # not decode perf.
     "VLLM_GLM5NEXT_DSA_FORCE": lambda: os.environ.get("VLLM_GLM5NEXT_DSA_FORCE", "0") == "1",
     "VLLM_DISABLE_COMPILE_CACHE": disable_compile_cache,

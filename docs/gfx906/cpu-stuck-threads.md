@@ -1,13 +1,5 @@
 # CPU stuck-threads in TP=2 serving (HSA P2P-IPC)
 
-> **2026-11-22:** this defect class is no longer merely a CPU-burn curiosity. In
-> TP=8 GLM-5.3-Flash serving it appears to be the same freeze that killed 7 of 9
-> boots, silently, with no kernel message. See
-> [`FINDINGS-tp8-worker-freeze.md`](FINDINGS-tp8-worker-freeze.md) for the rate data,
-> what has been ruled out, and `tools/gfx906_fence/hang_snapshot.py`, which is now
-> armed to catch a freeze alive and measure the constant-`rip` observation described
-> in §3 below.
-
 Status: **open — deterministic host-level defect** (2026-08-24, boots E + F).
 Reproduces on every fresh TP=2 vLLM start on this host within ~15–20 min.
 Reboot does NOT clear it. Not a vLLM bug. Options in §7.

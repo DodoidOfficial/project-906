@@ -61,8 +61,8 @@ struct Signal {
   alignas(128) FlagType _flag[kMaxBlocks];  // incremental flags for each rank
 
   // ---- gfx906 pull-model one-shot all-reduce ------------------------------
-  // See docs/gfx906/plan-allreduce-one-shot.md and
-  // docs/gfx906/FINDINGS-pcie-fence-gate.md before changing either of these.
+  // See docs/gfx906/glm53-flash.md and
+  // docs/gfx906/glm53-flash.md before changing either of these.
   //
   // They live in Signal because Signal and the payload staging area are one IPC
   // allocation and a peer derives our slot as (Signal + 1); there is no other
@@ -145,7 +145,7 @@ struct __align__(16) RankSignals {
  * RankSignals on purpose: the sequence numbers are polled across the link and must
  * live in uncached memory (a peer's spin on a cached peer line is served from local
  * L2 and never observes the write -- measured as a deadlock, see
- * docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md), while the payload is only ever
+ * docs/gfx906/glm53-flash.md), while the payload is only ever
  * streamed once and reads ~3x faster out of cached memory. One allocation cannot
  * satisfy both, so the kernel gets two: signals via RankSignals, payload via this.
  */

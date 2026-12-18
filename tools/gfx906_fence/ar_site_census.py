@@ -8,7 +8,7 @@ and BOTH were multiplied by a collectives-per-step figure that had never been me
 carried three numbers for it:
 
   * 90/step  -- "2 per layer x 45 layers", structural, assumed;
-  * ~292/step -- `1,061,489 collectives per rank / steps`, which `FINDINGS-ar-spin-counter.md`
+  * ~292/step -- `1,061,489 collectives per rank / steps`, which `docs/gfx906/glm53-flash.md`
     itself disqualifies two sentences before using it (the counter is cumulative over the whole
     process: capture replays and warm-up included);
   * ~4 collectives per graph at real dims -- measured by `capture_probe.py --layers 4`, which is

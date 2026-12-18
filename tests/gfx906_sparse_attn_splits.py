@@ -4,7 +4,7 @@
 
 Why this needs a gate of its own: `forward_mqa` ran `num_kv_splits = 1` forever, and the
 measured cost of that is 2016 us vs 776 us per sparse layer at the GLM-5.3-Flash decode
-shape (docs/gfx906/FINDINGS-sparse-decode-step-attribution.md). A change that reorders an
+shape (see docs/gfx906/glm53-flash.md). A change that reorders an
 attention reduction is exactly the kind of change that must not be validated by "it got
 faster", and the selection rule must not silently produce a silly answer when the shape or
 the device is unlike the one it was tuned on.

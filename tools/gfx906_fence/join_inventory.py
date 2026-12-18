@@ -13,7 +13,7 @@ is how "6 of 9 kernels anonymous" ends up read as "the graph is mostly unnamed t
 
 Read this output as a BILL OF MATERIALS, not as a cost. Node counts say what the step is built
 from; they say nothing about how long anything takes. Per-kernel time still needs either the
-profiler (unavailable on this GPU -- see FINDINGS-rocprofv3-silence.md) or offline pricing of the
+profiler (unavailable on this GPU -- see docs/gfx906/glm53-flash.md) or offline pricing of the
 named kernels at real shapes. A count masquerading as a percentage is the specific way this tool
 could mislead.
 """

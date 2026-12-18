@@ -6,7 +6,7 @@
 GLM-5.3-Flash that is ``(T, 16384) @ (16384, 24)``. ``fn.t()`` is a *transposed
 view*, and skinny fp32 matmul on this build runs it at 6.6 GB/s against a device
 that sustains 758 GB/s on a plain copy: 240 us to read 1.57 MB, where the ideal is
-about 2 us (docs/gfx906/FINDINGS-mhc-preop-pathological-gemm.md). Each decoder
+about 2 us (see docs/gfx906/glm53-flash.md). Each decoder
 layer runs mHC pre twice (``hc_attn_fn`` and ``hc_ffn_fn``) and neither weight is
 TP-sharded, so 45 layers cost 90 x 240 us = 21.6 ms of every decode step for what
 should be ~2 ms.
@@ -26,7 +26,7 @@ Numerics: all three are fp32 in / fp32 out, but they are different kernels with
 different summation order, so results differ by ~4e-4 absolute on a magnitude ~6
 quantity (relative ~6e-5). That is small but NOT free on a 45-layer recurrent
 residual mix, and it must be cleared by the fixed-text logprob gate
-(FINDINGS-hc-iters-numerics.md, boot-to-boot floor 0.04-0.09 nats mean) before any
+(see docs/gfx906/glm53-flash.md; boot-to-boot floor 0.04-0.09 nats mean) before any
 serving use. Do not promote on speed alone -- this file exists because speed alone
 was assumed twice already.
 
@@ -263,7 +263,7 @@ def log_once(logger) -> None:
         "[gfx906-mhc] pre-op variant ACTIVE: %s. NUMERICS: fp32 summation order "
         "changes (~4e-4 absolute on mixes). Clear it with the fixed-text logprob "
         "gate before serving use, not on speed. See "
-        "docs/gfx906/FINDINGS-mhc-preop-pathological-gemm.md", describe())
+        "docs/gfx906/glm53-flash.md", describe())
 
 
 def cache_info() -> int:

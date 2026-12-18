@@ -32,7 +32,7 @@ DINLINE P* get_tmp_buf(Signal* sg) {
  * where the kernel above cannot be used: it reads peer *inputs* and synchronises
  * with a push-shaped counter mesh in which every rank writes into every peer's
  * Signal. Writing across this link is exactly what the fabric cannot order -- 61
- * orderings lost in 24000 checks, docs/gfx906/FINDINGS-pcie-fence-gate.md -- and
+ * orderings lost in 24000 checks, docs/gfx906/glm53-flash.md -- and
  * nothing in that path publishes payload with a system-scope release, so it also
  * assumes coherence that PCIe hops do not provide. Here a rank only ever writes
  * its own memory and peers read it, the direction that measured zero violations.
@@ -65,7 +65,7 @@ DINLINE P* get_tmp_buf(Signal* sg) {
  */
 
 // gfx906 pull-model SPIN COUNTER (opt-in: a null pointer compiles the writes out, so the
-// shipping path pays nothing). See FINDINGS-ar-spin-counter.md for why this exists and
+// shipping path pays nothing). See docs/gfx906/glm53-flash.md for why this exists and
 // what each field means. clock64() on gfx9+ is s_memrealtime (HW_REG_GLOBAL_TIMER):
 // nanoseconds, and SYSTEM-WIDE -- the same clock on all eight cards and the CPU, which is
 // what makes a cross-rank arrival spread meaningful. Stamps are taken by thread 0 of each
@@ -799,7 +799,7 @@ class CustomAllreduce {
           "gfx906 pull all-reduce selected but no payload buffers were "
           "registered (set_pull_buffers was never called); the staging slots "
           "must be a separate cached allocation, see "
-          "docs/gfx906/FINDINGS-one-shot-ar-pull-kernel.md");
+          "docs/gfx906/glm53-flash.md");
     }
 
 #define KL(ngpus, name)                                                       \

@@ -106,7 +106,7 @@ def main() -> int:
     print("wrong one, not a rounding difference -- fp8_paged_mqa_logits_torch is")
     print("numerically wrong for MTP rows, and the diff comes out at 1e3-5e3. That looks")
     print("like a broken kernel and is not: see")
-    print("docs/gfx906/FINDINGS-indexer-logits-mtp-reference-wrong.md. The gated")
+    print("the gfx906 sparse MLA notes (docs/gfx906/glm53-flash.md). The gated")
     print("comparison is against float64 in tests/gfx906_paged_mqa_tiled.py.")
     return 0
 

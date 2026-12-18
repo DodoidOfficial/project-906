@@ -54,7 +54,7 @@ os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = "1stage"
 car = reload_car()
 check(not car.gfx906_pull_ar_selected(),
       "1stage (generic) must not count as pull family: it pushes, and this 2-hop PCIe "
-      "mesh cannot order those stores (FINDINGS-pcie-fence-gate.md)")
+      "mesh cannot order those stores (see docs/gfx906/glm53-flash.md)")
 os.environ["VLLM_CUSTOM_ALLREDUCE_ALGO"] = "2stage"
 car = reload_car()
 check(not car.gfx906_pull_ar_selected(), "2stage (generic) likewise")

@@ -787,7 +787,7 @@ void launch_moe_gemm_q4_v2(
 
 
 // ---------------------------------------------------------------------------
-// M=1 gemm2 single-CTA-per-token (Change B, docs/gfx906/plan-moe-m1-zeros.md).
+// M=1 gemm2 single-CTA-per-token (Change B, docs/gfx906/glm53-flash.md).
 // One CTA per OUTPUT token loops the token's `output_topk` expert slots, dequant
 //+GEMV each expert against that slot's activation row, accumulates the
 // topk-weighted partials in registers, and DIRECT-stores the reduced row once.
@@ -965,7 +965,7 @@ __global__ void __launch_bounds__(THREADS)
 
 // ---------------------------------------------------------------------------
 // Fused activation + gemm2 + top-k reduce (path 6; design + measurements:
-// docs/gfx906/plan-moe-megakernel.md §4). ONE kernel for the whole gemm2 half
+// docs/gfx906/glm53-flash.md §4). ONE kernel for the whole gemm2 half
 // of a decode MoE layer-call:
 //   clamped swiglu(gate)*up  ->  W4 gemm2  ->  router-weighted top-k reduce
 //   ->  one direct store per output row.
@@ -1722,7 +1722,7 @@ void dispatch_moe_gemm_q4(
   // (Qwen3.5-35B-A3B, pp2048/tg256, graph): +2.72 % vs off; see
   // docs/gfx906/DEVLOG-moe-c2v.md "C2 combined TP=2 M=1 A/B".
   if (block_size_m == 1 && output_topk > 0 && size_m == output_topk) {
-    // Change B (docs/gfx906/plan-moe-m1-zeros.md): single-CTA-per-token gemm2.
+    // Change B (docs/gfx906/glm53-flash.md): single-CTA-per-token gemm2.
     // Opt-in (VLLM_GFX906_MOE_G2V3=1); default falls through to the v2/legacy
     // path below. Removes output.zero_() + the 8-way CAS. Python apply() drops
     // output.zero_() under the SAME predicate. Shape-gated to the SLICE=64 tile.
@@ -1817,7 +1817,7 @@ void dispatch_moe_gemm_q4(
           }
           return;
         }
-        // Change A (docs/gfx906/plan-moe-m1-zeros.md): gemm1 v2 direct-store
+        // Change A (docs/gfx906/glm53-flash.md): gemm1 v2 direct-store
         // for size_k==4096 (SLICE=512). The v2 kernel reduces K within the CTA
         // via LDS and DIRECT-stores (no K-split atomics), so w1_out need not be
         // pre-zeroed -- removing one memset launch per layer. Gated off by

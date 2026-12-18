@@ -3,7 +3,7 @@
 //
 // Why this exists: on this box kernel-level GPU tracing is unavailable through
 // rocprofiler-sdk (it collects zero records here, see
-// docs/gfx906/FINDINGS-why-no-kernel-profiler.md), and the step timer can only say
+// docs/gfx906/glm53-flash.md), and the step timer can only say
 // "the step took N ms of host time" -- which is exactly the number that misled us
 // (150 ms read as GPU time, then 34 ms read as a 4.4x win while throughput moved 18%).
 // This shim needs no profiler, no rocprofiler and no privilege: it interposes the HIP
@@ -305,7 +305,7 @@ WRAP(hipError_t, hipGraphLaunch, (hipGraphExec_t g, hipStream_t st), HIP_ERROR_N
 /* ---- captured-graph kernel inventory ---------------------------------------
  *
  * Kernel-level GPU tracing is unavailable on this box (rocprofiler-sdk collects zero records;
- * docs/gfx906/FINDINGS-rocprofv3-silence.md), so the question "what is a decode step actually
+ * docs/gfx906/glm53-flash.md), so the question "what is a decode step actually
  * made of" has been answered by ablation, and ablation has saturated. But a captured graph
  * carries its ENTIRE kernel inventory on the host side, and reading it needs no profiler, no
  * privilege, no device work and no boot: `hipGraphGetNodes` + `hipGraphKernelNodeGetParams` +
@@ -434,7 +434,7 @@ WRAP(hipError_t, hipModuleGetFunction,
  * offline kernel microbenchmarks (which know nothing about the real step). There has never been
  * a measurement in between, which is the actual reason ~42 ms of a 62.2 ms span is unattributed:
  * not hidden work, but a two-point ruler. rocprofv3 writes zero files here
- * (FINDINGS-rocprofv3-silence.md), so the profiler route that would supply this is closed.
+ * (docs/gfx906/glm53-flash.md), so the profiler route that would supply this is closed.
  *
  * The trick needs no edge surgery. hipGraphAddEventRecordNode(E, g, &node, 1, ev) ADDS a leaf
  * that depends on `node`; the event is recorded once `node` completes. (hipGraphRemoveEdges and

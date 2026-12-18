@@ -372,7 +372,7 @@ def report(m, args) -> None:
     all8 = m["weights_per_token_GiB_gpu"] * args.tp
     print(f"  cross-check: {all8:.2f} GiB per token across all {args.tp} GPUs vs the "
           "21.28 GiB/step derived independently in "
-          "FINDINGS-decode-is-not-bandwidth-bound.md -- agreement to 5%, from a "
+          "docs/gfx906/glm53-flash.md -- agreement to 5%, from a "
           "component split read out of the headers. That agreement is why the rest of "
           "this model is trusted; note it also confirms the old floor was right, and "
           "that 8-of-288 experts per token is what keeps it at 22 GiB and not 178.")

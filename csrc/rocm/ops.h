@@ -47,7 +47,7 @@ void moe_gptq_gemm_rdna3(torch::Tensor a, torch::Tensor c,
 // `c` is NOT pre-zeroed, and `act_limit`/`act_alpha` carry the activation
 // config (act_limit <= 0 = no clamp; beta is unsupported and gated out in
 // Python). See csrc/rocm/moe_q_gemm_gfx906.cu and
-// docs/gfx906/plan-moe-megakernel.md.
+// docs/gfx906/glm53-flash.md.
 void moe_gptq_gemm_gfx906(torch::Tensor a, torch::Tensor c,
                           torch::Tensor b_q_weight, torch::Tensor b_scales,
                           torch::Tensor b_qzeros, torch::Tensor topk_weights,

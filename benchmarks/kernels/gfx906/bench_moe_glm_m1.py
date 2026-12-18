@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: Copyright Kevin Read <me@kevin-read.com>
 """Per-launch attribution of ONE GLM-5.3-Flash MoE layer-call at decode shapes.
 
-Why this exists: the decode megakernel plan (docs/gfx906/plan-moe-megakernel.md)
+Why this exists: the decode megakernel plan (docs/gfx906/glm53-flash.md)
 hinges on a number nobody has measured directly — how many microseconds does
 each launch in the per-layer chain actually cost at the GLM shapes, in the
 regime serving runs in (graph replay, no host overhead). STATUS R5's "2.33 ms
@@ -248,7 +248,7 @@ def main() -> int:
     # GLM-5.3 config.swiglu_limit = 10.0 -> the production activation is
     # silu_and_mul_with_clamp(out, in, 10.0, 1.0, 0.0), NOT plain silu_and_mul.
     # Bench the one that runs (a fused act that drops the clamp is a silent
-    # numerics change -- see docs/gfx906/plan-moe-megakernel.md §3.1).
+    # numerics change -- see docs/gfx906/glm53-flash.md §3.1).
     act_cfg = ApplyMoEActivationConfig(
         clamp_limit=None if args.act_limit == 0 else args.act_limit)
     print(f"# activation: silu, clamp_limit={act_cfg.clamp_limit} "

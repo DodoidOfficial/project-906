@@ -50,7 +50,7 @@ def _width_for_busid(busid):
     torch/ROCm report the DISPLAY function here (18:00.0 for device 0), and every display function on
     this box reports 16x regardless of what the card is actually running -- reading width from the same
     node as the traffic counter is precisely the topology error already documented in
-    FINDINGS-pcie-bw-counter-and-prefill-egress.md. The DMA sibling two buses lower is the function
+    docs/gfx906/glm53-flash.md. The DMA sibling two buses lower is the function
     whose LnkSta tells the truth, so that is what gets read.
     """
     try:

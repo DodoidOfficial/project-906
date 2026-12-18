@@ -295,7 +295,7 @@ def test_mtp_rows_use_the_documented_definition(ws):
     it returns values around 1e-12 where the definition gives ~5-8, and marks 189
     columns finite where the definition marks 192. It never applies the in-page
     fp8 dequant scale on that branch and its broadcast matmul is shaped against a
-    different layout. See docs/gfx906/FINDINGS-indexer-logits-mtp-reference-wrong.md.
+    different layout. See docs/gfx906/glm53-flash.md.
 
     This test asserts the tiled kernel against the definition only. It deliberately
     does NOT assert the fallback stays broken: if upstream fixes it, this test keeps
