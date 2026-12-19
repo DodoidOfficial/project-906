@@ -1493,7 +1493,8 @@ if(VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/rocm/moe_m9_full_gfx906.cu"
     "csrc/rocm/w4a8_gemm_gfx906.cu"
     "csrc/rocm/w4a8_single_gemm_gfx906.cu"
-    "csrc/rocm/w4a8_moe_prefill_gfx906.cu")
+    "csrc/rocm/w4a8_moe_prefill_gfx906.cu"
+    "csrc/rocm/mxfp4_moe_gfx906.cu")
   set(VLLM_ROCM_EXT_FLAGS ${VLLM_GPU_FLAGS})
 
   # skinny_gemms*.cu are built on gfx9/gfx11 ISA (MFMA, dot2/dot4, legacy

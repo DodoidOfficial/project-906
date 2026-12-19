@@ -229,3 +229,15 @@ at::Tensor moe_fused2_m9_res_gfx906(
     const at::Tensor& w2_zp, const at::Tensor& topk_w,
     const at::Tensor& topk_ids, double act_limit, double act_alpha,
     std::optional<at::Tensor> residual_opt, std::optional<at::Tensor> out_opt);
+
+torch::Tensor mxfp4_moe_decode_gfx906(
+    torch::Tensor x, torch::Tensor w1, torch::Tensor w1_s,
+    torch::Tensor w2, torch::Tensor w2_s, torch::Tensor topk_ids,
+    torch::Tensor topk_weights, double clamp_scale);
+
+torch::Tensor mxfp4_moe_prefill_w4a8_gfx906(
+    torch::Tensor x, torch::Tensor w1, torch::Tensor w1_s,
+    torch::Tensor w2, torch::Tensor w2_s, torch::Tensor topk_weights,
+    torch::Tensor sorted_token_ids, torch::Tensor expert_ids,
+    torch::Tensor num_tokens_post_padded, int64_t top_k,
+    int64_t block_size_m, double clamp_scale);

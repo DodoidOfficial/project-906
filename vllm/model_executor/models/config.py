@@ -1130,6 +1130,50 @@ class LongcatFlashNgramForCausalLMConfig(VerifyAndUpdateConfig):
             compilation_config.cudagraph_mode = CUDAGraphMode.FULL
 
 
+class MistralLarge5ForCausalLMConfig(VerifyAndUpdateConfig):
+    """Model config verification for vLLM-native Mistral Large 5."""
+
+    @staticmethod
+    def verify_and_update_config(vllm_config: "VllmConfig") -> None:
+        from vllm.models.mistral.mistral_large5.nvidia.fp8_scales import (
+            exclude_ml5_modules_without_fp8_scales,
+        )
+
+        HybridAttentionMambaModelConfig.verify_and_update_config(vllm_config)
+        exclude_ml5_modules_without_fp8_scales(vllm_config)
+
+        # Piecewise CUDA graphs must split on the GDP linear-attention op
+        # (which reads attention metadata and mutates recurrent state).
+        compilation_config = vllm_config.compilation_config
+        gdp_attn_op = "vllm::mistral_large5_gdp_attention"
+        if gdp_attn_op not in compilation_config._attention_ops:
+            compilation_config._attention_ops = [  # type: ignore[misc]
+                *compilation_config._attention_ops,
+                gdp_attn_op,
+            ]
+        if (
+            compilation_config.splitting_ops is not None
+            and gdp_attn_op not in compilation_config.splitting_ops
+        ):
+            compilation_config.splitting_ops.append(gdp_attn_op)
+
+        model_config = vllm_config.model_config
+        if model_config is None:
+            return
+        text_config = model_config.hf_text_config
+        cache_config = vllm_config.cache_config
+        if getattr(text_config, "index_topk", None):
+            from vllm.platforms import current_platform
+
+            if cache_config.cache_dtype == "auto":
+                # On ROCm/gfx906 default to fp16/auto unless fp8_ds_mla is requested;
+                # on CUDA default to fp8_ds_mla.
+                if current_platform.is_cuda():
+                    cache_config.cache_dtype = "fp8_ds_mla"
+            if not cache_config.user_specified_block_size:
+                cache_config.block_size = 64
+
+
 MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "ColBERTJinaRobertaModel": JinaRobertaModelConfig,
     "ColQwen3_5": ColQwen3_5Config,
@@ -1166,6 +1210,8 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "LlamaNemotronVLModel": LlamaNemotronVLConfig,
     "Mamba2ForCausalLM": MambaModelConfig,
     "MambaForCausalLM": MambaModelConfig,
+    "MistralLarge5ForCausalLM": MistralLarge5ForCausalLMConfig,
+    "MistralLarge5ForConditionalGeneration": MistralLarge5ForCausalLMConfig,
     "NemotronHForCausalLM": NemotronHForCausalLMConfig,
     "NemotronHPuzzleForCausalLM": NemotronHForCausalLMConfig,
     "NemotronH_Nano_VL_V2": NemotronHNanoVLV2Config,

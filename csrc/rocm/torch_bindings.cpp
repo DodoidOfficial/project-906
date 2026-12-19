@@ -231,6 +231,16 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, rocm_ops) {
   rocm_ops.impl("moe_fused2_m9_res_gfx906", torch::kCUDA,
                 &moe_fused2_m9_res_gfx906);
 
+  rocm_ops.def(
+      "mxfp4_moe_decode_gfx906(Tensor x, Tensor w1, Tensor w1_s, Tensor w2, Tensor w2_s, Tensor topk_ids, Tensor topk_weights, float clamp_scale=16.0) -> Tensor");
+  rocm_ops.impl("mxfp4_moe_decode_gfx906", torch::kCUDA,
+                &mxfp4_moe_decode_gfx906);
+
+  rocm_ops.def(
+      "mxfp4_moe_prefill_w4a8_gfx906(Tensor x, Tensor w1, Tensor w1_s, Tensor w2, Tensor w2_s, Tensor topk_weights, Tensor sorted_token_ids, Tensor expert_ids, Tensor num_tokens_post_padded, int top_k, int block_size_m, float clamp_scale=16.0) -> Tensor");
+  rocm_ops.impl("mxfp4_moe_prefill_w4a8_gfx906", torch::kCUDA,
+                &mxfp4_moe_prefill_w4a8_gfx906);
+
   // Custom attention op
   // Compute the attention between an input query and the cached
   // keys/values using PagedAttention.

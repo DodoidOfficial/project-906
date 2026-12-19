@@ -35,6 +35,8 @@ QuantizationMethods = Literal[
     "inc",
     "mxfp4",
     "gpt_oss_mxfp4",
+    "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
+    "mistral_bf16_mxfp4_mxfp8_routed_experts",
     "deepseek_v4_fp8",
     "online",
     # Below are online quant shorthand names (see vllm.config.quantization).
@@ -152,6 +154,10 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
     from .mxfp4 import GptOssMxfp4Config, Mxfp4Config
     from .online.base import OnlineQuantizationConfig
     from .torchao import TorchAOConfig
+    from vllm.models.mistral.mistral_large5.nvidia.mxfp4_routed_experts import (
+        MistralBf16Mxfp4Mxfp8RoutedExpertsConfig,
+        MistralModelOptMxfp4Mxfp8RoutedExpertsConfig,
+    )
 
     method_to_config: dict[str, type[QuantizationConfig]] = {
         "awq": AutoAWQConfig,
@@ -175,6 +181,12 @@ def get_quantization_config(quantization: str) -> type[QuantizationConfig]:
         "inc": INCConfig,
         "mxfp4": Mxfp4Config,
         "gpt_oss_mxfp4": GptOssMxfp4Config,
+        "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts": (
+            MistralModelOptMxfp4Mxfp8RoutedExpertsConfig
+        ),
+        "mistral_bf16_mxfp4_mxfp8_routed_experts": (
+            MistralBf16Mxfp4Mxfp8RoutedExpertsConfig
+        ),
         "deepseek_v4_fp8": deepseek_config,
         "humming": HummingConfig,
         "online": OnlineQuantizationConfig,

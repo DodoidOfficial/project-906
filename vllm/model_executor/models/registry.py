@@ -172,6 +172,14 @@ _TEXT_GENERATION_MODELS = {
     "Ministral3ForCausalLM": ("mistral", "MistralForCausalLM"),
     "MistralForCausalLM": ("mistral", "MistralForCausalLM"),
     "MistralLarge3ForCausalLM": ("mistral_large_3", "MistralLarge3ForCausalLM"),
+    "MistralLarge5ForCausalLM": (
+        "vllm.models.mistral.mistral_large5",
+        "MistralLarge5ForCausalLM",
+    ),
+    "MistralLarge5ForConditionalGeneration": (
+        "vllm.models.mistral.mistral_large5",
+        "MistralLarge5ForConditionalGeneration",
+    ),
     "MixtralForCausalLM": ("mixtral", "MixtralForCausalLM"),
     "MiMoForCausalLM": ("mimo", "MiMoForCausalLM"),
     "MiMoV2FlashForCausalLM": ("mimo_v2", "MiMoV2FlashForCausalLM"),
@@ -668,6 +676,10 @@ _SPECULATIVE_DECODING_MODELS = {
     "EagleMistralLarge3ForCausalLM": (
         "mistral_large_3_eagle",
         "EagleMistralLarge3ForCausalLM",
+    ),
+    "MistralLarge5MTPModel": (
+        "vllm.models.mistral.mistral_large5",
+        "MistralLarge5MTP",
     ),
     "Eagle3DeepseekV2ForCausalLM": ("deepseek_eagle3", "Eagle3DeepseekV2ForCausalLM"),
     "Eagle3DeepseekV3ForCausalLM": ("deepseek_eagle3", "Eagle3DeepseekV2ForCausalLM"),

@@ -1389,6 +1389,8 @@ class ModelConfig:
                 "awq_marlin",
                 "inc",
                 "moe_wna16",
+                "mistral_modelopt_mxfp8_mxfp4_mxfp8_routed_experts",
+                "mistral_bf16_mxfp4_mxfp8_routed_experts",
                 "modelopt",
                 "modelopt_fp4",
                 "modelopt_mxfp8",

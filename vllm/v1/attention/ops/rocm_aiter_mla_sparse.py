@@ -985,6 +985,7 @@ def _mqa_logits_paged_tiled_kernel(
     stride_om,   # elements per row in out
     next_n,
     scale_base,        # fp32-element offset of the scale array inside a page
+    stride_kv_page,    # fp8-element (byte) stride between pages
     BLOCK_SIZE: tl.constexpr,
     H: tl.constexpr,
     D: tl.constexpr,
@@ -1026,10 +1027,8 @@ def _mqa_logits_paged_tiled_kernel(
     tok = tl.arange(0, BLOCK_SIZE)
     offs_d = tl.arange(0, D)
 
-    # A page is BLOCK_SIZE*(D+4) fp8 elements wide: the D-byte values per token,
-    # then the 4-byte scale per token in the tail. Striding by BLOCK_SIZE*D -- the
-    # value array alone -- walks off into the wrong page from tile 1 on.
-    page_elems: tl.constexpr = BLOCK_SIZE * (D + 4)
+    # A page starts every `stride_kv_page` fp8 elements (bytes); within a page,
+    # values occupy the first BLOCK_SIZE * D bytes and scales follow.
     if PRESHUFFLE:
         k_off = (
             (tok[None, :] // 16) * (16 * D)
@@ -1039,8 +1038,8 @@ def _mqa_logits_paged_tiled_kernel(
         )
     else:
         k_off = tok[None, :] * D + offs_d[:, None]
-    kt = tl.load(kv_ptr + page * page_elems + k_off).to(tl.float16)
-    sc = tl.load(ks_ptr + page * (page_elems // 4) + scale_base + tok)
+    kt = tl.load(kv_ptr + page * stride_kv_page + k_off).to(tl.float16)
+    sc = tl.load(ks_ptr + page * (stride_kv_page // 4) + scale_base + tok)
 
     mh = tl.arange(0, BLOCK_MH)
     n_mh_rows = next_n * H
@@ -1106,10 +1105,18 @@ def fp8_paged_mqa_logits_tiled(
     if weights.stride(-1) != 1:
         weights = weights.contiguous()
 
-    kv_flat = kv_cache.reshape(-1, block_size * (dim + 4))
-    kv_val = kv_flat.view(FP8_DTYPE)
-    kv_scale = kv_flat.view(torch.float32)
-    page_elems = block_size * (dim + 4)
+    num_blocks = kv_cache.shape[0]
+    if (
+        kv_cache.stride(1) == (dim + 4)
+        and kv_cache.stride(-1) == 1
+        and kv_cache.stride(0) % 4 == 0
+    ):
+        kv_2d = kv_cache.view(num_blocks, block_size * (dim + 4))
+    else:
+        kv_2d = kv_cache.contiguous().view(num_blocks, block_size * (dim + 4))
+    kv_val = kv_2d.view(FP8_DTYPE)
+    kv_scale = kv_2d.view(torch.float32)
+    stride_kv_page = kv_val.stride(0)
 
     # [B] -> [B * next_n] as a view: an expand/reshape copy would allocate and is
     # exactly the kind of per-step host-side work that breaks capture.
@@ -1133,6 +1140,7 @@ def fp8_paged_mqa_logits_tiled(
         and block_size in (16, 32, 64, 128, 256)
         and kv_cache.dim() == 4
         and kv_cache.shape[3] == 132
+        and kv_cache.is_contiguous()
         and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906")
     ):
         if (
@@ -1140,20 +1148,20 @@ def fp8_paged_mqa_logits_tiled(
             and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906_v2")
         ):
             torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906_v2(
-                q.view(torch.uint8),
+                q.contiguous().view(torch.uint8),
                 kv_cache,
-                weights.reshape(-1, heads),
-                ctx.reshape(-1),
+                weights.reshape(-1, heads).contiguous(),
+                ctx.reshape(-1).contiguous(),
                 block_tables.contiguous(),
                 out,
                 use_preshuffle,
             )
         else:
             torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906(
-                q.view(torch.uint8),
+                q.contiguous().view(torch.uint8),
                 kv_cache,
-                weights.reshape(-1, heads),
-                ctx.reshape(-1),
+                weights.reshape(-1, heads).contiguous(),
+                ctx.reshape(-1).contiguous(),
                 block_tables.contiguous(),
                 out,
                 use_preshuffle,
@@ -1171,6 +1179,7 @@ def fp8_paged_mqa_logits_tiled(
         out.stride(0),
         next_n,
         block_size * dim // 4,
+        stride_kv_page,
         BLOCK_SIZE=block_size,
         H=heads,
         D=dim,
