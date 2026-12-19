@@ -1,0 +1,137 @@
+# Mistral Large 5 on gfx906: implementation and configuration notes
+
+This page summarizes the gfx906 paths used by Mistral Large 5
+(`MistralLarge5ForConditionalGeneration`, also served as a smaller
+"NemoChonk-Nano" checkpoint) and the configuration measured on 4× MI50/MI60
+(32 GiB) cards. See [`running.md`](running.md) for the tested build and
+[`diagnostics.md`](diagnostics.md) for profiling switches.
+
+## Model and tested topology
+
+- **Architecture:** 72 sublayers that form 40 decoder blocks: 32 Gated
+  DeltaProduct (GDP) linear-attention blocks and 8 DSA sparse-MQA blocks;
+  latent shortcut MoE with 512 routed experts (top-10) plus one shared expert;
+  three wide residual streams; a sequential MTP head. The DSA indexer keeps an
+  FP8 key cache and the attention KV cache is `fp8_ds_mla` (528-byte rows).
+- **Topology:** TP=4 on four GPUs (no pipeline parallel, no DCP), MTP with
+  `num_speculative_tokens=3`, `--max-model-len 262144`, block size 256,
+  `--max-num-batched-tokens 2048`, `--gpu-memory-utilization 0.85`,
+  `FULL_DECODE_ONLY` graphs. Cold boot 114–170 s; 15.2 GiB of weights per rank;
+  the engine reports 513k–584k KV tokens (2.0–2.3× at 262k), the spread coming
+  from the block-size negotiation between the mamba state and the KV groups.
+- The checkpoint's MoE routed experts are stored OCP MXFP4 (`uint8` codes plus
+  per-32 E8M0 scales) and are kept in that layout; the rest of the model is
+  served in FP16. `params.json` asks for an FP32 unembedding head
+  (`unemb_logits_in_fp32`), which becomes `head_dtype: float32`.
+
+## Tool calling
+
+`--tool-call-parser mistral --reasoning-parser mistral` with
+`--enable-auto-tool-choice` works for `tool_choice` = `auto`, `required`,
+`none` and a named function. Two things are worth knowing:
+
+- `mistral-common` 2.0 changed `GrammarFactory.get_lark_from_jinja`: it requires
+  the `force_tool_names` keyword and rejects a `NamedToolChoice` value. The
+  parser detects the keyword by signature, and expresses a named choice as
+  `required` mode over a one-tool list, which is the same constraint. Older
+  `mistral-common` releases do not accept the keyword and are unaffected.
+- A named tool choice with `parallel_tool_calls` left at its default (`true`)
+  lets the grammar emit repeated calls, and the model does repeat the same call
+  until `max_tokens`. Send `parallel_tool_calls: false` to get exactly one call
+  and a clean stop.
+
+## Kernels that had to be enabled or fixed for ROCm
+
+The model's own kernels were written against CUDA and silently fell back on
+gfx906; several also failed to compile for a second, HIP-specific reason.
+
+- **Triton path gates.** `wide_residual`, `mlp`, `moe`, `indexer` and
+  `sparse_mqa` gate their fused kernels on `current_platform.is_cuda()`. On
+  gfx906 that meant a wide-residual read + write + two RMSNorms decomposed into
+  ~6 PyTorch ops per sublayer read, a sorted top-k router, a four-op
+  clamped-ReLU² activation, and an unfused indexer quantize/pad/clear. They are
+  now gated on `is_cuda() or is_rocm()`.
+- **HIP libdevice.** `_rms_norm_store` and `_fused_wide_read_rms_norm_kernel`
+  call `libdevice.div_rn`, which HIP's `triton.language.extra.hip.libdevice`
+  does not provide, so the fused wide-residual kernel did not compile at all.
+  They divide with `/` on ROCm (same IEEE division); `USE_DIV_RN` is a kernel
+  constexpr so the CUDA path keeps `div_rn`.
+- **`gdn_decode_prep` launch.** The fused width-4 conv plus decay/beta
+  projection passed `maxnreg=` (and a stray `launch_pdl`) as Triton keyword
+  arguments, which this Triton rejects, so any decode batch above 24 tokens
+  raised `KeyError` while capturing the decode graph. They are passed only on
+  CUDA.
+- **`is_arch_support_pdl`.** PDL is not available on gfx906, so the `LAUNCH_PDL`
+  branches are inert; the kernels are launched without them.
+
+## GDP (Gated DeltaProduct) decode path
+
+- The conv + decay/beta projection is fused (`gdn_decode_prep`, GEMV below 25
+  tokens, split-K tensor-core GEMM above) and costs ~9 µs/layer at M=4.
+- The log decays and update strengths run in one kernel (`gdp_gates`) instead of
+  softplus → exp → mul → sigmoid in four.
+- The delta rule itself is the vendored Flash Linear Attention recurrent kernel
+  on ROCm: the Cake (FlashInfer) and cuDNN Frost engines are SM100-only, and
+  `_use_fused_decode_prep` is therefore allowed without a Cake window on ROCm.
+- State dtype follows the cache config (FP32 recurrent state, FP16 conv state).
+
+## MoE, dense linears, and the unembedding head
+
+- Routed experts use the native MXFP4 kernels
+  (`csrc/rocm/mxfp4_moe_gfx906.cu`): a W4A16 direct-topk decode path and a
+  grouped BM=8 W4A8 path for prefill. The router (sigmoid + load-balancing bias
+  + top-k) runs in one kernel.
+- Dense and non-expert projections use the existing gfx906 FP16 GEMV/GEMM
+  family. The M≤4 GEMV (`dense_gemv_m4_gfx906`) **folds split-K into a single
+  pass by default**: one block reduces every shard in fixed order in FP32
+  registers and stores once, which is both deterministic and 0–31 % faster than
+  the CAS tiling it replaced (it drops a memset and the per-shard FP16
+  rounding). `VLLM_GFX906_GEMV_M4_SPLITK=1` restores the CAS tiling.
+- `dense_gemv_f32_m_gfx906` is an FP32-output sibling of that kernel, used for
+  the FP32 unembedding head: `torch.mm(out_dtype=float32)` reaches 2.35 ms for
+  the 65536×3072 head shard on this stack, against 0.51 ms for the row-parallel
+  FP16 dot with FP32 accumulate. The generic path stays for every other shape.
+- The MTP draft head uses `LocalArgmaxMixin`, so a draft step all-reduces
+  (value, index) pairs instead of gathering the full 262k-vocab logits. The
+  drafter cost 12.4 → 6.0 ms/step.
+
+## Collectives
+
+`CrossDeviceReduce`'s pull kernels (the gfx906 default,
+`VLLM_CUSTOM_ALLREDUCE_ALGO=2stage_pull_fused`) take the local input pointer
+rather than a `RankData*`: a pull kernel only ever reads its own payload, so the
+pull path now skips IPC buffer lookup and graph-buffer registration entirely.
+On this TP4 PCIe mesh an all-reduce costs ~2.7 ms/step (~11 % of the step) and
+the decode graph contains 100 of them; fusing the per-block routed and shared
+expert reductions is the obvious next step.
+
+## Performance characteristics
+
+- Served at concurrency 1 with temperature 0: 128 generated tokens in
+  2.25–2.64 s, 256 in 4.51 s (~57 tok/s), TTFT 0.55 s, and 1.0–1.35 accepted
+  drafts per step at k=3.
+- A decode step is ~24.7 ms of device span at batch 1 with the timers on
+  (`VLLM_GFX906_STEP_TIMER=1 VLLM_GFX906_STEP_SPLIT=1`). Measured step-span
+  medians drift ~20 % between identical boots at this sample count; prefer the
+  per-subsystem event spans (drafter, sample) or client-side TPOT for
+  comparisons.
+- The captured decode graph is 1346 kernel nodes and 36 distinct kernels, of
+  which 389 nodes (29 %) are copies and fills — the largest visible remaining
+  inefficiency besides the collectives.
+- The sparse-MQA Triton kernel costs ~61 µs/token at k=2048 (M=1) and 120 µs
+  for M=4. The indexer's decode path uses the capture-safe Triton paged-logits
+  kernel plus the native top-k (4 µs at k=2048 against 135 µs for the generic
+  `top_k_per_row_decode`).
+
+## Caveats
+
+- Numerics were checked against float64 references for the new kernels only
+  (FP8 quant/scale, fused gates, wide residual, MXFP4 MoE); no quality gate has
+  been run for this model. Treat the kernel-level agreement as a correctness
+  check, not as a model-quality claim.
+- The mixed-batch paths (prefill and decode in one step, DCP) are not exercised
+  by the tested launcher; `SparseMQAImpl` supports DCP, but the sparse path was
+  measured only with plain TP4.
+- The indexer's prefill workspace and the sparse-MQA prefill chunking follow
+  `sparse_mla_prefill_workspace_factor`; small values change which requests take
+  the FP8 kernel versus the dequantized workspace and therefore prefill latency.
