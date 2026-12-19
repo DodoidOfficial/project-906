@@ -369,6 +369,40 @@ def test_rocm_unquantized_gemm_spec_gemv_m4_real_kernel(monkeypatch, m):
 
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only kernel test")
+@pytest.mark.parametrize("m,k", [(3072, 768), (3072, 384), (1536, 768)])
+@pytest.mark.parametrize("n", [2, 3, 4, 5, 8])
+def test_rocm_unquantized_gemm_spec_gemv_m4_partial_k_shard(
+    monkeypatch, m: int, k: int, n: int
+) -> None:
+    """K not a multiple of the 512-element kchunk (ML5's routed up-proj K=768,
+    GDP o_proj K=384): the last shard is partial and the kernel masks the lanes
+    past K, so these shapes stay on the GEMV family instead of falling to
+    `triton_matmul` (26.0 vs 10-11 us measured on 3072x768).
+
+    The mask is only sound because K % 8 == 0: a lane owns 8 contiguous halves
+    and must never straddle the row end.
+    """
+    from vllm.platforms.rocm import on_gfx906
+
+    if not on_gfx906():
+        pytest.skip("the GEMV family is measured only on gfx906")
+    monkeypatch.delenv("VLLM_GFX906_GEMVM_RPT", raising=False)
+    monkeypatch.setenv("VLLM_GFX906_SPEC_GEMM", "1")
+    assert k % 8 == 0 and k % 512 != 0, (k, "the partial-shard case")
+    torch.manual_seed(7)
+    x = torch.randn(n, k, device="cuda", dtype=torch.float16)
+    weight = torch.randn(m, k, device="cuda", dtype=torch.float16)
+
+    assert utils._gfx906_spec_gemv_m4(weight, x) is not None, (
+        f"the GEMV dispatch declined K={k}"
+    )
+    out = utils.rocm_unquantized_gemm_impl(x, weight, None)
+    ref = torch.nn.functional.linear(x, weight)
+    assert out.shape == (n, m)
+    torch.testing.assert_close(out.float(), ref.float(), atol=0.3, rtol=2e-2)
+
+
+@pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only kernel test")
 @pytest.mark.skipif(
     _CAS_ARM,
     reason="the CAS tiling (VLLM_GFX906_GEMV_M4_SPLITK=1) is the "

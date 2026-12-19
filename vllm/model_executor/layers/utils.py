@@ -432,7 +432,11 @@ def _gfx906_spec_gemv_m4(
     # below untouched.
     if m == 5120 and 2048 <= k <= 2304:
         return None
-    if k % 1024 != 0 and k % 512 != 0:
+    # Any K % 8 == 0 shape: the kernel masks the lanes past K, so kchunk only
+    # has to be the largest power-of-two shard that keeps the grid useful. This
+    # covers K=768 (ML5's routed up-projection) and K=384 (GDP o_proj), which
+    # were falling to `triton_matmul` at ~2.4x the GEMV's cost.
+    if k % 8 != 0:
         return None
     kchunk = _gemv_m4_kchunk(k)
     _gfx906_kernel_env_log_once()

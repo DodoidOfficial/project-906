@@ -284,6 +284,33 @@ class GateLinear(ReplicatedLinear):
             output = torch.mm(x, self.weight.T, out_dtype=torch.float32)
             return self._return(output)
 
+        # Tier 5a: ROCm fp16 weight x fp32 output GEMV family. The fp32-weight
+        # fallback reaches hipBLAS (30.5 us at [512, 3072] with 3 rows) or, for a
+        # single row, `torch.mv` (45.7 us); the gfx906 row-parallel kernel is
+        # 11.7 us and 7.5 us at those widths and accumulates in fp32, so the only
+        # precision it gives up is the weight storage - which for a checkpoint
+        # that stores routers in BF16 is a gain, not a loss.
+        if (
+            self.out_dtype == torch.float32
+            and self.is_unquantized
+            and self.weight.dtype == torch.float16
+            and x.dtype == torch.float16
+            and getattr(self, "bias", None) is None
+            and 0 < x.shape[0] <= 4
+            and self.weight.shape[1] % 1024 == 0
+            and self.weight.shape[0] % 4 == 0
+            and x.is_cuda
+            and hasattr(torch.ops, "_rocm_C")
+            and hasattr(torch.ops._rocm_C, "dense_gemv_f32_m_gfx906")
+        ):
+            from vllm.platforms.rocm import on_gfx906
+
+            if on_gfx906():
+                output = torch.ops._rocm_C.dense_gemv_f32_m_gfx906(
+                    self.weight, x.contiguous(), 4
+                )
+                return self._return(output)
+
         # Tier 6: F.linear (ReplicatedLinear)
         if (
             self.out_dtype is not None

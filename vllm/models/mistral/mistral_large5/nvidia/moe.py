@@ -306,11 +306,17 @@ class MistralLatentMoE(nn.Module):
             RMSNorm(hidden_size, eps=config.rms_norm_eps) if has_shortcut else None
         )
 
+        # The router GEMM runs in fp32 accumulation (`out_dtype`) from an fp16
+        # weight: the checkpoint stores router weights in BF16, so fp16 storage
+        # loses nothing, and on gfx906 it is the difference between hipBLAS
+        # (30.5 us at [512, 3072], 45.7 us for one row) and the row-parallel
+        # kernel (11.7 us, 7.5 us) - see GateLinear's tier 5a.
         self.gate = GateLinear(
             hidden_size,
             num_experts,
             out_dtype=torch.float32,
-            force_fp32_compute=True,
+            params_dtype=torch.float16,
+            force_fp32_compute=False,
             prefix=f"{prefix}.gate",
         )
         self.router_biases: nn.Parameter | None = (
