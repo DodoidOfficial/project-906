@@ -728,6 +728,7 @@ def rocm_fp8_paged_mqa_logits(
     max_model_len: int,
     *,
     compress_ratio: int = 1,
+    preshuffle: bool | None = None,
 ) -> torch.Tensor:
     """Compute FP8 MQA logits using paged KV-cache.
 
@@ -745,6 +746,9 @@ def rocm_fp8_paged_mqa_logits(
             used to distribute work across SMs.
         max_model_len: Maximum sequence length used to size the logits output.
         compress_ratio: C4A (4) takes block-flat Triton; 1 and 2 stay on AITER.
+        preshuffle: Whether the indexer K cache rows are stored in the 16x16
+            SHUFFLE layout; None keeps the ``block_size > 1`` default (GLM's
+            pool-compressed cache and DeepSeek's writer are preshuffled).
 
     Returns:
         Logits tensor of shape [B * next_n, max_model_len], dtype
@@ -783,7 +787,7 @@ def rocm_fp8_paged_mqa_logits(
             if block_size in (16, 32, 64, 128, 256, 512, 1024) and q_fp8.shape[-1] == 128:
                 return fp8_paged_mqa_logits_tiled(
                     q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
-                    max_model_len,
+                    max_model_len, preshuffle,
                 )
             raise RuntimeError(
                 "gfx906 paged indexer logits: VLLM_GFX906_PAGED_MQA_TILED is set but "
@@ -1153,9 +1157,11 @@ def fp8_paged_mqa_logits_tiled(
         ):
             logger.info_once(
                 "gfx906 paged indexer logits backend: HIP v2 "
-                "(fp8_paged_mqa_logits_gfx906_v2, block_size=%d, stride0=%d)",
+                "(fp8_paged_mqa_logits_gfx906_v2, block_size=%d, stride0=%d, "
+                "preshuffle=%s)",
                 block_size,
                 kv_cache.stride(0),
+                use_preshuffle,
             )
             torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906_v2(
                 q.contiguous().view(torch.uint8),
@@ -1169,9 +1175,11 @@ def fp8_paged_mqa_logits_tiled(
         else:
             logger.info_once(
                 "gfx906 paged indexer logits backend: HIP v1 "
-                "(fp8_paged_mqa_logits_gfx906, block_size=%d, stride0=%d)",
+                "(fp8_paged_mqa_logits_gfx906, block_size=%d, stride0=%d, "
+                "preshuffle=%s)",
                 block_size,
                 kv_cache.stride(0),
+                use_preshuffle,
             )
             torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906(
                 q.contiguous().view(torch.uint8),
@@ -1515,6 +1523,7 @@ def rocm_aiter_sparse_attn_indexer_fake(
     candidate_blocks: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     candidate_write: bool = False,
+    indexer_cache_preshuffled: bool = True,
 ) -> torch.Tensor:
     return topk_indices_buffer
 
@@ -1539,6 +1548,7 @@ def rocm_aiter_sparse_attn_indexer(
     candidate_blocks: torch.Tensor | None = None,
     candidate_block_size: int = 0,
     candidate_write: bool = False,
+    indexer_cache_preshuffled: bool = True,
 ) -> torch.Tensor:
     from vllm._aiter_ops import rocm_aiter_ops
 
@@ -1654,7 +1664,10 @@ def rocm_aiter_sparse_attn_indexer(
                 chunk.cu_seq_lens,
                 token_to_seq=chunk.token_to_seq,
                 cache_layout=(
-                    "NORMAL" if _indexer_k_is_c4a_block_flat(compress_ratio) else None
+                    "NORMAL"
+                    if (not indexer_cache_preshuffled
+                        or _indexer_k_is_c4a_block_flat(compress_ratio))
+                    else None
                 ),
             )
             logits = rocm_fp8_mqa_logits(
@@ -1769,6 +1782,7 @@ def rocm_aiter_sparse_attn_indexer(
             decode_metadata.schedule_metadata,
             max_model_len=max_model_len,
             compress_ratio=compress_ratio,
+            preshuffle=indexer_cache_preshuffled,
         )
 
         if candidate_blocks is not None:

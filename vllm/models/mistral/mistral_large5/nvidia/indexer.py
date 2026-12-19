@@ -527,6 +527,14 @@ def packed_hybrid_block_size(
 class MistralIndexerCache(nn.Module, AttentionLayerBase):
     """Self-addressed FP8/BF16 key cache of the ML5 DSA indexer."""
 
+    #: The rows are written FLAT (token-major: ``token * 128 + dim``, scales in
+    #: a per-block tail) by ``_fp8_quant_and_cache_write``. Readers must not
+    #: assume the 16x16 SHUFFLE layout that GLM's kpool / DeepSeek's
+    #: ``indexer_k_quant_and_cache_triton`` writers produce -- that default is
+    #: derived from ``block_size > 1`` and is wrong for this model, which
+    #: scrambles the decode/prefill indexer scores above ``dsa.topk``.
+    indexer_cache_preshuffled = False
+
     def __init__(
         self,
         *,

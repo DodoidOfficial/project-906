@@ -40,6 +40,30 @@ def main() -> int:
     check("num_decode : num_decode + Sq" in backend_src,
           "Gfx906MLASparseImpl.forward_mha slices topk_indices_buffer and req_id_per_token from num_decode")
 
+    # The SHUFFLE layout is a property of the writer, not of block_size. GLM's
+    # kpool / DeepSeek's indexer_k_quant_and_cache_triton write 16x16 SHUFFLE;
+    # Mistral Large 5's _fp8_quant_and_cache_write writes FLAT token-major rows.
+    # Serving Mistral at block_size=256 with the default preshuffle read scrambles
+    # every indexer score, which collapses the top-2048 selection above
+    # dsa.topk (recall above 2048 tokens fell apart while <2048 was fine).
+    mistral_indexer_src = (
+        REPO / "vllm" / "models" / "mistral" / "mistral_large5" / "nvidia"
+        / "indexer.py"
+    ).read_text()
+    sparse_indexer_src = (
+        REPO / "vllm" / "model_executor" / "layers" / "sparse_attn_indexer.py"
+    ).read_text()
+    check("indexer_cache_preshuffled = False" in mistral_indexer_src,
+          "MistralIndexerCache declares its flat (non-preshuffled) cache layout")
+    check('getattr(k_cache, "indexer_cache_preshuffled", True)' in sparse_indexer_src,
+          "SparseAttnIndexer reads the cache layout with the preshuffled default")
+    check("indexer_cache_preshuffled=self.indexer_cache_preshuffled" in sparse_indexer_src,
+          "SparseAttnIndexer passes the layout to the ROCm indexer op")
+    check("preshuffle=indexer_cache_preshuffled" in ops_src,
+          "the ROCm indexer op passes the layout to the paged logits kernel")
+    check("not indexer_cache_preshuffled" in ops_src,
+          "the prefill gather uses NORMAL layout for a flat cache")
+
     # CPU round-trip proof: write [128, 128] using kpool_compress._cache_k_offset(preshuffle=True),
     # read back using _mqa_logits_paged_tiled_kernel's PRESHUFFLE formula -> exact [D, 128] transpose.
     block_size, D = 128, 128

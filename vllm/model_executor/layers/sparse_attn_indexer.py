@@ -1109,6 +1109,14 @@ class SparseAttnIndexer(CustomOp):
         self.skip_k_cache_insert = skip_k_cache_insert
         self.use_fp4_cache = use_fp4_cache
         self.compress_ratio = compress_ratio
+        # Whether the indexer K cache is stored in the 16x16 SHUFFLE layout.
+        # Cache modules whose writer stores flat rows declare
+        # ``indexer_cache_preshuffled = False``; GLM's pool-compressed cache
+        # and DeepSeek's ``indexer_k_quant_and_cache_triton`` writer are
+        # preshuffled when block_size > 1, so the default stays True.
+        self.indexer_cache_preshuffled = bool(
+            getattr(k_cache, "indexer_cache_preshuffled", True)
+        )
         # v4.1 two-level selection: the candidate source indexer writes the
         # top candidate blocks here; later indexers mask their scores with it.
         self.candidate_blocks = candidate_blocks
@@ -1286,6 +1294,7 @@ class SparseAttnIndexer(CustomOp):
                 candidate_blocks=self.candidate_blocks,
                 candidate_block_size=self.candidate_block_size,
                 candidate_write=self.candidate_write,
+                indexer_cache_preshuffled=self.indexer_cache_preshuffled,
             )
         raise RuntimeError(
             "Sparse attention indexer ROCm path requires AITER or a supported "

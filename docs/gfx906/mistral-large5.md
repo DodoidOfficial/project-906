@@ -174,6 +174,44 @@ these batch sizes. Treat PP here as a capacity choice, and note that a
 single-request decode keeps both stages serialized, so it does not by itself
 overlap the drafter with the target.
 
+## The indexer K cache layout: flat, not 16x16 preshuffled
+
+The gfx906 paged indexer-logits path derived its cache layout from the block
+size:
+
+```python
+use_preshuffle = (block_size > 1) if preshuffle is None else bool(preshuffle)
+```
+
+That default was written for GLM-5.3-Flash, whose `kpool_compress` writer stores
+the indexer K cache in a 16x16 SHUFFLE layout (DeepSeek-V3.2's
+`indexer_k_quant_and_cache_triton` does the same). Mistral Large 5's fp8 indexer
+cache is written **flat** (token-major `token*128 + dim`, scales in a per-block
+tail) by `_fp8_quant_and_cache_write`, so with `--block-size 256` every
+decode/prefill score was read through the wrong addressing: the logits differ
+from the true ones by O(the logits themselves), and the top-2048 selection
+becomes a random subset of the context.
+
+Why it hid so long: `dsa.topk = 2048`. Below 2048 tokens of context the top-k
+keeps every token, so a scrambled score changes the *order* but not the
+*set*, and short prompts behave normally. Above 2048 the model attends to a
+random 2048 of the context. Measured on the live server with a needle prompt:
+
+| prompt tokens | answer to "what is the vault access code?" |
+|---:|---|
+| 496 (before) | `ZEBRA-7391-QUARTZ` |
+| 5648 (before) | `ZEBRA-QUARTZ` -- digits lost |
+| 5648 (after) | `ZEBRA-7391-QUARTZ` |
+
+The fix makes the layout a property of the cache writer rather than of block
+size: `MistralIndexerCache.indexer_cache_preshuffled = False`; `SparseAttnIndexer`
+reads it (`getattr(..., True)` keeps GLM/DeepSeek preshuffled) and passes it
+through `rocm_aiter_sparse_attn_indexer` to both the prefill gather
+(`cache_layout="NORMAL"`) and `rocm_fp8_paged_mqa_logits` / 
+`fp8_paged_mqa_logits_tiled(preshuffle=...)`. The HIP backend log line now
+reports `preshuffle=` so a boot log records which layout was assumed.
+`tests/gfx906_paged_mqa_preshuffle.py` gates the wiring.
+
 ## The DSA top-k is already capped at the sequence length
 
 A natural-looking lever is to cap the sparse indexer's top-k at
