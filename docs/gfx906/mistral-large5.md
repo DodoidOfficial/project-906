@@ -95,6 +95,41 @@ gfx906; several also failed to compile for a second, HIP-specific reason.
   (value, index) pairs instead of gathering the full 262k-vocab logits. The
   drafter cost 12.4 → 6.0 ms/step.
 
+## Scheduler: mixed windows, PP phase packing, long-prefill threshold
+
+Three scheduler mechanisms the fork already carries are model-agnostic (all read
+from the environment in `v1/core/sched/scheduler.py`) and are worth enabling for
+this model:
+
+- `VLLM_GFX906_MIXED_WINDOWS=1` (`_MIXED_PREFILL_MS=700`, `_MIXED_DECODE_MS=1000`,
+  `_MIXED_WAIT_PRIORITY_MS=50`) divides engine time into coarse prefill and decode
+  windows instead of letting a long prefill stall every decode step.
+- `--long-prefill-token-threshold 512` pairs with it so a long prompt is chunked.
+- `VLLM_GFX906_PP_PHASE_PACK=2` (only meaningful with `pipeline_parallel_size > 1`)
+  staggers decode requests across PP phases: a request decodes on steps where
+  `step % pp == phase`, packing up to `2` per phase, which is what gives a
+  pipeline stages independent work instead of one batch everybody waits on.
+
+Measured (short = 49-token prompt/128 generated; long = 1752-token prompt/64
+generated; c = concurrent requests, 2 reps):
+
+| arm | c1 | c2 | c4 | long c1 decode | long c2 | long c4 |
+|---|---:|---:|---:|---:|---:|---:|
+| TP4, no scheduler flags | 55.0 | 72-78 | 104-113 | - | - | - |
+| TP4 + windows | 51.8 | **82-85** | 105-109 | 71.2 | **49.1** | **60.1** |
+| TP8, no scheduler flags | 55.6 | 71-85 | 115-123 | 71.6 | 48.5 | 58.5 |
+| TP8 + windows | 56.9 | **87-89** | 119-122 | 70-72 | **52.1** | **65.2** |
+| TP4xPP2, no scheduler flags | 49.9 | 45-60 | 68 | 61.8 | 34.0 | 42.1 |
+| TP4xPP2 + windows + phase pack | 53.2 | **74-80** | 69 | **67.4** | **45.4** | **46.2** |
+
+So the flags are a free 10-14 % at c=2 and 11 % on long-prompt concurrency, and
+phase packing finally gives PP a filled pipeline (PP2 c=2 nearly doubles) — but
+PP still trails by ~40 % at c=4 on a single model, because the per-step
+cross-stage handoff dominates. Recommended: TP4 + windows on four GPUs, TP8 +
+windows on eight (only ~10 % faster than TP4 at c=4, but 2.4x the KV capacity).
+For a pure single-stream latency benchmark, leaving the windows off is slightly
+better on four GPUs.
+
 ## Pipeline parallelism
 
 TP4×PP2 (8 GPUs) serves this model, including the MTP drafter, and is the
