@@ -110,8 +110,29 @@ this model:
   `step % pp == phase`, packing up to `2` per phase, which is what gives a
   pipeline stages independent work instead of one batch everybody waits on.
 
-Measured (short = 49-token prompt/128 generated; long = 1752-token prompt/64
-generated; c = concurrent requests, 2 reps):
+Measured. **Read the denominators**: the earlier wall-inclusive numbers
+(generated tokens / whole wall time) include TTFT and, in the long arm, the
+prefill of every prompt, so they are not decode rates. Steady-state decode is
+per request `gen / (finish - ttft)`, aggregated over the window where every
+request is decoding:
+
+| arm (TP4 / TP8, windows on) | c=1 decode | c=2 aggregate | c=4 aggregate | c=4 per stream |
+|---|---:|---:|---:|---:|
+| TP4, 48-token prompt / 128 gen | 73.3 | 109.7 | **170.6** | 35.5-43.7 |
+| TP8, 48-token prompt / 128 gen | 68.1 | 128.6 | **189.1** | 42.9-47.9 |
+| TP4, 1765-token prompt / 64 gen | 65.0 | 127.1 | **163.1** | - |
+| TP8, 1765-token prompt / 64 gen | 79.8 | 128.9 | **196.6** | - |
+
+Concurrency therefore scales ~2.3-2.5x from c=1 to c=4 and the 1765-token arm is
+prefill-dominated in wall time (4 x 1765 prompt tokens against 4 x 64 generated),
+so its wall-inclusive rate is a mixed metric and must not be quoted as a decode
+rate.
+
+The scheduler-flag comparison below uses the wall-inclusive metric for every arm
+(same workload in each row), so it is a valid A/B of the flags — not of the
+hardware's steady-state concurrency:
+
+| arm | c1 | c2 | c4 | long c1 decode | long c2 | long c4 |
 
 | arm | c1 | c2 | c4 | long c1 decode | long c2 | long c4 |
 |---|---:|---:|---:|---:|---:|---:|
@@ -121,6 +142,9 @@ generated; c = concurrent requests, 2 reps):
 | TP8 + windows | 56.9 | **87-89** | 119-122 | 70-72 | **52.1** | **65.2** |
 | TP4xPP2, no scheduler flags | 49.9 | 45-60 | 68 | 61.8 | 34.0 | 42.1 |
 | TP4xPP2 + windows + phase pack | 53.2 | **74-80** | 69 | **67.4** | **45.4** | **46.2** |
+
+(`long cN` in that table is generated tokens over the whole wall, prefill
+included — compare rows against each other, do not read it as a decode rate.)
 
 So the flags are a free 10-14 % at c=2 and 11 % on long-prompt concurrency, and
 phase packing finally gives PP a filled pipeline (PP2 c=2 nearly doubles) — but
