@@ -780,7 +780,7 @@ def rocm_fp8_paged_mqa_logits(
         from vllm import envs
 
         if envs.VLLM_GFX906_PAGED_MQA_TILED:
-            if block_size in (16, 32, 64, 128, 256) and q_fp8.shape[-1] == 128:
+            if block_size in (16, 32, 64, 128, 256, 512, 1024) and q_fp8.shape[-1] == 128:
                 return fp8_paged_mqa_logits_tiled(
                     q_fp8, kv_cache_fp8, weights, context_lens, block_tables,
                     max_model_len,
@@ -1137,16 +1137,26 @@ def fp8_paged_mqa_logits_tiled(
         os.environ.get("VLLM_GFX906_PAGED_MQA_HIP", "1") != "0"
         and dim == 128
         and heads <= 64
-        and block_size in (16, 32, 64, 128, 256)
+        and block_size in (16, 32, 64, 128, 256, 512, 1024)
         and kv_cache.dim() == 4
         and kv_cache.shape[3] == 132
-        and kv_cache.is_contiguous()
+        and kv_cache.stride(3) == 1
+        and kv_cache.stride(1) == 132
+        and kv_cache.stride(0) >= block_size * 132
+        and (kv_cache.stride(0) % 4 == 0)
+        and ((kv_cache.data_ptr() & 3) == 0)
         and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906")
     ):
         if (
             os.environ.get("VLLM_GFX906_PAGED_MQA_V2", "1")[:1] == "1"
             and hasattr(torch.ops._rocm_C, "fp8_paged_mqa_logits_gfx906_v2")
         ):
+            logger.info_once(
+                "gfx906 paged indexer logits backend: HIP v2 "
+                "(fp8_paged_mqa_logits_gfx906_v2, block_size=%d, stride0=%d)",
+                block_size,
+                kv_cache.stride(0),
+            )
             torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906_v2(
                 q.contiguous().view(torch.uint8),
                 kv_cache,
@@ -1157,6 +1167,12 @@ def fp8_paged_mqa_logits_tiled(
                 use_preshuffle,
             )
         else:
+            logger.info_once(
+                "gfx906 paged indexer logits backend: HIP v1 "
+                "(fp8_paged_mqa_logits_gfx906, block_size=%d, stride0=%d)",
+                block_size,
+                kv_cache.stride(0),
+            )
             torch.ops._rocm_C.fp8_paged_mqa_logits_gfx906(
                 q.contiguous().view(torch.uint8),
                 kv_cache,

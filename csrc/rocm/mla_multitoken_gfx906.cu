@@ -172,6 +172,7 @@ fp8_paged_mqa_logits_mt_kernel(
     const int32_t* __restrict__ ctx_ptr,    // [M]
     float* __restrict__ out_ptr,            // [M, max_model_len]
     const int64_t stride_qm, const int64_t stride_bt, const int64_t stride_om,
+    const int64_t stride_kv_page,
     const int32_t next_n, const int32_t block_size, const int32_t max_model_len,
     const int32_t num_blocks, const int32_t block_tables_width) {
   const int32_t seq = blockIdx.x;
@@ -220,8 +221,7 @@ fp8_paged_mqa_logits_mt_kernel(
       page = bt_ptr[(int64_t)seq * stride_bt + page_idx];
     }
     if (page >= 0 && page < num_blocks) {
-      const int64_t page_bytes = (int64_t)block_size * 132;
-      const uint8_t* page_base = kv_ptr + (int64_t)page * page_bytes;
+      const uint8_t* page_base = kv_ptr + (int64_t)page * stride_kv_page;
       // 8 x 16 B (uint4) cover the 128 dims of the token -> 8 uint4 words
       // -> 32 half2 -> 16 packed uint32.
       uint4 raw[8];
@@ -921,12 +921,17 @@ void fp8_paged_mqa_logits_gfx906_v2(torch::Tensor q, torch::Tensor kv_cache,
               "fp8_paged_mqa_logits_gfx906_v2: expected head_dim=128 and cache width=132");
   TORCH_CHECK(H >= 1 && H <= kMaxHeads,
               "fp8_paged_mqa_logits_gfx906_v2: expected 1 <= H <= 64");
-  TORCH_CHECK(block_size == 16 || block_size == 32 || block_size == 64 ||
-                  block_size == 128 || block_size == 256,
-              "fp8_paged_mqa_logits_gfx906_v2: block_size must be 16..256 power of two");
-  TORCH_CHECK(q.is_contiguous() && kv_cache.is_contiguous() && weights.is_contiguous() &&
+  TORCH_CHECK(block_size >= 16 && block_size <= 1024 &&
+                  (block_size & (block_size - 1)) == 0,
+              "fp8_paged_mqa_logits_gfx906_v2: block_size must be 16..1024 power of two");
+  TORCH_CHECK(q.is_contiguous() && weights.is_contiguous() &&
                   context_lens.is_contiguous() && block_tables.is_contiguous(),
               "fp8_paged_mqa_logits_gfx906_v2: inputs must be contiguous");
+  TORCH_CHECK(kv_cache.stride(3) == 1 && kv_cache.stride(1) == 132 &&
+                  kv_cache.stride(0) >= block_size * 132 &&
+                  (kv_cache.stride(0) % 4 == 0) &&
+                  ((reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) & 3u) == 0u),
+              "fp8_paged_mqa_logits_gfx906_v2: kv_cache must have contiguous 132-byte rows and 4-byte aligned page stride");
   if (B == 0 || next_n == 0 || max_model_len == 0) return;
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(q));
@@ -947,15 +952,15 @@ void fp8_paged_mqa_logits_gfx906_v2(torch::Tensor q, torch::Tensor kv_cache,
       fp8_paged_mqa_logits_mt_kernel<TILE_N, (HEADS), true>                         \
           <<<grid, block, 0, stream>>>(                                             \
               q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr, q.stride(1),         \
-              block_tables.stride(0), out.stride(0), (int32_t)next_n,               \
-              (int32_t)block_size, (int32_t)max_model_len,                          \
+              block_tables.stride(0), out.stride(0), kv_cache.stride(0),            \
+              (int32_t)next_n, (int32_t)block_size, (int32_t)max_model_len,         \
               (int32_t)kv_cache.size(0), (int32_t)block_tables.size(1));            \
     } else {                                                                        \
       fp8_paged_mqa_logits_mt_kernel<TILE_N, (HEADS), false>                        \
           <<<grid, block, 0, stream>>>(                                             \
               q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr, q.stride(1),         \
-              block_tables.stride(0), out.stride(0), (int32_t)next_n,               \
-              (int32_t)block_size, (int32_t)max_model_len,                          \
+              block_tables.stride(0), out.stride(0), kv_cache.stride(0),            \
+              (int32_t)next_n, (int32_t)block_size, (int32_t)max_model_len,         \
               (int32_t)kv_cache.size(0), (int32_t)block_tables.size(1));            \
     }                                                                               \
   } while (0)

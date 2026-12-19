@@ -4799,6 +4799,7 @@ fp8_paged_mqa_logits_gfx906_kernel(
     const int64_t stride_qm,
     const int64_t stride_bt,
     const int64_t stride_om,
+    const int64_t stride_kv_page,
     const int32_t next_n,
     const int32_t H,
     const int32_t block_size,
@@ -4849,8 +4850,7 @@ fp8_paged_mqa_logits_gfx906_kernel(
   half2 k_vec[8];
   float sc = 0.0f;
   if (n_valid && page >= 0 && page < num_blocks) {
-    const int64_t page_bytes = (int64_t)block_size * 132;
-    const uint8_t* page_base = kv_ptr + (int64_t)page * page_bytes;
+    const uint8_t* page_base = kv_ptr + (int64_t)page * stride_kv_page;
     const int64_t k_off = PRESHUFFLE
         ? (((int64_t)(tok_in_page >> 4) << 11) + (int64_t)dg * 256 + ((tok_in_page & 15) << 4))
         : ((int64_t)tok_in_page * 128 + (int64_t)dg * 16);
@@ -4937,12 +4937,17 @@ void fp8_paged_mqa_logits_gfx906(
               "fp8_paged_mqa_logits_gfx906: expected head_dim=128 and cache width=132");
   TORCH_CHECK(H >= 1 && H <= 64,
               "fp8_paged_mqa_logits_gfx906: expected 1 <= H <= 64");
-  TORCH_CHECK(block_size == 16 || block_size == 32 || block_size == 64 ||
-                  block_size == 128 || block_size == 256,
-              "fp8_paged_mqa_logits_gfx906: block_size must be 16..256 power of two");
-  TORCH_CHECK(q.is_contiguous() && kv_cache.is_contiguous() && weights.is_contiguous() &&
+  TORCH_CHECK(block_size >= 16 && block_size <= 1024 &&
+                  (block_size & (block_size - 1)) == 0,
+              "fp8_paged_mqa_logits_gfx906: block_size must be 16..1024 power of two");
+  TORCH_CHECK(q.is_contiguous() && weights.is_contiguous() &&
                   context_lens.is_contiguous() && block_tables.is_contiguous(),
               "fp8_paged_mqa_logits_gfx906: inputs must be contiguous");
+  TORCH_CHECK(kv_cache.stride(3) == 1 && kv_cache.stride(1) == 132 &&
+                  kv_cache.stride(0) >= block_size * 132 &&
+                  (kv_cache.stride(0) % 4 == 0) &&
+                  ((reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) & 3u) == 0u),
+              "fp8_paged_mqa_logits_gfx906: kv_cache must have contiguous 132-byte rows and 4-byte aligned page stride");
 
   if (B == 0 || next_n == 0 || max_model_len == 0) {
     return;
@@ -4965,13 +4970,13 @@ void fp8_paged_mqa_logits_gfx906(
     if (preshuffle) {
       fp8_paged_mqa_logits_gfx906_kernel<TILE_N, true><<<grid, block, 0, stream>>>(
           q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr,
-          q.stride(1), block_tables.stride(0), out.stride(0),
+          q.stride(1), block_tables.stride(0), out.stride(0), kv_cache.stride(0),
           (int32_t)next_n, (int32_t)H, (int32_t)block_size,
           (int32_t)max_model_len, (int32_t)kv_cache.size(0));
     } else {
       fp8_paged_mqa_logits_gfx906_kernel<TILE_N, false><<<grid, block, 0, stream>>>(
           q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr,
-          q.stride(1), block_tables.stride(0), out.stride(0),
+          q.stride(1), block_tables.stride(0), out.stride(0), kv_cache.stride(0),
           (int32_t)next_n, (int32_t)H, (int32_t)block_size,
           (int32_t)max_model_len, (int32_t)kv_cache.size(0));
     }
@@ -4982,13 +4987,13 @@ void fp8_paged_mqa_logits_gfx906(
     if (preshuffle) {
       fp8_paged_mqa_logits_gfx906_kernel<TILE_N, true><<<grid, block, 0, stream>>>(
           q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr,
-          q.stride(1), block_tables.stride(0), out.stride(0),
+          q.stride(1), block_tables.stride(0), out.stride(0), kv_cache.stride(0),
           (int32_t)next_n, (int32_t)H, (int32_t)block_size,
           (int32_t)max_model_len, (int32_t)kv_cache.size(0));
     } else {
       fp8_paged_mqa_logits_gfx906_kernel<TILE_N, false><<<grid, block, 0, stream>>>(
           q_ptr, kv_ptr, bt_ptr, w_ptr, ctx_ptr, out_ptr,
-          q.stride(1), block_tables.stride(0), out.stride(0),
+          q.stride(1), block_tables.stride(0), out.stride(0), kv_cache.stride(0),
           (int32_t)next_n, (int32_t)H, (int32_t)block_size,
           (int32_t)max_model_len, (int32_t)kv_cache.size(0));
     }
