@@ -174,6 +174,41 @@ these batch sizes. Treat PP here as a capacity choice, and note that a
 single-request decode keeps both stages serialized, so it does not by itself
 overlap the drafter with the target.
 
+## The DSA top-k is already capped at the sequence length
+
+A natural-looking lever is to cap the sparse indexer's top-k at
+`min(dsa.topk, kv_len)` -- a checkpoint's `topk: 2048` is a cap, not a
+requirement. Measured before changing anything, it is **already implemented in
+three places**, so there is nothing to win:
+
+- the sparse-MQA kernel takes a `HAS_TOPK_LENGTH` per-row length and starts from
+  `eff_topk = min(topk_length[row], index_topk)`; `valid_counts` (the count of
+  non-`-1` indices, produced by the fused convert kernel) feeds it. Isolation
+  bench, 3 query rows x 16 heads, 4096-row cache: 181.7 us/call with the cap
+  off (2048 slots) against 118.8 us with it on at 300 valid rows, and 31.1 us
+  with no valid rows at all.
+- the gfx906 radix top-k scans `[row_start, row_end)` with `row_end` = the
+  sequence length, so a short row costs a short scan. That is also why moving
+  the decode indexer to it was worth 1.2 ms (the sampler fallback it replaced
+  scanned a different extent).
+- the indexer-logits grid is launched over `cdiv(max_model_len, page)` but each
+  program early-exits when its page starts past the row's context, so bounding
+  the grid is worth nothing: 36.0 us/call at a 1024-program grid, 35.3 us at a
+  16-program grid, same context.
+
+Consequently the earlier observation that ms/step is flat in context (24.87 at a
+32-token prompt, 24.88 at 873) is *not* evidence of padded work -- it is what a
+correctly length-bounded stack looks like in that range. The one residual
+inefficiency is that `num_splits` is derived from `index_topk` rather than the
+batch's real length (118.8 -> 102.4 us/call at 8 splits instead of 16), which is
+under 1 % of a step and costs a host-side length decision, so it is parked.
+
+What remains in the sparse stack is the kernel itself: 4.77 ms/step of the 7.42
+measured for all eight DSA layers, in Mistral's own Triton split+merge. GLM's
+HIP `mla_sparse_paged_decode_gfx906_v2` cannot serve it (it requires
+`head_dim 512/576` over fp16 `[K|V]` rows; this model is 256-dim over 528-byte
+`fp8_ds_mla` rows). A HIP kernel for that shape is the next real item.
+
 ## Dense dispatch coverage (GEMV family and the router GEMM)
 
 Two gaps left dense work on generic kernels, both visible as node classes in a
