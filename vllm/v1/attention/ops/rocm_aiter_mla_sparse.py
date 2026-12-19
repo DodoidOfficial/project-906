@@ -1812,16 +1812,59 @@ def rocm_aiter_sparse_attn_indexer(
                 topk_tokens,
             )
         else:
-            torch.ops._C.top_k_per_row_decode(
-                logits,
-                next_n,
-                decode_metadata.seq_lens,
-                topk_indices,
-                num_rows,
-                logits.stride(0),
-                logits.stride(1),
-                topk_tokens,
+            # gfx906 HIP radix select, the same kernel the prefill branch and
+            # the Python `SparseIndexerTopk` per-row path use. This decode branch
+            # is the one `rocm_aiter_sparse_attn_indexer` takes on gfx906 and it
+            # had no HIP arm at all, so an indexer ran the sampler's histogram
+            # fallback here while GLM ran the 2048-bin radix. Measured in
+            # serving: 19.43 -> 18.27 ms/step (-6.0 %), 64.8 -> 70.0 tok/s, with
+            # identical selections against the fallback on short, medium and
+            # saturated rows (tests/gfx906_indexer_topk_decode.py).
+            # Opt out with VLLM_GFX906_TOPK_2048_HIP_DECODE=0.
+            hip_2048 = (
+                _ON_GFX906
+                and topk_tokens == 2048
+                and logits.dtype == torch.float32
+                and logits.stride(1) == 1
+                and os.environ.get("VLLM_GFX906_TOPK_2048_HIP_DECODE", "1")[:1]
+                == "1"
+                and hasattr(torch.ops._rocm_C, "top_k_per_row_2048_gfx906")
             )
+            if hip_2048:
+                seq_lens = decode_metadata.seq_lens
+                if seq_lens.numel() == num_rows:
+                    row_ends = seq_lens.reshape(-1).to(torch.int32)
+                else:
+                    next_n_offsets = torch.arange(
+                        next_n, dtype=torch.int32, device=seq_lens.device
+                    )
+                    row_ends = (
+                        (seq_lens.reshape(-1, 1) - next_n + 1 + next_n_offsets)
+                        .clamp_(min=0)
+                        .reshape(-1)
+                        .to(torch.int32)
+                    )
+                torch.ops._rocm_C.top_k_per_row_2048_gfx906(
+                    logits,
+                    torch.zeros_like(row_ends),
+                    row_ends,
+                    topk_indices,
+                    num_rows,
+                    logits.stride(0),
+                    logits.stride(1),
+                    topk_tokens,
+                )
+            else:
+                torch.ops._C.top_k_per_row_decode(
+                    logits,
+                    next_n,
+                    decode_metadata.seq_lens,
+                    topk_indices,
+                    num_rows,
+                    logits.stride(0),
+                    logits.stride(1),
+                    topk_tokens,
+                )
 
         if decode_metadata.requires_padding:
             # if padded, we need to unpack
