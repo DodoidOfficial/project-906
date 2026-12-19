@@ -17,6 +17,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 import vllm.envs as envs
+from vllm import gfx906_ablate as _ablate
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import CacheConfig, CUDAGraphMode, VllmConfig
 from vllm.config.model import ModelDType
@@ -1581,14 +1582,22 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         output = hidden_states.new_empty(
             hidden_states.shape[0], self.output_dim // self.tp_size
         )
-        torch.ops.vllm.mistral_large5_gdp_attention(
-            mixed_qkv,
-            decay,
-            beta,
-            hidden_states,
-            output,
-            layer_name=layer_name,
-        )
+        if _ablate.on("gdp_kernel"):
+            # Marginal-cost seam: only the recurrent kernel itself. Every prep
+            # around it -- wqkv_gate, the decay/beta projections, the gate
+            # kernel, the state update plumbing -- still runs, and the output it
+            # would have written is zero. Compare ms/step, never tokens/s.
+            # See vllm/gfx906_ablate.py.
+            output.zero_()
+        else:
+            torch.ops.vllm.mistral_large5_gdp_attention(
+                mixed_qkv,
+                decay,
+                beta,
+                hidden_states,
+                output,
+                layer_name=layer_name,
+            )
         # In the compiled graph: the norm's custom op still picks its launch
         # configuration from the batch size at run time.
         output, _ = call_row_parallel(self.o_proj, self.o_norm(output, gate))

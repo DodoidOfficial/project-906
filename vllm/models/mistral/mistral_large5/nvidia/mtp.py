@@ -12,6 +12,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
+from vllm import gfx906_ablate as _ablate
 from vllm.config import VllmConfig
 from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -298,6 +299,15 @@ class MistralLarge5MTPModel(nn.Module):
         inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor:
         del positions
+        if _ablate.on("draft"):
+            # Marginal-cost seam for the ML5 MTP block: the fused enorm/hnorm +
+            # eagle projection + the draft decoder layer (its own DSA mixer and
+            # MoE) + the final norm, replaced by zeros. The proposer loop, the
+            # draft head and the verify width all stay, so the step structure
+            # does not change and ms/step remains comparable. Draft logits are
+            # then constant, so acceptance collapses: compare ms/step, never
+            # tokens/s. See vllm/gfx906_ablate.py.
+            return torch.zeros_like(hidden_states)
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
         if self.norm_e is not None:

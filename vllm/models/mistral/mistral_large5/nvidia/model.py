@@ -25,6 +25,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
+from vllm import gfx906_ablate as _ablate
 from vllm.config import VllmConfig
 from vllm.distributed import (
     get_pp_group,
@@ -536,10 +537,34 @@ class MistralLarge5DecoderLayer(nn.Module):
                 layer_name,
             )
 
-        if isinstance(self.self_attn, MistralGDPAttention):
+        is_gdp = isinstance(self.self_attn, MistralGDPAttention)
+        if is_gdp:
             assert normed is not None
-            mixer_output = self.self_attn(
-                positions, normed, qkv_gate_input=linear_input
+            if _ablate.on("gdp_mixer"):
+                # Marginal-cost seam: the whole GDP mixer -- the qkv projection,
+                # the decay/beta/gates preps, the FLA recurrent kernel and the
+                # o_proj -- replaced by the shape-correct zeros it would have
+                # written. `gdp_kernel` (inside gdp.py) deletes only the
+                # recurrent kernel, so prep and projection price separately.
+                # See vllm/gfx906_ablate.py.
+                mixer_output = torch.zeros(
+                    (num_tokens, self.hidden_size),
+                    dtype=normed.dtype,
+                    device=normed.device,
+                )
+            else:
+                mixer_output = self.self_attn(
+                    positions, normed, qkv_gate_input=linear_input
+                )
+        elif _ablate.on("sparse_mixer"):
+            # Marginal-cost seam: the whole sparse-MQA DSA mixer -- the indexer
+            # (its own q/k norms, logits and top-k), the paged MQA kernel and
+            # the o_proj -- as zeros. `sparse_kernel` (inside sparse_mqa.py)
+            # keeps the indexer and the gather and deletes only the kernel.
+            mixer_output = torch.zeros(
+                (num_tokens, self.hidden_size),
+                dtype=normed.dtype,
+                device=normed.device,
             )
         else:
             mixer_output = self.self_attn(linear_input, normed_hidden_states=normed)
@@ -665,13 +690,24 @@ class MistralLarge5DecoderLayer(nn.Module):
                         shortcut_opt, down_proj_input = block_input[1]
                         assert shortcut_opt is not None
                         shortcut = shortcut_opt
-                    routed_output, shared_output = self.mlp(
-                        ffn_input,
-                        shortcut,
-                        down_proj_input,
-                        scatter=scatter,
-                        gather_routed=gather if use_local_moe else None,
-                    )
+                    if _ablate.on("moe"):
+                        # Marginal-cost seam: the whole latent MoE -- the router
+                        # gate and its top-k, the routed MXFP4 experts, the
+                        # routed epilogue and the shared expert -- as zeros. The
+                        # wide residuals, the norms and the joins still run.
+                        # Only the non-overlapped serving path is seamed; a
+                        # run with routed-MoE overlap on must not use this arm.
+                        # See vllm/gfx906_ablate.py.
+                        routed_output = torch.zeros_like(down_proj_input)
+                        shared_output = torch.zeros_like(down_proj_input)
+                    else:
+                        routed_output, shared_output = self.mlp(
+                            ffn_input,
+                            shortcut,
+                            down_proj_input,
+                            scatter=scatter,
+                            gather_routed=gather if use_local_moe else None,
+                        )
                     if scatter is not None:
                         shared_output = maybe_scatter_sublayer(
                             self.mlp.shared_experts, shared_output, scatter
@@ -681,7 +717,13 @@ class MistralLarge5DecoderLayer(nn.Module):
                 else:
                     update, extra_update = routed_output, shared_output
             else:
-                update = self.mlp(ffn_input)
+                if _ablate.on("dense_mlp"):
+                    # Marginal-cost seam: the dense (non-MoE) block's feed-forward
+                    # -- clamped-ReLU2 up/gate projections and the down
+                    # projection -- as zeros. See vllm/gfx906_ablate.py.
+                    update = torch.zeros_like(ffn_input)
+                else:
+                    update = self.mlp(ffn_input)
                 if scatter is not None:
                     update = maybe_scatter_sublayer(self.mlp, update, scatter)
 

@@ -15,6 +15,7 @@ import os
 import torch
 import torch.nn.functional as F
 
+from vllm import gfx906_ablate as _ablate
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
     FusedMoEMethodBase,
@@ -194,6 +195,15 @@ class Gfx906Mxfp4MoEMethod(FusedMoEMethodBase):
     ) -> torch.Tensor:
         """Compute routed MXFP4 MoE output for active experts only."""
         num_tokens, hidden_size = x.shape
+        if _ablate.on("moe_experts"):
+            # Marginal-cost seam: only the routed-expert math -- the align, the
+            # MXFP4 (W4A16) or W4A8 GEMMs and the scatter -- as zeros. The
+            # router gate, the top-k and the shared expert still run, so this
+            # prices what a faster expert kernel could actually win. Compare
+            # ms/step, never tokens/s. See vllm/gfx906_ablate.py.
+            return torch.zeros(
+                (num_tokens, hidden_size), dtype=x.dtype, device=x.device
+            )
         w1_p = layer.w13_weight
         w1_s = layer.w13_weight_scale
         w2_p = layer.w2_weight

@@ -65,6 +65,21 @@ byte-identical production run)
                  so the step structure does not change under the measurement.
     lmhead       the vocab-parallel logits GEMM + gather (target and draft
                  heads alike). The per-token fp16 mass here is ~2.4 GiB.
+    gdp_mixer / sparse_mixer / gdp_kernel / sparse_kernel / dense_mlp
+                 Mistral Large 5's two mixer families and its dense blocks. The
+                 model has no frozen seam names to inherit from GLM's MoE/MLA
+                 layout, and the mixer is the whole per-layer non-FFN cost:
+                 gdp_mixer is GDP's qkv + decay/beta/gate preps + the FLA
+                 recurrent kernel + o_proj; gdp_kernel is that recurrent kernel
+                 alone (preps and projections kept), because a Triton recurrent
+                 kernel is the kind of thing whose standalone bench and served
+                 delta disagree by an integer factor. sparse_mixer/sparse_kernel
+                 are the same split for the DSA layers (the kernel-only arm
+                 still runs the indexer and the top-k gather). dense_mlp covers
+                 the model's four dense blocks. The `moe` and `draft` arms carry
+                 over to this model: `moe` seams the non-overlapped serving
+                 path only, so a run with routed-MoE overlap enabled must not
+                 use it.
     mhc          the whole mHC hyper-connection block (hc_pre / hc_post /
                  hc_fused_post_pre), replaced by shape-correct zeros. On gfx906
                  these ops fall through AITER and TileLang to the PyTorch
@@ -139,6 +154,13 @@ ARMS: tuple[str, ...] = (
     "attn_sparse_decode",
     "draft",
     "lmhead",
+    "gdp_mixer",         # Mistral Large 5: whole GDP mixer (qkv, preps, recurrent, o_proj)
+    "gdp_kernel",        # Mistral Large 5: the FLA recurrent kernel alone
+    "sparse_mixer",      # Mistral Large 5: whole sparse-MQA DSA mixer (indexer, kernel, o_proj)
+    "sparse_kernel",     # Mistral Large 5: the paged MQA kernel alone, gather kept
+    "moe",               # Mistral Large 5 as well: the whole latent MoE as zeros
+    "moe_experts",       # Mistral Large 5: the routed MXFP4 expert kernels alone
+    "dense_mlp",         # Mistral Large 5: the dense (non-MoE) feed-forward blocks
     "ar",
     "mhc",
     "mhc_sinkhorn",

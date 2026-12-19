@@ -35,6 +35,7 @@ from torch import nn
 from transformers import PreTrainedConfig
 
 from vllm import _custom_ops as ops
+from vllm import gfx906_ablate as _ablate
 from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.config.cache import CacheDType
 from vllm.distributed.parallel_state import get_dcp_group
@@ -622,6 +623,13 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
         )
         kv = rows.unsqueeze(1)
         indices = global_indices.unsqueeze(1)
+        if _ablate.on("sparse_kernel"):
+            # Marginal-cost seam: only the attention kernel(s). The indexer, the
+            # row view and the top-k-to-global conversion all still run, and the
+            # output the kernel would have written is zero. Compare ms/step,
+            # never tokens/s. See vllm/gfx906_ablate.py.
+            output.zero_()
+            return output
         if prefill is None:
             # The kernel pads small head counts itself and splits the top-k of
             # small batches across CTAs.
