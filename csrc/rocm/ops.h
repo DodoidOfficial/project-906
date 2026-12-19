@@ -246,3 +246,15 @@ torch::Tensor mxfp4_moe_prefill_w4a8_gfx906(
     torch::Tensor sorted_token_ids, torch::Tensor expert_ids,
     torch::Tensor num_tokens_post_padded, int64_t top_k,
     int64_t block_size_m, double clamp_scale);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+sparse_mqa_fp8_decode_gfx906(
+    torch::Tensor q, torch::Tensor kv, torch::Tensor indices,
+    double sm_scale, std::optional<torch::Tensor> topk_length_opt,
+    std::optional<torch::Tensor> out_opt);
+
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+sparse_mqa_fp16_decode_gfx906(
+    torch::Tensor q, torch::Tensor kv, torch::Tensor indices,
+    double sm_scale, std::optional<torch::Tensor> topk_length_opt,
+    std::optional<torch::Tensor> out_opt);

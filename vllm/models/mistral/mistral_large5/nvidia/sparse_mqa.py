@@ -26,6 +26,7 @@ partial outputs (see `SparseMQAImpl._forward_dcp`).
 """
 
 import functools
+import os
 from dataclasses import dataclass, field, replace
 from typing import Any, ClassVar, cast
 
@@ -56,6 +57,13 @@ from vllm.models.mistral.mistral_large5.nvidia.sparse_mqa_triton import (
 )
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+
+try:
+    from vllm.platforms.rocm import on_gfx906
+except ImportError:
+
+    def on_gfx906() -> bool:
+        return False
 from vllm.v1.attention.backend import (
     AttentionBackend,
     AttentionCGSupport,
@@ -90,6 +98,78 @@ logger = init_logger(__name__)
 
 _HEAD_SIZE = 256
 _MAX_NUM_HEADS = 128
+
+
+def _gfx906_sparse_mqa_fp8_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Native gfx906 HIP FP8 sparse MQA decode, with Triton fallback."""
+    if (
+        attn_sink is None
+        and q.is_cuda
+        and q.dtype == torch.float16
+        and kv.dtype == torch.uint8
+        and q.ndim == 3
+        and q.shape[2] == _HEAD_SIZE
+        and q.stride(2) == 1
+        and kv.ndim == 3
+        and kv.shape[1] == 1
+        and kv.shape[2] == FP8_ROW_BYTES
+        and kv.stride(2) == 1
+        and (kv.stride(0) % 4 == 0)
+        and ((kv.data_ptr() & 3) == 0)
+        and indices.ndim == 3
+        and indices.stride(2) == 1
+        and (out is None or (out.dtype == torch.float16 and out.stride(2) == 1))
+    ):
+        return torch.ops._rocm_C.sparse_mqa_fp8_decode_gfx906(
+            q, kv, indices, float(sm_scale), topk_length, out
+        )
+    return triton_sparse_mqa_fp8_fwd(
+        q, kv, indices, sm_scale, attn_sink, topk_length, out
+    )
+
+
+def _gfx906_sparse_mqa_fp16_fwd(
+    q: torch.Tensor,
+    kv: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    attn_sink: torch.Tensor | None = None,
+    topk_length: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Native gfx906 HIP FP16 sparse MQA decode, with Triton fallback."""
+    if (
+        attn_sink is None
+        and q.is_cuda
+        and q.dtype == torch.float16
+        and kv.dtype == torch.float16
+        and q.ndim == 3
+        and q.shape[2] == _HEAD_SIZE
+        and q.stride(2) == 1
+        and kv.ndim == 3
+        and kv.shape[1] == 1
+        and kv.shape[2] == 2 * _HEAD_SIZE
+        and kv.stride(2) == 1
+        and (kv.stride(0) % 2 == 0)
+        and ((kv.data_ptr() & 3) == 0)
+        and indices.ndim == 3
+        and indices.stride(2) == 1
+        and (out is None or (out.dtype == torch.float16 and out.stride(2) == 1))
+    ):
+        return torch.ops._rocm_C.sparse_mqa_fp16_decode_gfx906(
+            q, kv, indices, float(sm_scale), topk_length, out
+        )
+    return triton_sparse_mqa_fwd(
+        q, kv, indices, sm_scale, attn_sink, topk_length, out
+    )
 
 
 # Prefill crossover threshold (context rows per query) above which running the
@@ -487,10 +567,36 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
             and current_platform.is_device_capability_family(100)
             else None
         )
+        use_gfx906_env = (
+            on_gfx906()
+            and os.environ.get(
+                "VLLM_GFX906_SPARSE_MQA",
+                os.environ.get("VLLM_GFX906_SPARSE_MQA_FP8", "1"),
+            )
+            != "0"
+        )
         if sm100_kernels is not None:
             bf16_kernel = sm100_kernels[0]
         else:
-            bf16_kernel = triton_sparse_mqa_fwd
+            use_gfx906_fp16 = (
+                use_gfx906_env
+                and hasattr(torch.ops, "_rocm_C")
+                and hasattr(torch.ops._rocm_C, "sparse_mqa_fp16_decode_gfx906")
+            )
+            if use_gfx906_fp16:
+                bf16_kernel = _gfx906_sparse_mqa_fp16_fwd
+                if not self.is_fp8:
+                    logger.info_once(
+                        "SparseMQA FP16 decode backend: gfx906 HIP "
+                        "(sparse_mqa_fp16_decode_gfx906)"
+                    )
+            else:
+                bf16_kernel = triton_sparse_mqa_fwd
+                if not self.is_fp8:
+                    logger.info_once(
+                        "SparseMQA FP16 decode backend: Triton "
+                        "(triton_sparse_mqa_fwd)"
+                    )
         self.kernel = bf16_kernel
         self.fp8_kv_cache_scale_floor = 0.0
         if self.is_fp8:
@@ -498,7 +604,23 @@ class SparseMQAImpl(AttentionImpl[SparseMQAMetadata]):
                 self.kernel = sm100_kernels[1]
                 self.dequantize_rows = sm100_kernels[2]
             else:
-                self.kernel = triton_sparse_mqa_fp8_fwd
+                use_gfx906_mqa = (
+                    use_gfx906_env
+                    and hasattr(torch.ops, "_rocm_C")
+                    and hasattr(torch.ops._rocm_C, "sparse_mqa_fp8_decode_gfx906")
+                )
+                if use_gfx906_mqa:
+                    self.kernel = _gfx906_sparse_mqa_fp8_fwd
+                    logger.info_once(
+                        "SparseMQA FP8 decode backend: gfx906 HIP "
+                        "(sparse_mqa_fp8_decode_gfx906)"
+                    )
+                else:
+                    self.kernel = triton_sparse_mqa_fp8_fwd
+                    logger.info_once(
+                        "SparseMQA FP8 decode backend: Triton "
+                        "(triton_sparse_mqa_fp8_fwd)"
+                    )
                 self.dequantize_rows = triton_sparse_mqa_fp8_gather_bf16
             vllm_config = get_current_vllm_config()
             self.prefill_kernel = bf16_kernel
