@@ -183,13 +183,40 @@ class LogitsProcessor(PluggableLayer):
             and (current_platform.is_cuda() or current_platform.is_rocm())
             and hidden_states.is_cuda
         ):
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+            weight = lm_head.weight
+            # gfx906: torch.mm's fp16-input/fp32-output ROCm path is ~4x
+            # slower than a row-parallel GEMV on the 262k-vocab head. Use the
+            # custom fp32-output kernel for the serving shapes (M<=4) and
+            # keep the generic path for everything else.
+            use_custom = False
+            if (
+                embedding_bias is None
+                and current_platform.is_rocm()
+                and weight.dtype == torch.float16
+                and hidden_states.dtype == torch.float16
+                and weight.is_contiguous()
+                and flat.shape[0] in (1, 2, 3, 4)
+                and weight.shape[1] % 1024 == 0
+                and weight.shape[0] % 4 == 0
+                and hasattr(torch.ops, "_rocm_C")
+                and hasattr(torch.ops._rocm_C, "dense_gemv_f32_m_gfx906")
+            ):
+                from vllm.platforms.rocm import on_gfx906
+
+                if on_gfx906():
+                    use_custom = True
+            if use_custom:
+                logits = torch.ops._rocm_C.dense_gemv_f32_m_gfx906(
+                    weight, flat.contiguous(), 4
+                )
+                return logits.reshape(*hidden_states.shape[:-1], -1)
             # Accumulate the projection directly into fp32. This avoids
             # materializing an fp32 copy of the lm_head weight on every step,
             # unlike casting both operands. `torch.mm(out_dtype=...)` only
             # supports fp32 output for fp16/bf16 inputs, and is only
             # implemented for CUDA and ROCm (the latter via the non-Lt GEMM
             # path); other platforms fall back to the cast path below.
-            flat = hidden_states.reshape(-1, hidden_states.shape[-1])
             logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
             if embedding_bias is not None:
                 logits = logits + embedding_bias.to(self.head_dtype)

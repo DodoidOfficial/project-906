@@ -65,6 +65,7 @@ from vllm.models.mistral.mistral_large5.nvidia.gdp_decode_prep import (
 )
 from vllm.models.mistral.mistral_large5.nvidia.gdp_log_decay import (
     bounded_log_decay,
+    gdp_gates,
 )
 from vllm.models.mistral.mistral_large5.nvidia.sp_residual import call_row_parallel
 from vllm.platforms import current_platform
@@ -941,6 +942,14 @@ class MistralGDPAttention(GatedDeltaNetAttention):
         self, decay: torch.Tensor, beta_logits: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """The log decays and update strengths of the FLA and cuDNN kernels."""
+        if current_platform.is_rocm() and beta_logits.ndim == 3:
+            return gdp_gates(
+                decay,
+                beta_logits,
+                self.A_log,
+                self.dt_bias,
+                self.decay_lower_bound,
+            )
         g = compute_log_decay(self.A_log, decay, self.dt_bias, self.decay_lower_bound)
         # In float32 as in training: in bf16, any beta above ~0.998 rounds to 1.
         return g, beta_logits.float().sigmoid()
@@ -1113,7 +1122,10 @@ class MistralGDPAttention(GatedDeltaNetAttention):
             return False
         return (
             self.conv_kernel_size == 4
-            and (1 + self.num_spec) in self.cake_windows
+            and (
+                (1 + self.num_spec) in self.cake_windows
+                or current_platform.is_rocm()
+            )
             and self.local_v_heads * (1 + self.num_householder) <= MAX_NUM_LOGITS
             and not isinstance(self.w_decay_beta, BaseLayerWithLoRA)
             and not envs.VLLM_BATCH_INVARIANT

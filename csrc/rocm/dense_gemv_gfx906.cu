@@ -1029,8 +1029,130 @@ __global__ void dense_gemv_i8_scale_kernel(half* __restrict__ out,
   if (i < N) out[i] = __float2half_rn(__half2float(out[i]) * __half2float(s[i]));
 }
 
+
+// M=1..4 W16A16 dense GEMM with an FP32 output, single pass over K.
+// For unembedding_fp32 heads (lm_head of Mistral Large 5): row-parallel
+// weight stream with v_dot2_f32_f16 accumulation, no split-K atomics.
+template <int RPT, int M>
+__global__ __launch_bounds__(128) void dense_gemv_f32_m_kernel(
+    const half* __restrict__ x, const half* __restrict__ w,
+    float* __restrict__ out, const int N, const int K) {
+  constexpr int KCHUNK = 1024;
+  constexpr int THREADS = KCHUNK / 8;
+  constexpr int WARPS = THREADS / 64;
+  constexpr int NV = RPT * M;
+  const int t = threadIdx.x;
+  const int row0 = blockIdx.x * RPT;
+  float acc[RPT][M];
+#pragma unroll
+  for (int r = 0; r < RPT; ++r)
+#pragma unroll
+    for (int m = 0; m < M; ++m) acc[r][m] = 0.0f;
+
+  for (int k0 = 0; k0 < K; k0 += KCHUNK) {
+    union {
+      uint4 u;
+      half2 h2[4];
+    } xa[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+      xa[m].u = *reinterpret_cast<const uint4*>(
+          x + (int64_t)m * K + k0 + t * 8);
+#pragma unroll
+    for (int r = 0; r < RPT; ++r) {
+      const int row = row0 + r;
+      if (row >= N) continue;
+      union {
+        uint4 u;
+        half2 h2[4];
+      } wa;
+      wa.u = *reinterpret_cast<const uint4*>(
+          w + (int64_t)row * K + k0 + t * 8);
+#pragma unroll
+      for (int m = 0; m < M; ++m) acc[r][m] += dot8_f32(wa.h2, xa[m].h2);
+    }
+  }
+
+#pragma unroll
+  for (int mask = 32; mask >= 1; mask /= 2) {
+#pragma unroll
+    for (int r = 0; r < RPT; ++r)
+#pragma unroll
+      for (int m = 0; m < M; ++m) acc[r][m] += __shfl_xor(acc[r][m], mask);
+  }
+
+  if constexpr (WARPS == 1) {
+    if (t < NV) {
+      const int r = t / M, m = t % M, row = row0 + r;
+      if (row < N) out[(int64_t)m * N + row] = acc[r][m];
+    }
+  } else {
+    __shared__ float red_smem[NV][WARPS];
+    const int warp = t / 64;
+    const int lane = t % 64;
+    if (lane < NV) red_smem[lane][warp] = acc[lane / M][lane % M];
+    __syncthreads();
+    if (warp == 0 && lane < NV) {
+      const int r = lane / M, m = lane % M, row = row0 + r;
+      float s = 0.0f;
+#pragma unroll
+      for (int wp = 0; wp < WARPS; ++wp) s += red_smem[lane][wp];
+      if (row < N) out[(int64_t)m * N + row] = s;
+    }
+  }
+}
+
 }  // namespace dense_gemv_gfx906
 }  // namespace vllm
+
+torch::Tensor dense_gemv_f32_m_gfx906(torch::Tensor weight, torch::Tensor x,
+                                       int64_t rpt) {
+  TORCH_CHECK(weight.is_cuda() && x.is_cuda());
+  TORCH_CHECK(weight.dim() == 2 && x.dim() == 2);
+  TORCH_CHECK(weight.scalar_type() == torch::kHalf &&
+                  x.scalar_type() == torch::kHalf,
+              "weight and x must be float16");
+  TORCH_CHECK(weight.is_contiguous() && x.is_contiguous(),
+              "weight and x must be contiguous");
+  const int64_t M = x.size(0);
+  const int64_t N = weight.size(0);
+  const int64_t K = weight.size(1);
+  TORCH_CHECK(M >= 1 && M <= 4, "M must be 1..4");
+  TORCH_CHECK(x.size(1) == K, "x/weight K mismatch");
+  TORCH_CHECK(K % 1024 == 0, "K must be divisible by 1024");
+  TORCH_CHECK(rpt == 2 || rpt == 4, "rpt must be 2 or 4");
+  TORCH_CHECK(N % rpt == 0, "N must be divisible by rpt");
+
+  auto out = torch::empty({M, N}, weight.options().dtype(torch::kFloat32));
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(weight));
+  const hipStream_t stream = at::cuda::getCurrentHIPStream();
+  const half* wp = reinterpret_cast<const half*>(weight.data_ptr<at::Half>());
+  const half* xp = reinterpret_cast<const half*>(x.data_ptr<at::Half>());
+  float* op = out.data_ptr<float>();
+
+#define LAUNCH_F32(MVAL, RPTVAL)                                           \
+  vllm::dense_gemv_gfx906::dense_gemv_f32_m_kernel<RPTVAL, MVAL>                                    \
+      <<<dim3((uint32_t)(N / RPTVAL), 1, 1), dim3(128, 1, 1), 0, stream>>>( \
+          xp, wp, op, (int)N, (int)K)
+#define LAUNCH_F32_BY_RPT(MVAL)  \
+  do {                           \
+    if (rpt == 4)                \
+      LAUNCH_F32(MVAL, 4);       \
+    else                         \
+      LAUNCH_F32(MVAL, 2);       \
+  } while (0)
+  if (M == 1)
+    LAUNCH_F32_BY_RPT(1);
+  else if (M == 2)
+    LAUNCH_F32_BY_RPT(2);
+  else if (M == 3)
+    LAUNCH_F32_BY_RPT(3);
+  else
+    LAUNCH_F32_BY_RPT(4);
+#undef LAUNCH_F32_BY_RPT
+#undef LAUNCH_F32
+  return out;
+}
 
 // ---------------------------------------------------------------------------
 // Entry point
@@ -1078,27 +1200,44 @@ torch::Tensor dense_gemv_m4_gfx906(torch::Tensor weight, torch::Tensor x,
   TORCH_CHECK(N % rpt == 0, "N (", N, ") not divisible by RPT (", rpt, ")");
 
   const int ksplit = (int)(K / kchunk);
-  // VLLM_GFX906_DETERMINISTIC=1: one block per row tile folds all ksplit
-  // shards in fixed index order (fp32 accumulate, single plain store) instead
-  // of CAS-adding the fp16 shard partials into a zeroed out[]. Same kernels,
-  // same shapes, same hit-log keys -- only the addition order is pinned, so
-  // greedy decoding stops depending on which shard block wins the race. Costs
-  // ksplit-times-the-work-per-block parallelism, which is free when grid.x
-  // already saturates the CUs (the LM head: N/RPT = 31040 blocks) and a real
-  // cost only on the small-N shapes that split-K exists to widen.
+  // How the ksplit shards are folded. Two tilings:
+  //
+  //   CAS (grid.y = ksplit): each shard block reduces its chunk in fp32, rounds
+  //     it to fp16 and CAS-adds into a pre-zeroed out[]. The addition order is
+  //     whichever block wins the race, so greedy decoding can depend on it.
+  //   single pass (grid.y = 1, shards_per_block = ksplit): one block folds every
+  //     shard in fixed index order in fp32 registers and stores once. No
+  //     out.zero_(), no per-shard fp16 rounding, and no CAS contention.
+  //
+  // The single pass is the DEFAULT because it is also the faster one at decode
+  // shapes: measured on gfx906, TP4 per-rank shapes, M=4, in a captured graph --
+  // 4608x3072 55.1 -> 47.2 us, 3072x3072 39.3 -> 33.0 us, 1536x3072 24.4 ->
+  // 18.5 us, 1024x3072 19.8 -> 14.7 us, 768x3072 15.9 -> 11.1 us, 512x3072
+  // 12.3 -> 8.6 us, 132x3072 8.5 -> 6.0 us (0-31 %), with 3072x1024 unchanged.
+  // The old comment predicted single pass would cost ksplit-times-the-work
+  // parallelism "on the small-N shapes that split-K exists to widen"; at these
+  // N the memset plus the CAS retries cost more than the extra grid, so it did
+  // not. `VLLM_GFX906_GEMV_M4_SPLITK=1` restores the CAS tiling for the shapes
+  // where a wider grid does win, and VLLM_GFX906_DETERMINISTIC=1 forces the
+  // single pass regardless (it is the deterministic one).
   static const bool gemv_det = [] {
-    const char* e = getenv("VLLM_GFX906_DETERMINISTIC");
-    return e != nullptr && e[0] == '1';
+    const char* d = getenv("VLLM_GFX906_DETERMINISTIC");
+    if (d != nullptr && d[0] == '1') return true;
+    const char* s = getenv("VLLM_GFX906_GEMV_M4_SPLITK");
+    return s == nullptr || s[0] != '1';
   }();
   const int spb = gemv_det ? ksplit : 1;
   const int gy = gemv_det ? 1 : ksplit;
-  if (gemv_det) {
-    // Witness that the flag reached the C++ side and changed the tiling. The
-    // kernel hit-log key is the same either way, so "48 lines" proves the
-    // kernel ran, not which accumulation order it used.
-    TORCH_WARN_ONCE(
-        "gfx906 dense_gemv_m4: VLLM_GFX906_DETERMINISTIC=1 -- split-K folded "
-        "in fixed shard order (grid.y=1, shards_per_block=ksplit, no out.zero_)");
+  {
+    const char* d = getenv("VLLM_GFX906_DETERMINISTIC");
+    if (gemv_det && d != nullptr && d[0] == '1') {
+      // Witness that the flag reached the C++ side and changed the tiling. The
+      // kernel hit-log key is the same either way, so "48 lines" proves the
+      // kernel ran, not which accumulation order it used.
+      TORCH_WARN_ONCE(
+          "gfx906 dense_gemv_m4: VLLM_GFX906_DETERMINISTIC=1 -- split-K folded "
+          "in fixed shard order (grid.y=1, shards_per_block=ksplit, no out.zero_)");
+    }
   }
   auto out = torch::empty({M, N}, weight.options());
   if (ksplit > 1 && !gemv_det) out.zero_();

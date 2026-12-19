@@ -22,6 +22,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.model_executor.models.interfaces import (
+    LocalArgmaxMixin,
     MultiModalEmbeddings,
     SupportsMultiModalEmbeddings,
 )
@@ -297,7 +298,7 @@ class MistralLarge5MTPModel(nn.Module):
         return x
 
 
-class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings):
+class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings, LocalArgmaxMixin):
     """vLLM-native sequential MTP drafter for ML5 Nano and Flash."""
 
     has_own_embed_tokens = False

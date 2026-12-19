@@ -180,7 +180,7 @@ def _ml5_indexer_q_quant_scale(
     topk_indices_buffer: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Q head-pad + UE8M0 FP8 quant + weight scaling + topk buffer clear."""
-    assert current_platform.is_cuda()
+    assert current_platform.is_cuda() or current_platform.is_rocm()
     if not torch.compiler.is_compiling():
         assert math.isfinite(amax_floor) and amax_floor >= 0.0, (
             f"Expected finite non-negative amax_floor, got {amax_floor!r}"
@@ -626,7 +626,7 @@ class MistralLarge5Indexer(nn.Module):
         self.topk_indices_buffer = topk_indices_buffer
         self.use_fused_fp8 = (
             self.is_fp8
-            and current_platform.is_cuda()
+            and (current_platform.is_cuda() or current_platform.is_rocm())
             and self.head_dim == 128
             and vllm_config.parallel_config.prefill_context_parallel_size == 1
         )

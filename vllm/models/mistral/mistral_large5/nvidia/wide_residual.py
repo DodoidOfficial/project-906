@@ -72,12 +72,17 @@ def _rms_norm_store(
     BLOCK_SIZE: tl.constexpr,
     STORE_NORMED: tl.constexpr,
     QUANTIZE: tl.constexpr,
+    USE_DIV_RN: tl.constexpr,
 ) -> None:
     w = tl.load(weight_ptr + cols, mask=mask, other=0.0)
     x = mix.to(w.dtype).to(tl.float32)
-    variance = tldevice.div_rn(
-        tl.sum(x * x, axis=0), tl.full([], HIDDEN_SIZE, tl.float32)
-    )
+    variance_sum = tl.sum(x * x, axis=0)
+    if USE_DIV_RN:
+        variance = tldevice.div_rn(
+            variance_sum, tl.full([], HIDDEN_SIZE, tl.float32)
+        )
+    else:
+        variance = variance_sum / HIDDEN_SIZE
     out = (x * tldevice.rsqrt(variance + eps) * w.to(tl.float32)).to(w.dtype)
     if STORE_NORMED:
         tl.store(out_ptr + row * out_row_stride + cols, out, mask=mask)
@@ -149,6 +154,7 @@ def _fused_wide_read_rms_norm_kernel(
     QUANTIZE2: tl.constexpr,
     WRITE: tl.constexpr,
     EXTRA_UPDATE: tl.constexpr,
+    USE_DIV_RN: tl.constexpr,
     launch_pdl: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
@@ -190,15 +196,19 @@ def _fused_wide_read_rms_norm_kernel(
                 mask=mask,
             )
         logit = tl.load(read_logit_ptr + s).to(tl.float32)
-        factor = tldevice.div_rn(
-            tl.full([], 1.0, tl.float32), 1.0 + tldevice.exp(-logit)
-        )
+        denom = 1.0 + tldevice.exp(-logit)
+        if USE_DIV_RN:
+            factor = tldevice.div_rn(tl.full([], 1.0, tl.float32), denom)
+        else:
+            factor = 1.0 / denom
         mix = tl.fma(factor.to(x.dtype).to(tl.float32), x.to(tl.float32), mix)
         if READ2:
             logit2 = tl.load(read_logit2_ptr + s).to(tl.float32)
-            factor2 = tldevice.div_rn(
-                tl.full([], 1.0, tl.float32), 1.0 + tldevice.exp(-logit2)
-            )
+            denom2 = 1.0 + tldevice.exp(-logit2)
+            if USE_DIV_RN:
+                factor2 = tldevice.div_rn(tl.full([], 1.0, tl.float32), denom2)
+            else:
+                factor2 = 1.0 / denom2
             mix2 = tl.fma(factor2.to(x.dtype).to(tl.float32), x.to(tl.float32), mix2)
     _rms_norm_store(
         mix,
@@ -216,6 +226,7 @@ def _fused_wide_read_rms_norm_kernel(
         BLOCK_SIZE,
         STORE_NORMED,
         QUANTIZE,
+        USE_DIV_RN,
     )
     if READ2:
         _rms_norm_store(
@@ -234,6 +245,7 @@ def _fused_wide_read_rms_norm_kernel(
             BLOCK_SIZE,
             STORE_NORMED2,
             QUANTIZE2,
+            USE_DIV_RN,
         )
 
 
@@ -416,6 +428,7 @@ def _fused_wide_write_read_rms_norm(
         QUANTIZE2=read2 and quantize2,
         WRITE=write,
         EXTRA_UPDATE=extra_update is not None,
+        USE_DIV_RN=current_platform.is_cuda(),
         launch_pdl=current_platform.is_arch_support_pdl(),
         num_warps=min(max(block_size // 256, 4), 16),
         enable_fp_fusion=False,
@@ -512,7 +525,7 @@ def wide_reads(
     connection, update, extra_update = write if write is not None else (None,) * 3
     weight = reads[0].norm.weight
     if not (
-        current_platform.is_cuda()
+        (current_platform.is_cuda() or current_platform.is_rocm())
         and not envs.VLLM_BATCH_INVARIANT
         and weight.dtype in (torch.bfloat16, torch.float16)
         and streams.dtype in (torch.float32, weight.dtype)

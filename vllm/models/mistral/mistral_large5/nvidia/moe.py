@@ -168,7 +168,7 @@ def sigmoid_bias_routing(
     if (
         router_biases is not None
         and gating_output.is_cuda
-        and current_platform.is_cuda()
+        and (current_platform.is_cuda() or current_platform.is_rocm())
     ):
         return sigmoid_bias_topk(
             gating_output,

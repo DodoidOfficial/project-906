@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 from collections.abc import Sequence
 from enum import Enum, auto
@@ -472,13 +473,38 @@ class MistralParser(ParserEngine):
                     template=template, json_schema=json_schema
                 )
             case _, _:
-                lark_grammar = grammar_factory.get_lark_from_jinja(
+                from_jinja_kwargs = {}
+                # mistral-common >= 2.0 requires force_tool_names and rejects
+                # NamedToolChoice in get_lark_from_jinja; pin the selected tool
+                # via tools + required mode instead. Older releases do not
+                # accept force_tool_names, so detect the method signature.
+                get_lark = grammar_factory.get_lark_from_jinja
+                supports_force_tool_names = (
+                    "force_tool_names" in inspect.signature(get_lark).parameters
+                )
+                mode_for_call: MistralToolChoice = tool_choice
+                if isinstance(tool_choice, MistralNamedToolChoice):
+                    selected_name = tool_choice.function.name
+                    if mistral_tools is not None:
+                        mistral_tools = [
+                            tool for tool in mistral_tools
+                            if tool.function.name == selected_name
+                        ]
+                    if supports_force_tool_names:
+                        mode_for_call = MistralToolChoiceEnum.required
+                        from_jinja_kwargs["force_tool_names"] = True
+                elif supports_force_tool_names:
+                    from_jinja_kwargs["force_tool_names"] = False
+                if not supports_force_tool_names:
+                    mode_for_call = tool_choice
+                lark_grammar = get_lark(
                     template=template,
-                    mode=tool_choice,
+                    mode=mode_for_call,
                     tools=mistral_tools,
                     json_schema=json_schema,
                     parallel_tool_calls=request.parallel_tool_calls,
                     json_only=False,
+                    **from_jinja_kwargs,
                 )
 
         request.structured_outputs = StructuredOutputsParams(grammar=lark_grammar)

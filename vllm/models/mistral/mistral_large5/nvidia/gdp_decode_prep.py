@@ -612,7 +612,6 @@ def gdn_decode_prep(
         "K_HEADS": k_heads,
         "K_HEAD_DIM": k_head_dim,
         "V_HEAD_DIM": v_head_dim,
-        "launch_pdl": launch_pdl,
     }
     if num_tokens <= _MAX_GEMV_BATCH:
         num_conv_blocks = triton.cdiv(dim, _GEMV_BLOCK_C)
@@ -657,13 +656,7 @@ def gdn_decode_prep(
         )
     elif semaphores is None:
         semaphores = out
-    _gdn_decode_prep_gemm_kernel[(num_gemm_programs + num_seqs * num_conv_blocks,)](
-        *common_args,
-        partials,
-        semaphores,
-        num_tokens,
-        null_block_id,
-        num_gemm_programs,
+    gemm_launch = dict(
         BLOCK_C=block_c,
         BLOCK_M=block_m,
         BLOCK_N=block_n,
@@ -672,7 +665,17 @@ def gdn_decode_prep(
         EVEN_K=hidden % _GEMM_BLOCK_K == 0 and num_chunks % split_k == 0,
         num_warps=_GEMM_NUM_WARPS,
         num_stages=_GEMM_NUM_STAGES,
-        maxnreg=_GEMM_MAX_REGISTERS,
         **common_kw,
+    )
+    if not current_platform.is_rocm():
+        gemm_launch["maxnreg"] = _GEMM_MAX_REGISTERS
+    _gdn_decode_prep_gemm_kernel[(num_gemm_programs + num_seqs * num_conv_blocks,)](
+        *common_args,
+        partials,
+        semaphores,
+        num_tokens,
+        null_block_id,
+        num_gemm_programs,
+        **gemm_launch,
     )
     return _split_decay_beta(out, num_heads, num_householder, split_kv)

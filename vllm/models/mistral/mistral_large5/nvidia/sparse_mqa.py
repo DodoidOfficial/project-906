@@ -283,6 +283,10 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
     ) -> None:
         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
         self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+        # The fused multi-step draft graph refreshes the uniform decode metadata
+        # in place; this backend's decode metadata holds only views and the
+        # fixed one-token-per-request mapping, so no host rebuild is needed.
+        self.supports_draft_decode_metadata_update = self.dcp_size == 1
         self.token_to_req_buffer = torch.empty(
             vllm_config.scheduler_config.max_num_batched_tokens,
             dtype=torch.int32,
@@ -404,6 +408,12 @@ class SparseMQAMetadataBuilder(AttentionMetadataBuilder[SparseMQAMetadata]):
             workspace_starts=workspace_starts,
             chunks=chunks,
         )
+
+    def update_draft_decode_metadata(self, metadata: SparseMQAMetadata) -> None:
+        # Draft decode steps keep one query per request, so token_to_req is
+        # unchanged; block_table and slot_mapping point at the persistent
+        # buffers refreshed by the graph's compute_slot_mappings kernel.
+        assert metadata.prefill is None
 
     def update_block_table(
         self,

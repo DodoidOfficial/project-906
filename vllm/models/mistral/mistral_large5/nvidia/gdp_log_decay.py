@@ -35,6 +35,108 @@ def _bounded_log_decay_kernel(
     tl.store(output_ptr + offsets, tl.maximum(log_decay, lower_bound), mask=mask)
 
 
+@triton.jit
+def _gdp_gates_kernel(
+    decay_ptr,
+    decay_s0,
+    decay_s1,
+    beta_ptr,
+    beta_s0,
+    beta_s1,
+    beta_s2,
+    a_log_ptr,
+    dt_bias_ptr,
+    g_ptr,
+    g_s0,
+    g_s1,
+    beta_out_ptr,
+    bo_s0,
+    bo_s1,
+    bo_s2,
+    num_rows,
+    lower_bound,
+    HEADS: tl.constexpr,
+    UPDATES: tl.constexpr,
+) -> None:
+    row = tl.program_id(0)
+    mask = row < num_rows
+    token = row // HEADS
+    head = row % HEADS
+    decay = tl.load(
+        decay_ptr + token * decay_s0 + head * decay_s1, mask=mask, other=0.0
+    ).to(tl.float32)
+    a_log = tl.load(a_log_ptr + head, mask=mask, other=0.0).to(tl.float32)
+    dt_bias = tl.load(dt_bias_ptr + head, mask=mask, other=0.0).to(tl.float32)
+    x = decay + dt_bias
+    softplus = tl.where(x <= 20.0, tl.log(1.0 + tl.exp(x)), x)
+    g = tl.maximum(-tl.exp(a_log) * softplus, lower_bound)
+    tl.store(g_ptr + token * g_s0 + head * g_s1, g, mask=mask)
+    for u in tl.static_range(UPDATES):
+        b = tl.load(
+            beta_ptr
+            + token * beta_s0
+            + head * beta_s1
+            + u * beta_s2,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        tl.store(
+            beta_out_ptr
+            + token * bo_s0
+            + head * bo_s1
+            + u * bo_s2,
+            tl.sigmoid(b),
+            mask=mask,
+        )
+
+
+def gdp_gates(
+    decay: torch.Tensor,
+    beta_logits: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute GDN log decays and update strengths in one Triton kernel."""
+    assert decay.ndim == 2 and decay.stride(-1) == 1
+    assert beta_logits.ndim == 3
+    num_tokens, heads = decay.shape
+    updates = beta_logits.shape[2]
+    assert beta_logits.shape[:2] == decay.shape
+    assert a_log.shape == dt_bias.shape == (heads,)
+    device = decay.device
+    g = torch.empty((num_tokens, heads), dtype=torch.float32, device=device)
+    beta = torch.empty(
+        (num_tokens, heads, updates), dtype=torch.float32, device=device
+    )
+    if num_tokens == 0:
+        return g, beta
+    _gdp_gates_kernel[(num_tokens * heads,)](
+        decay,
+        decay.stride(0),
+        decay.stride(1),
+        beta_logits,
+        beta_logits.stride(0),
+        beta_logits.stride(1),
+        beta_logits.stride(2),
+        a_log,
+        dt_bias,
+        g,
+        g.stride(0),
+        g.stride(1),
+        beta,
+        beta.stride(0),
+        beta.stride(1),
+        beta.stride(2),
+        num_tokens * heads,
+        float("-inf") if lower_bound is None else float(lower_bound),
+        HEADS=heads,
+        UPDATES=updates,
+        num_warps=1,
+    )
+    return g, beta
+
+
 def bounded_log_decay(
     a_log: torch.Tensor,
     decay: torch.Tensor,

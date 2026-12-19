@@ -37,14 +37,8 @@ def _clamped_relu2_kernel(
 
 def _clamped_relu2(hidden_states: torch.Tensor, clamp_scale: float) -> torch.Tensor:
     """Apply `relu(scale * tanh(x.float() / scale)).square().to(x.dtype)`."""
-    if current_platform.is_rocm():
-        xf = hidden_states.float()
-        return (
-            torch.relu(clamp_scale * torch.tanh(xf * (1.0 / clamp_scale)))
-            .square()
-            .to(hidden_states.dtype)
-        )
-    assert hidden_states.is_contiguous(), "The kernel indexes flat offsets"
+    if not hidden_states.is_contiguous():
+        hidden_states = hidden_states.contiguous()
     out = torch.empty_like(hidden_states)
     num_elements = hidden_states.numel()
     if num_elements == 0:
