@@ -95,6 +95,26 @@ gfx906; several also failed to compile for a second, HIP-specific reason.
   (value, index) pairs instead of gathering the full 262k-vocab logits. The
   drafter cost 12.4 → 6.0 ms/step.
 
+## Pipeline parallelism
+
+TP4×PP2 (8 GPUs) serves this model, including the MTP drafter, and is the
+topology to use when KV capacity matters: each stage allocates KV for its own
+layers only, so the engine reports 2,421,051 tokens (9.24× concurrency at
+262k) against 584,550 (1.96×) for TP4 on four GPUs. The drafter runs where
+sampling happens (the last stage), which does not hold the target's input
+embedding, so each stage that builds a drafter loads `tok_embeddings.weight`
+itself (`has_own_embed_tokens` is True when `pp_size > 1`); that table is
+TP-sharded, so a TP4 stage pays ~400 MiB, and on a single stage the drafter
+still shares the target's table and duplicates nothing.
+
+Measured at batch 1-4 with a 49-token prompt and 128 generated tokens, PP2
+halves the device span (12.2-14.4 ms against 23.2 ms) but is slower end to end
+(49.9 / 45-60 / 68 tok/s at C=1/2/4 against 55 / 72-78 / 104-113 for TP4 on four
+GPUs): the per-step inter-stage handoff costs more than the halved stage work at
+these batch sizes. Treat PP here as a capacity choice, and note that a
+single-request decode keeps both stages serialized, so it does not by itself
+overlap the drafter with the target.
+
 ## Collectives
 
 `CrossDeviceReduce`'s pull kernels (the gfx906 default,
