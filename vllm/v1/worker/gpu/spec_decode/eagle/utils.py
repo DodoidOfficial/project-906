@@ -33,10 +33,17 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
 
 def get_target_lm_head(target_model: nn.Module, target_language_model: nn.Module):
     """The target's lm_head — from get_language_model() for
-    *ForConditionalGeneration targets, else the top-level module."""
-    return getattr(target_language_model, "lm_head", None) or getattr(
+    *ForConditionalGeneration targets, else the top-level module.
+
+    None on a pipeline stage that does not own the head, so a drafter is not
+    handed a PPMissingLayer in its place.
+    """
+    head = getattr(target_language_model, "lm_head", None) or getattr(
         target_model, "lm_head", None
     )
+    if isinstance(head, PPMissingLayer):
+        return None
+    return head
 
 
 def maybe_share_target_embed(

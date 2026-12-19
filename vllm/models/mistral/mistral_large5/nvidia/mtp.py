@@ -13,6 +13,7 @@ from transformers import PreTrainedConfig
 
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig
+from vllm.distributed import get_pp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import RowParallelLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -78,6 +79,24 @@ def map_ml5_mtp_weight_name(
     layer_idx = layer_offset + int(match.group(1))
     subname = _map_ml5_layer_subname(match.group(2))
     return f"model.layers.{layer_idx}.{subname}"
+
+
+def _is_embedding_tensor(name: str) -> bool:
+    """Checkpoint names of the input embedding table (consolidated and HF)."""
+    return name in ("tok_embeddings.weight", "model.embed_tokens.weight")
+
+
+def _map_mtp_or_embedding_weight(
+    raw_name: str, layer_offset: int, *, latent_moe_shortcut: bool
+) -> str | None:
+    """`map_ml5_mtp_weight_name`, plus the input embedding for PP stages."""
+    if raw_name == "mm_embeddings.tok_embeddings.weight":
+        return "model.embed_tokens.weight"
+    if raw_name == "tok_embeddings.weight":
+        return "model.embed_tokens.weight"
+    return map_ml5_mtp_weight_name(
+        raw_name, layer_offset, latent_moe_shortcut=latent_moe_shortcut
+    )
 
 
 def _shard_eagle_inputs(
@@ -301,8 +320,24 @@ class MistralLarge5MTPModel(nn.Module):
 class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings, LocalArgmaxMixin):
     """vLLM-native sequential MTP drafter for ML5 Nano and Flash."""
 
-    has_own_embed_tokens = False
     has_own_lm_head = False
+
+    @property
+    def has_own_embed_tokens(self) -> bool:
+        """Whether the drafter keeps its own input embedding rather than sharing
+        the target's.
+
+        The MTP head has no embedding of its own in the checkpoint, so on a
+        single pipeline stage it shares the target's (`load_eagle_model` ->
+        `maybe_share_target_embed`) and no weights are duplicated. With
+        pipeline parallelism the target's `embed_tokens` only exists on the
+        first stage, while the drafter runs where sampling happens (the last
+        stage), so each stage that builds a drafter loads the embedding itself
+        (`tok_embeddings.weight`, which is one table in a 262k-vocab model, so
+        this costs 1.5 GiB per stage and is worth it only because the
+        alternative is not serving with PP at all).
+        """
+        return get_pp_group().world_size > 1
 
     packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
         "qkv_proj": ["wq", "wk", "wv"],
@@ -401,7 +436,10 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings, LocalArgmaxMixin
         return self.logits_processor(self.lm_head, hidden_states)
 
     def is_checkpoint_tensor_used(self, name: str) -> bool:
-        return name.startswith("mtp_")
+        if name.startswith("mtp_"):
+            return True
+        # Pipeline stages own the drafter without the target's embedding table.
+        return self.has_own_embed_tokens and _is_embedding_tensor(name)
 
     def _packed_weights_mapper(self) -> WeightsMapper:
         stacked: dict[str, tuple[str, int | str]] = {}
@@ -429,11 +467,15 @@ class MistralLarge5MTP(nn.Module, SupportsMultiModalEmbeddings, LocalArgmaxMixin
             self,
             self.packed_modules_mapping,
             mtp_weights,
-            lambda raw_name: map_ml5_mtp_weight_name(
+            lambda raw_name: _map_mtp_or_embedding_weight(
                 raw_name, self.layer_offset, latent_moe_shortcut=latent_shortcut
             ),
         )
         loader = AutoWeightsLoader(self)
         loaded = loader.load_weights(prepared, mapper=self._packed_weights_mapper())
-        # embed_tokens and lm_head are shared from the target by `load_eagle_model`.
-        return loaded | {"model.embed_tokens.weight", "lm_head.weight"}
+        # lm_head is shared from the target by `load_eagle_model`, and so is the
+        # input embedding when the target stage holds it.
+        loaded |= {"lm_head.weight"}
+        if not self.has_own_embed_tokens:
+            loaded.add("model.embed_tokens.weight")
+        return loaded
