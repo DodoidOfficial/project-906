@@ -64,6 +64,7 @@ MTPModelTypes = Literal[
     "gemma4_mtp",
     "inkling_mtp",
     "glm5_next_mtp",
+    "mistral_large5_mtp",
 ]
 NgramGPUTypes = Literal["ngram_gpu"]
 DFlashModelTypes = Literal["dflash"]
@@ -1070,6 +1071,20 @@ class SpeculativeConfig:
                     "index_share_for_mtp_iteration": share_mtp_indices,
                 }
             )
+
+        text_config = getattr(hf_config, "text_config", hf_config)
+        ml5_mtp = getattr(text_config, "mtp_config", None)
+        if (
+            getattr(text_config, "model_type", None) == "mistral_large5"
+            and isinstance(ml5_mtp, dict)
+            and ml5_mtp
+            and ml5_mtp.get("dspark") is None
+        ):
+            from vllm.transformers_utils.configs.mistral import (
+                get_mistral_large_5_mtp_config,
+            )
+
+            hf_config = get_mistral_large_5_mtp_config(text_config)
 
         return hf_config
 

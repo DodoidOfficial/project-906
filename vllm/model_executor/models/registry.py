@@ -681,6 +681,10 @@ _SPECULATIVE_DECODING_MODELS = {
         "vllm.models.mistral.mistral_large5",
         "MistralLarge5MTP",
     ),
+    "MistralLarge5MTP": (
+        "vllm.models.mistral.mistral_large5",
+        "MistralLarge5MTP",
+    ),
     "Eagle3DeepseekV2ForCausalLM": ("deepseek_eagle3", "Eagle3DeepseekV2ForCausalLM"),
     "Eagle3DeepseekV3ForCausalLM": ("deepseek_eagle3", "Eagle3DeepseekV2ForCausalLM"),
     "EagleDeepSeekMTPModel": ("deepseek_eagle", "EagleDeepseekV3ForCausalLM"),

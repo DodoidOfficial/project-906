@@ -100,15 +100,15 @@ __device__ __forceinline__ void pull_stat_add(PullStats* st, int field,
 
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
-    cross_device_reduce_1stage_pull(RankData* _dp, RankSignals sg,
-                                    Signal* self_sg, T* __restrict__ result,
-                                    int rank, int size, PullData pd, PullStats* st) {
+    cross_device_reduce_1stage_pull(const T* __restrict__ input_raw,
+                                    RankSignals sg, Signal* self_sg,
+                                    T* __restrict__ result, int rank, int size,
+                                    PullData pd, PullStats* st) {
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
   constexpr int64_t kSlotPacks = kPullSlotBytes / sizeof(P);
   const int offset = blockIdx.x * blockDim.x + threadIdx.x;
   const int stride = gridDim.x * blockDim.x;
-  const RankData dp = *_dp;
   const uint32_t seq = self_sg->pull_ctr[blockIdx.x] + 1;
   unsigned long long t0 = 0, t_run = 0;
   if (st != nullptr && threadIdx.x == 0) t0 = pull_now_ns();
@@ -117,7 +117,7 @@ __global__ void __launch_bounds__(512, 1)
   P* const parity = reinterpret_cast<P*>(pd.ptrs[rank]) + (seq & 1) * kSlotPacks;
 
   // 1-2. publish. Nothing here is written by a peer.
-  const P* input = reinterpret_cast<const P*>(dp.ptrs[rank]);
+  const P* input = reinterpret_cast<const P*>(input_raw);
   for (int idx = offset; idx < size; idx += stride) parity[idx] = input[idx];
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -197,13 +197,13 @@ __global__ void __launch_bounds__(512, 1)
  */
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
-    cross_device_reduce_2stage_scatter(RankData* _dp, RankSignals sg,
-                                       Signal* self_sg, T* __restrict__ result,
-                                       int rank, int size, PullData pd, PullStats* st) {
+    cross_device_reduce_2stage_scatter(const T* __restrict__ input_raw,
+                                       RankSignals sg, Signal* self_sg,
+                                       T* __restrict__ result, int rank,
+                                       int size, PullData pd, PullStats* st) {
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
   constexpr int64_t kRegionPacks = kPullSlotBytes / sizeof(P);
-  const RankData dp = *_dp;
   const int b = blockIdx.x;
   const int64_t stride = (int64_t)gridDim.x * blockDim.x;
   const int64_t first = (int64_t)b * blockDim.x + threadIdx.x;
@@ -225,7 +225,7 @@ __global__ void __launch_bounds__(512, 1)
 
   // Publish my full payload into my own A region. Peers each read only the slice
   // they need, so the link carries 1/W of this per peer, not all of it.
-  const P* input = reinterpret_cast<const P*>(dp.ptrs[rank]);
+  const P* input = reinterpret_cast<const P*>(input_raw);
   for (int64_t i = first; i < size; i += stride) a[i] = input[i];
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -293,9 +293,9 @@ __global__ void __launch_bounds__(512, 1)
  */
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
-    cross_device_reduce_2stage_gather(RankData* _dp, RankSignals sg,
-                                      Signal* self_sg, T* __restrict__ result,
-                                      int rank, int size, PullData pd, PullStats* st) {
+    cross_device_reduce_2stage_gather(RankSignals sg, Signal* self_sg,
+                                      T* __restrict__ result, int rank,
+                                      int size, PullData pd, PullStats* st) {
   using P = typename packed_t<T>::P;
   constexpr int64_t kRegionPacks = kPullSlotBytes / sizeof(P);
   const int b = blockIdx.x;
@@ -357,15 +357,14 @@ __global__ void __launch_bounds__(512, 1)
  */
 template <typename T, int ngpus>
 __global__ void __launch_bounds__(512, 1)
-    cross_device_reduce_2stage_pull_fused(RankData* _dp, RankSignals sg,
-                                          Signal* self_sg,
+    cross_device_reduce_2stage_pull_fused(const T* __restrict__ input_raw,
+                                          RankSignals sg, Signal* self_sg,
                                           T* __restrict__ result, int rank,
                                           int size, PullData pd,
                                           PullStats* st) {
   using P = typename packed_t<T>::P;
   using A = typename packed_t<T>::A;
   constexpr int64_t kRegionPacks = kPullSlotBytes / sizeof(P);
-  const RankData dp = *_dp;
   const int b = blockIdx.x;
   const int64_t stride = (int64_t)gridDim.x * blockDim.x;
   const int64_t first = (int64_t)b * blockDim.x + threadIdx.x;
@@ -375,7 +374,7 @@ __global__ void __launch_bounds__(512, 1)
   if (st != nullptr && threadIdx.x == 0) t0 = pull_now_ns();
 
   P* const a = reinterpret_cast<P*>(pd.ptrs[rank]) + (seq & 1) * kRegionPacks;
-  const P* input = reinterpret_cast<const P*>(dp.ptrs[rank]);
+  const P* input = reinterpret_cast<const P*>(input_raw);
   for (int64_t i = first; i < size; i += stride) a[i] = input[i];
   __syncthreads();
   if (threadIdx.x == 0) {
@@ -726,26 +725,6 @@ class CustomAllreduce {
                                std::to_string(kMaxBlocks) + ". Got " +
                                std::to_string(block_limit));
 
-    RankData* ptrs;
-    cudaStreamCaptureStatus status;
-    CUDACHECK(cudaStreamIsCapturing(stream, &status));
-    if (status == cudaStreamCaptureStatusActive) {
-      ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
-      graph_unreg_buffers_.push_back(input);
-    } else {
-      auto it = buffers_.find(input);
-      if (it == buffers_.end())
-        throw std::runtime_error(
-            "buffer address " +
-            std::to_string(reinterpret_cast<uint64_t>(input)) +
-            " is not registered!");
-      ptrs = it->second;
-    }
-
-    size /= d;
-    auto bytes = size * sizeof(typename packed_t<T>::P);
-    int blocks = std::min(block_limit, (size + threads - 1) / threads);
-
     // Check environment variable once
     const char* env_algo = std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO");
     bool force_1stage = false;
@@ -777,12 +756,36 @@ class CustomAllreduce {
             "pull, 2stage_pull, 2stage_pull_fused");
       }
     }
+    const bool is_pull = force_pull || force_twoshot || force_twoshot_fused;
+
+    RankData* ptrs = nullptr;
+    if (!is_pull) {
+      cudaStreamCaptureStatus status;
+      CUDACHECK(cudaStreamIsCapturing(stream, &status));
+      if (status == cudaStreamCaptureStatusActive) {
+        ptrs = d_rank_data_base_ + graph_unreg_buffers_.size();
+        graph_unreg_buffers_.push_back(input);
+      } else {
+        auto it = buffers_.find(input);
+        if (it == buffers_.end())
+          throw std::runtime_error(
+              "buffer address " +
+              std::to_string(reinterpret_cast<uint64_t>(input)) +
+              " is not registered!");
+        ptrs = it->second;
+      }
+    }
+
+    size /= d;
+    auto bytes = size * sizeof(typename packed_t<T>::P);
+    int blocks = std::min(block_limit, (size + threads - 1) / threads);
+
     // The pull kernel copies its slice into a fixed-capacity slot, so unlike the
     // generic kernels it has a payload ceiling. Refuse loudly rather than walk
     // past the staging area into a peer's signals. Checked here, after the algo
     // is known, so it never constrains 1stage/2stage at sizes they already
     // handle up to max_size.
-    if ((force_pull || force_twoshot || force_twoshot_fused) &&
+    if (is_pull &&
         static_cast<int64_t>(size) * static_cast<int64_t>(sizeof(T)) >
             static_cast<int64_t>(kPullSlotBytes)) {
       throw std::runtime_error(
@@ -792,7 +795,7 @@ class CustomAllreduce {
           " B staging slot. This payload must go to RCCL: unset "
           "VLLM_CUSTOM_ALLREDUCE_ALGO, or shrink the batch.");
     }
-    if ((force_pull || force_twoshot || force_twoshot_fused) && !pull_ready_) {
+    if (is_pull && !pull_ready_) {
       // Without these the kernel would dereference null peer pointers, which is a
       // segfault in a kernel and a hang in a captured graph. Refuse here instead.
       throw std::runtime_error(
@@ -806,10 +809,11 @@ class CustomAllreduce {
   name<T, ngpus><<<blocks, threads, 0, stream>>>(ptrs, sg_, self_sg_, output, \
                                                  rank_, size);
 /* The pull kernel carries the payload bases the generic kernels have no use for,
- * so it needs its own launcher macro rather than an unused argument everywhere. */
+ * and only ever reads its own local `input`, so it skips RankData/IPC buffer
+ * registration completely. */
 #define KLP(ngpus)                                                            \
   cross_device_reduce_1stage_pull<T, ngpus><<<blocks, threads, 0, stream>>>(  \
-      ptrs, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_)
+      input, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_)
 /* Two-shot is two launches on one stream: the stream order replaces the barrier that
  * would otherwise be needed between scatter and gather, which is why the second kernel
  * can read what the first one wrote to my own B region. */
@@ -817,15 +821,15 @@ class CustomAllreduce {
   do {                                                                        \
     cross_device_reduce_2stage_scatter<T, ngpus><<<blocks, threads, 0,        \
                                                     stream>>>(                \
-        ptrs, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_);                \
+        input, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_);  \
     cross_device_reduce_2stage_gather<T, ngpus><<<blocks, threads, 0,         \
                                                   stream>>>(                  \
-        ptrs, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_);                \
+        sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_);         \
   } while (0)
 #define KL2F(ngpus)                                                           \
   cross_device_reduce_2stage_pull_fused<T, ngpus><<<blocks, threads, 0,       \
                                                     stream>>>(                \
-      ptrs, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_)
+      input, sg_, self_sg_, output, rank_, size, pull_data_, pull_stats_)
 #define REDUCE_CASE(ngpus)                              \
   case ngpus: {                                         \
     if (force_twoshot_fused) {                          \

@@ -1397,7 +1397,10 @@ class SpecDecodeBaseProposer:
                 "Step3p7ForConditionalGeneration",
             ]:
                 self.model.config.image_token_index = target_model.config.image_token_id
-            elif self.get_model_name(target_model) == "PixtralForConditionalGeneration":
+            elif self.get_model_name(target_model) in (
+                "PixtralForConditionalGeneration",
+                "MistralLarge5ForConditionalGeneration",
+            ):
                 self.model.config.image_token_index = (
                     target_model.config.vision_config.image_token_id
                 )
