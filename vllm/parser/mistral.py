@@ -479,9 +479,14 @@ class MistralParser(ParserEngine):
                 # via tools + required mode instead. Older releases do not
                 # accept force_tool_names, so detect the method signature.
                 get_lark = grammar_factory.get_lark_from_jinja
-                supports_force_tool_names = (
-                    "force_tool_names" in inspect.signature(get_lark).parameters
-                )
+                # Inspect the CLASS attribute, not the instance's: callers (and
+                # tests) legitimately wrap the bound method on the instance, and
+                # a wrapper's signature says nothing about the real one.
+                target = getattr(type(grammar_factory), "get_lark_from_jinja", None)
+                if target is None:
+                    target = get_lark
+                parameters = inspect.signature(target).parameters
+                supports_force_tool_names = "force_tool_names" in parameters
                 mode_for_call: MistralToolChoice = tool_choice
                 if isinstance(tool_choice, MistralNamedToolChoice):
                     selected_name = tool_choice.function.name

@@ -19,12 +19,18 @@ if current_platform.is_cuda():
 from vllm.model_executor.layers import utils
 from vllm.platforms.rocm import on_gfx906
 
-# VLLM_GFX906_DETERMINISTIC is read ONCE PER PROCESS by the dense-GEMV launcher,
-# so a pytest run is in one arm or the other and cannot flip mid-file: run the
-# file twice. The MoE equivalent does the same in
-# tests/kernels/moe/test_gfx906_moe_gemm.py. Declared at import so any test here
-# can skip on it.
+# The dense-GEMV launcher reads its tiling env ONCE PER PROCESS, so a pytest run
+# is in one arm or the other and cannot flip mid-file: run the file twice. The
+# MoE equivalent does the same in tests/kernels/moe/test_gfx906_moe_gemm.py.
+# Declared at import so any test here can skip on it.
+#
+# The M<=4 kernel folds split-K into one block (deterministic) BY DEFAULT;
+# `VLLM_GFX906_GEMV_M4_SPLITK=1` selects the fp16 CAS tiling, and
+# `VLLM_GFX906_DETERMINISTIC=1` forces the single pass regardless.
 _DET = os.environ.get("VLLM_GFX906_DETERMINISTIC", "0") == "1"
+_SPLITK = os.environ.get("VLLM_GFX906_GEMV_M4_SPLITK", "0") == "1"
+# True when this process runs the CAS tiling, i.e. the nondeterministic one.
+_CAS_ARM = _SPLITK and not _DET
 
 
 def test_rocm_unquantized_gemm_gfx1x_wvsplitk_path(monkeypatch):
@@ -364,20 +370,21 @@ def test_rocm_unquantized_gemm_spec_gemv_m4_real_kernel(monkeypatch, m):
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only kernel test")
 @pytest.mark.skipif(
-    not _DET,
-    reason="needs VLLM_GFX906_DETERMINISTIC=1 in the environment (static per "
-    "process); run the file a second time with it set",
+    _CAS_ARM,
+    reason="the CAS tiling (VLLM_GFX906_GEMV_M4_SPLITK=1) is the "
+    "nondeterministic arm; run the file again without it",
 )
 @pytest.mark.parametrize("m,n,k,kchunk", [(4, 2048, 5120, 1024), (2, 256, 2048, 512)])
 def test_rocm_unquantized_gemm_spec_gemv_m4_deterministic_repeat(
     monkeypatch, m, n, k, kchunk
 ):
-    """With the flag on, the same call repeated must be bit-identical.
+    """The same call repeated must be bit-identical.
 
     Split-K folds every shard in fixed index order into one fp32 accumulator, so
     the arrival order of the fp16 shard partials cannot move the result. Compared
     with torch.equal, not assert_close: a tolerance would let the bug under test
-    through.
+    through. This is the default tiling (and VLLM_GFX906_DETERMINISTIC=1 also
+    selects it).
     """
     if not on_gfx906():
         pytest.skip("dense_gemv_m4_gfx906 is measured only on gfx906")
@@ -398,18 +405,20 @@ def test_rocm_unquantized_gemm_spec_gemv_m4_deterministic_repeat(
 
 @pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm-only kernel test")
 @pytest.mark.skipif(
-    _DET,
-    reason="this is the flag-OFF control: it asserts the fp16 CAS jitter is "
-    "actually visible at this shape, so the bit-identity above means something",
+    not _CAS_ARM,
+    reason="RED CONTROL for the CAS tiling: needs "
+    "VLLM_GFX906_GEMV_M4_SPLITK=1 (and no VLLM_GFX906_DETERMINISTIC=1), which "
+    "is static per process",
 )
-def test_rocm_unquantized_gemm_spec_gemv_m4_cas_jitter_visible_without_flag(
+def test_rocm_unquantized_gemm_spec_gemv_m4_cas_jitter_visible_with_splitk(
     monkeypatch,
 ):
     """RED CONTROL for the test above, at the shape measured to expose it.
 
     M=2 K=2048 kchunk=512 (ksplit=4) gave 8 distinct results in 8 repeats on this
-    box without the flag. If this ever stops differing, the bit-identity assertion
-    under the flag is not evidence about this shape and this test says so loudly.
+    box with the CAS tiling. If this ever stops differing, the bit-identity
+    assertion in the single-pass arm is not evidence about this shape and this
+    test says so loudly.
     """
     if not on_gfx906():
         pytest.skip("dense_gemv_m4_gfx906 is measured only on gfx906")
@@ -420,9 +429,9 @@ def test_rocm_unquantized_gemm_spec_gemv_m4_cas_jitter_visible_without_flag(
 
     outs = [utils.ops.dense_gemv_m4_gfx906(weight, x, 512) for _ in range(8)]
     assert any(not torch.equal(o, outs[0]) for o in outs[1:]), (
-        "no run-to-run difference in 8 repeats with the flag OFF -- the fp16 CAS "
-        "path is not visibly nondeterministic at this shape, so bit-identity "
-        "under the flag is not evidence here"
+        "no run-to-run difference in 8 repeats with VLLM_GFX906_GEMV_M4_SPLITK=1 "
+        "-- the fp16 CAS path is not visibly nondeterministic at this shape, so "
+        "bit-identity in the single-pass arm is not evidence here"
     )
 
 

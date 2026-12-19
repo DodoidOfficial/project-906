@@ -1813,12 +1813,14 @@ def _make_request(**kwargs) -> ChatCompletionRequest:
 
 
 @pytest.mark.parametrize(
-    "request_kwargs,expected_mode,expected_parallel",
+    "request_kwargs,expected_mode,expected_parallel,expected_force",
     [
-        ({"tool_choice": "auto"}, MistralToolChoiceEnum.auto, True),
-        ({"tool_choice": "none"}, MistralToolChoiceEnum.none, True),
-        ({"tool_choice": "required"}, MistralToolChoiceEnum.required, True),
-        ({"tool_choice": None, "tools": None}, MistralToolChoiceEnum.auto, True),
+        ({"tool_choice": "auto"}, MistralToolChoiceEnum.auto, True, False),
+        ({"tool_choice": "none"}, MistralToolChoiceEnum.none, True, False),
+        ({"tool_choice": "required"}, MistralToolChoiceEnum.required, True, False),
+        ({"tool_choice": None, "tools": None}, MistralToolChoiceEnum.auto, True, False),
+        # A named tool choice is expressed as `required` over a one-tool list in
+        # mistral-common >= 2.0, which rejects a NamedToolChoice here outright.
         (
             {
                 "tool_choice": {
@@ -1826,20 +1828,21 @@ def _make_request(**kwargs) -> ChatCompletionRequest:
                     "function": {"name": "get_weather"},
                 }
             },
-            MistralNamedToolChoice.model_validate(
-                {"type": "function", "function": {"name": "get_weather"}}
-            ),
+            MistralToolChoiceEnum.required,
+            True,
             True,
         ),
         (
             {"tool_choice": "auto", "parallel_tool_calls": False},
             MistralToolChoiceEnum.auto,
             False,
+            False,
         ),
         (
             {"tool_choice": "auto", "response_format": {"type": "text"}},
             MistralToolChoiceEnum.auto,
             True,
+            False,
         ),
     ],
     ids=[
@@ -1857,6 +1860,7 @@ def test_adjust_request_grammar_factory(
     request_kwargs: dict,
     expected_mode: MistralToolChoice,
     expected_parallel: bool,
+    expected_force: bool,
 ) -> None:
     request = _make_request(**request_kwargs)
     factory = mistral_tool_parser.model_tokenizer.grammar_factory
@@ -1874,6 +1878,11 @@ def test_adjust_request_grammar_factory(
         assert call_kwargs.kwargs["mode"] == expected_mode
         assert call_kwargs.kwargs["json_schema"] is None
         assert call_kwargs.kwargs["parallel_tool_calls"] == expected_parallel
+        if expected_force:
+            assert call_kwargs.kwargs["force_tool_names"] is True
+            # The selected tool is the only one the grammar may emit.
+            assert len(call_kwargs.kwargs["tools"]) == 1
+            assert call_kwargs.kwargs["tools"][0].function.name == "get_weather"
 
     assert result.structured_outputs is not None
     assert isinstance(result.structured_outputs.grammar, str)
