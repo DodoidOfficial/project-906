@@ -174,6 +174,30 @@ these batch sizes. Treat PP here as a capacity choice, and note that a
 single-request decode keeps both stages serialized, so it does not by itself
 overlap the drafter with the target.
 
+## Dense dispatch coverage (GEMV family and the router GEMM)
+
+Two gaps left dense work on generic kernels, both visible as node classes in a
+captured decode graph:
+
+- The M<=4 GEMV family (`dense_gemv_m4_gfx906`) used to require `K` divisible
+  by `kchunk` (512/1024/2048/4096), so shapes whose K is not a multiple of 512
+  fell to `triton_matmul`: the routed up-projection (`K=768`, one per MoE layer)
+  and the GDP `o_proj` (`K=384`, one per linear-attention layer). Only `K % 8`
+  is needed — a lane owns 8 contiguous halves, so its slice is either fully
+  inside the row or fully outside it — and the kernels now mask the lanes past
+  K. 3072x768 26.0 → 11.0 us and 3072x384 14.2 → 8.0 us at M=4; the decode graph
+  drops from 1386 to 1198 nodes and every `triton_matmul` node disappears.
+- `GateLinear` produces fp32 router logits from an fp16 weight with
+  `out_dtype=float32`, which used to reach hipBLAS `F.linear` (30.5 us at
+  `[512, 3072]`) or, for a single row, `torch.mv` (45.7 us). A gfx906 tier now
+  routes those shapes to `dense_gemv_f32_m_gfx906`, which accumulates in fp32:
+  11.7 us and 7.5 us. This model's checkpoint stores router weights in BF16, so
+  the fp16 weight it is served with is not a precision loss.
+
+Served, TP4 + windows, MTP k=2, steady-state per-request decode: c=1 73.3 →
+80.6 tok/s (+10 %), c=2 aggregate 109.7 → 127.5 (+16 %), c=4 170.6 → 180.2
+(+6 %), 1765-token prompt c=1 decode 65.0 → 76.9 (+18 %).
+
 ## Collectives
 
 `CrossDeviceReduce`'s pull kernels (the gfx906 default,
