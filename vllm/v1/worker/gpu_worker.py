@@ -1456,7 +1456,11 @@ class Worker(WorkerBase):
             return self.model_runner.pool()  # type: ignore
         return None
 
-    def take_draft_token_ids(self) -> DraftTokenIds | None:
+    def take_draft_token_ids(
+        self, req_ids: list[str] | None = None
+    ) -> DraftTokenIds | None:
+        if req_ids is not None and self.use_v2_model_runner:
+            return self.model_runner.take_draft_token_ids(req_ids=req_ids)
         return self.model_runner.take_draft_token_ids()
 
     def profile(

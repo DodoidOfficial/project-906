@@ -1363,6 +1363,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.pooling_runner.remove_request(req_idx)
         if self.pp_handler is not None:
             self.pp_handler.on_req_idx_freed(req_idx)
+        self.draft_tokens_handler.remove_request(req_id)
         if self.encoder_cache is not None:
             self.encoder_cache.remove_request(req_id)
         if self.prompt_logprobs_worker is not None:
@@ -2556,8 +2557,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         return async_output
 
-    def take_draft_token_ids(self) -> DraftTokenIds | None:
-        return self.draft_tokens_handler.get_draft_tokens()
+    def take_draft_token_ids(
+        self, req_ids: list[str] | None = None
+    ) -> DraftTokenIds | None:
+        if req_ids is None:
+            return self.draft_tokens_handler.get_draft_tokens()
+        # Under async scheduling the scheduler's spec tokens are placeholders,
+        # so structured-output validation needs the real drafts for the
+        # requests it is about to schedule. The handler keeps them per request
+        # (the most recent batch alone is not enough when PP phase interleaving
+        # samples different request sets on consecutive steps). Reading the host
+        # copy avoids waiting on the current step's GPU work.
+        return self.draft_tokens_handler.get_draft_tokens_for(req_ids)
 
     @torch.inference_mode()
     @step_eplb_after()

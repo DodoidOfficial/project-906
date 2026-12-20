@@ -11,6 +11,25 @@ from vllm.v1.request import Request, RequestStatus
 logger = init_logger(__name__)
 
 
+def _needs_deferred_structured_validation(
+    request: Request,
+    scheduled_spec_tokens: list[int] | tuple[int, ...],
+    use_v2_model_runner: bool,
+) -> bool:
+    """Whether the engine must validate this request's drafts before sampling.
+
+    Under async scheduling the scheduled spec tokens are placeholders until
+    the worker's real drafts are validated; an all-placeholder list must use
+    the deferred path, otherwise get_grammar_bitmask reports zero acceptable
+    drafts and the worker rejects every draft.
+    """
+    if not request.use_structured_output:
+        return False
+    if request.num_output_placeholders > 0:
+        return True
+    return use_v2_model_runner and any(t < 0 for t in scheduled_spec_tokens)
+
+
 class AsyncScheduler(Scheduler):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
@@ -34,9 +53,12 @@ class AsyncScheduler(Scheduler):
             if request.is_prefill_chunk:
                 continue
 
-            scheduler_output.pending_structured_output_tokens |= (
-                request.use_structured_output and request.num_output_placeholders > 0
-            )
+            if _needs_deferred_structured_validation(
+                request,
+                spec_decode_tokens.get(req_id, ()),
+                self.use_v2_model_runner,
+            ):
+                scheduler_output.pending_structured_output_tokens = True
             # The request will generate num_sampled_tokens_per_step new tokens
             # plus num_spec_tokens in this scheduling step. Diffusion has no AR
             # bonus token (num_sampled_tokens_per_step == 0) — only the canvas

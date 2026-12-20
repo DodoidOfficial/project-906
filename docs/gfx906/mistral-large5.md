@@ -191,6 +191,59 @@ these batch sizes. Treat PP here as a capacity choice, and note that a
 single-request decode keeps both stages serialized, so it does not by itself
 overlap the drafter with the target.
 
+## Structured-output grammar and async speculative decoding
+
+Every Mistral chat request on this server carries a Lark template grammar:
+`MistralParser.adjust_request` (`vllm/parser/mistral.py`) installs
+`StructuredOutputsParams(grammar=...)` for tokenizers with grammar support, so
+even plain chat with no tools is a structured-output request. With async
+scheduling + speculative decoding the scheduler only holds `-1` placeholder spec
+tokens (the real drafts live in the worker). Two things went wrong there:
+
+- `get_grammar_bitmask` computed `num_acceptable_drafts` from the scheduled spec
+  tokens after `strip_speculative_padding`. For an all-`-1` async placeholder
+  list that is `0`, so the worker's `grammar_invalid_drafts` masked every draft
+  position to `-1` and the rejection sampler rejected every draft. Chat
+  acceptance collapsed to ~0 at c>=3 (e.g. c=4: 8-14 accepted of ~490 draft
+  tokens), halving decode throughput.
+- The deferred path that is supposed to fix this calls
+  `take_draft_token_ids` after waiting for an earlier batch's output, then
+  validates the drafts returned for `deferred_scheduler_output`. On PP2 with
+  phase packing, consecutive steps carry different request sets (two phases
+  interleaved), and the old handler only kept the most recent sampled batch's
+  draft tokens. The request ids did not match, so the deferred batch kept its
+  `-1` placeholders and was rejected as above.
+
+Fix (commit at `2026-12-20`, tested with the `22,18`/IPC configuration):
+
+- `AsyncScheduler` marks `pending_structured_output_tokens` when a structured
+  request has scheduled placeholder spec tokens, forcing the deferred draft
+  validation path regardless of `num_output_placeholders`.
+- `EngineCore`'s deferred path passes the deferred batch's request ids to
+  `take_draft_token_ids`, threaded through the executors, worker, and V2 model
+  runner. `DraftTokensHandler` keeps a per-request host copy of proposed drafts
+  (`get_draft_tokens_for`) and prunes it when a request finishes. Reading the
+  host copy matters: copying `req_states.draft_tokens` from GPU inside the RPC
+  syncs the current stream, which waits for the current step's forward (and PP
+  handoff) and serializes the two stages; host lookup keeps the stages
+  overlapped.
+
+Measured on TP4xPP2 (`22,18`, gmu 0.94, MTP k=2, IPC handoff on, short
+42-token prompt / 128 generated, c=1/2/4):
+
+| arm | c=1 decode tok/s | c=2 aggregate | c=4 aggregate | c=4 per stream |
+|---|---:|---:|---:|---:|
+| before fix | 103-110 | 127-140 | 111-116 | 29-32 |
+| after fix | 103-110 | 130-136 | **200-206** | 54-63 |
+
+c=4 acceptance is back to ~1.2 draft tokens accepted per draft step (139-141 of
+232 at 64 generated tokens) and the pipeline stages overlap again (c=4 step
+cadence ~16 ms, not the ~30 ms serialized sum seen with a GPU-sync draft read).
+c=1/c=2 are unchanged within noise; long-prompt c4 remains limited by the
+mixed-prefill window (~59-66 aggregate, ~5 s TTFT). Verified: coherent chat,
+5/5 needle recall at 3,495 tokens, 49,033-token prompt OK, and an auto
+tool-choice request returns one well-formed tool call.
+
 ## Pipeline partition: `22,18` balances the two stages
 
 With the default partition the 40 target layers split evenly (20/20), but the

@@ -55,6 +55,11 @@ class DraftTokensHandler:
         self.req_ids: list[str] = []
         self.draft_tokens_np: np.ndarray | None = None
         self.num_draft_tokens: int = 0
+        # Most recently copied drafts keyed by request id.  Under async
+        # scheduling the scheduler asks for the drafts of a specific batch
+        # (the deferred batch being validated) which may not be the batch that
+        # was sampled most recently, e.g. when PP phases alternate.
+        self._draft_tokens_by_req: dict[str, tuple[torch.cuda.Event, np.ndarray, int]] = {}
 
     def set_draft_tokens(
         self, input_batch: InputBatch, draft_tokens: torch.Tensor
@@ -71,6 +76,7 @@ class DraftTokensHandler:
         # draft tokens back to the scheduler for grammar validation.
         current_stream = torch.cuda.current_stream(self.device)
         self.copy_stream.wait_stream(current_stream)
+        event = torch.cuda.Event(blocking=True)
         with torch.cuda.stream(self.copy_stream):
             self.draft_tokens_np = async_copy_to_np(draft_tokens)
             # draft_tokens is a temporary allocation on the main stream and read here on
@@ -78,6 +84,9 @@ class DraftTokensHandler:
             # memory before the async copy executes.
             draft_tokens.record_stream(self.copy_stream)
             self.copy_event.record()
+            event.record()
+        for row, req_id in enumerate(input_batch.req_ids):
+            self._draft_tokens_by_req[req_id] = (event, self.draft_tokens_np, row)
 
     def get_draft_tokens(self) -> DraftTokenIds | None:
         if self.draft_tokens_np is not None:
@@ -87,6 +96,25 @@ class DraftTokensHandler:
             # This case only happens when async scheduling is disabled.
             draft_token_ids = [[-1] * self.num_draft_tokens for _ in self.req_ids]
         return DraftTokenIds(self.req_ids, draft_token_ids)
+
+    def get_draft_tokens_for(self, req_ids: list[str]) -> DraftTokenIds | None:
+        """Drafts for an explicit subset of requests (async deferred path)."""
+        found_ids: list[str] = []
+        rows: list[list[int]] = []
+        for req_id in req_ids:
+            entry = self._draft_tokens_by_req.get(req_id)
+            if entry is None:
+                continue
+            event, draft_tokens_np, row = entry
+            event.synchronize()
+            found_ids.append(req_id)
+            rows.append([int(t) for t in draft_tokens_np[row]])
+        if not found_ids:
+            return None
+        return DraftTokenIds(found_ids, rows)
+
+    def remove_request(self, req_id: str) -> None:
+        self._draft_tokens_by_req.pop(req_id, None)
 
 
 def get_parallel_drafting_token_id(hf_config) -> int:

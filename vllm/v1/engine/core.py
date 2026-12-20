@@ -860,7 +860,12 @@ class EngineCore:
                 # region that never runs would put a confident 0.000 ms row in a table and
                 # invite someone to explain a zero.
                 with gfx906_host_timer.region("draft_take_rpc"):
-                    draft_token_ids = self.model_executor.take_draft_token_ids()
+                    spec_req_ids = list(
+                        deferred_scheduler_output.scheduled_spec_decode_tokens
+                    )
+                    draft_token_ids = self.model_executor.take_draft_token_ids(
+                        req_ids=spec_req_ids or None
+                    )
                 if draft_token_ids is not None:
                     with gfx906_host_timer.region("draft_update"):
                         # Update the draft token ids in the scheduler output to
