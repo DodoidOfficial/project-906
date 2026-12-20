@@ -420,6 +420,25 @@ class PixtralForConditionalGeneration(
                 self.vision_args, dim=config.text_config.hidden_size
             )
 
+        # The last vision transformer block's FFN produces outlier
+        # activations that exceed the fp16 range: on real images its
+        # gate_up tops out around 3.4e2, the activation around 1.4e4 and
+        # down_proj around 8.8e4 against fp16's 65504 ceiling, while layers
+        # 0-28 stay under ~800. In float16 they overflow to inf and the
+        # NaN-pinned features make the model emit degenerate text. The last
+        # block and the pre-projector norm feed each other with no rounding
+        # in between, so running those two in float32 (only when the tower
+        # is float16) keeps the tower output finite; the normalized
+        # features are cast back to the model dtype right after the norm.
+        self._vision_out_dtype = vllm_config.model_config.dtype
+        if (
+            self._vision_out_dtype == torch.float16
+            and self.pre_mm_projector_norm is not None
+            and len(self.vision_encoder.transformer.layers) > 0
+        ):
+            self.vision_encoder.transformer.layers[-1].to(torch.float32)
+            self.pre_mm_projector_norm.to(torch.float32)
+
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
         )
@@ -446,6 +465,8 @@ class PixtralForConditionalGeneration(
         image_features = torch.cat(image_features)
         if self.pre_mm_projector_norm is not None:
             image_features = self.pre_mm_projector_norm(image_features)
+            if image_features.dtype != self._vision_out_dtype:
+                image_features = image_features.to(self._vision_out_dtype)
         if self.patch_merger is not None:
             patch_size = self.vision_args.patch_size
             spatial_merge_size_square = self.vision_args.spatial_merge_size**2
@@ -919,6 +940,9 @@ class Transformer(nn.Module):
         sequence_lengths: torch.Tensor | None,
     ) -> torch.Tensor:
         for layer in self.layers:
+            _dt = next(layer.parameters()).dtype
+            if x.dtype != _dt:
+                x = x.to(_dt)
             x = layer(
                 x,
                 freqs_cis=freqs_cis,

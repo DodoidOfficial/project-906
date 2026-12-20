@@ -609,6 +609,8 @@ class MMEncoderAttention(CustomOp):
         """
         from vllm.gfx906_fa.gfx906_fa_mm_encoder import forward_vit
 
+        if query.dtype != torch.float16:
+            return self._forward_sdpa(query, key, value, cu_seqlens)
         bsz, q_len = query.size()[:2]
         kv_len = key.size(1)
         is_reshaped = query.dim() != 4
