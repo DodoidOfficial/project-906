@@ -259,9 +259,15 @@ decode at c=4/6/8 is:
 c=1/c=2 are unchanged within noise (106-110 / 134-136 tok/s). KV capacity is
 3,473,152 tokens (3.31x at 1M), -0.8 % versus max-num-seqs 4 from the larger
 max-num-reqs buffers; the IPC handoff forward slot grows to 442,368 B
-(`max_forward_tokens` 8 * 3 = 24). Long-prompt c=8 is prefill-window dominated
-(~97 aggregate, 7.0 s max TTFT) and uneven per request; c=4 long measured
-~75 agg.
+(`max_forward_tokens` 8 * 3 = 24). Long-prompt c=8 with only 64 generated
+tokens is prefill-window dominated (~97 aggregate, 7.0 s max TTFT): TTFT
+exceeds the decode duration, so that `agg_decode` (first token to last token
+across requests) is not a decode rate. With 384 generated tokens so that all 8
+are decoding together, the steady all-decode window after all prefills
+complete (9.22-17.03 s) is **301 tok/s aggregate / 37.7 tok/s per stream**
+(1154-token prompts; 35-41 per request); all-8 decode at this context is
+realistic (8 x 1154 is ~0.3 % of the 3.47M KV, while 8 x 1M would not fit the
+3.31x capacity; 8 x <=400k does).
 
 Two scheduler fixes were needed for this:
 
