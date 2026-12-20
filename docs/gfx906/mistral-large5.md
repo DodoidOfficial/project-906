@@ -174,6 +174,36 @@ these batch sizes. Treat PP here as a capacity choice, and note that a
 single-request decode keeps both stages serialized, so it does not by itself
 overlap the drafter with the target.
 
+## Pipeline partition: `22,18` balances the two stages
+
+With the default partition the 40 target layers split evenly (20/20), but the
+last stage also carries the MTP drafter's sparse-attention KV layer and its
+weights, so PP0 sat at 23.0 GiB used against 27.1 GiB on PP1 at idle and the
+engine's `min(num_blocks)` was set by PP1. Sweeping `VLLM_PP_LAYER_PARTITION`
+(TP4xPP2, gmu 0.85, 1M max-model-len, block 256, same boot):
+
+| partition | weights PP0/PP1 (GiB) | KV capacity (tokens) | concurrency at 1M |
+|---|---|---|---|
+| 20,20 (default) | 7.77 / 8.61 | 2,878,228 | 2.74x |
+| 21,19 | 8.16 / 8.22 | 2,963,145 | 2.83x |
+| 22,18 | 8.13 / 8.25 | 2,968,245 | 2.83x |
+| 23,17 | 8.69 / 7.69 | 2,890,469 | 2.76x |
+| 25,15 | 9.60 / 6.78 | 2,722,421 | 2.60x |
+| 27,13 | 10.08 / 6.30 | 2,478,127 | 2.36x |
+| 29,11 | 10.97 / 5.41 | 2,056,096 | 1.96x |
+
+`22,18` is the peak: it moves three GDP layers to PP0 without crossing a
+sparse-attention block boundary (block 22 is the 5th sparse layer, so 23,17
+gives PP0 both more layers and a more expensive KV block and drops back down).
+At 22,18 the two stages are balanced in both weights (consumed 10.47 vs 10.45
+GiB, of which 8.13 / 8.25 GiB loaded) and KV (16.07 vs 16.04 GiB), and the last
+stage's 18 layers offset its lm_head/drafter work. The gain is modest: +3.1 %
+KV tokens (2,878,228 -> 2,968,245), 2.74x -> 2.83x concurrency at 1M. `RUN_MISTRAL.sh`
+now defaults to `VLLM_PP_LAYER_PARTITION=${VLLM_PP_LAYER_PARTITION:-22,18}`.
+Served check at 22,18: 49,034-token prompt OK, 3995-token 5-needle recall 5/5,
+single-stream decode span ~11.5 ms median (84.5 tok/s client, 204 tokens), in
+line with the earlier TP4xPP2 spans.
+
 ## Long prefill: the dense indexer logits buffer is grown, not re-allocated
 
 At `gmu 0.85` a prompt longer than ~49k tokens OOMed on a 384 MiB allocation,
