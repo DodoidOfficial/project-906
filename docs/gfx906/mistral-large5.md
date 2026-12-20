@@ -154,6 +154,23 @@ windows on eight (only ~10 % faster than TP4 at c=4, but 2.4x the KV capacity).
 For a pure single-stream latency benchmark, leaving the windows off is slightly
 better on four GPUs.
 
+Current TP4xPP2 config (22,18 / gmu 0.94 / MTP k=2 / IPC handoff, short
+48-token-prompt, 128 generated, c=1-4, per-request decode and aggregate over the
+common decode window) with `VLLM_GFX906_PP_PHASE_PACK=2` and the pull all-reduce
+two-shot ceiling raised to 1 MiB (`VLLM_CUSTOM_ALLREDUCE_2SHOT_MAX_BYTES=1048576`):
+c=1 ~104 tok/s; c=2 aggregate **134-140** tok/s (71-80 per stream) against
+**84-85** without phase packing; c=4 aggregate **111-116** tok/s (30-32 per
+stream) against **98** without it. Phase packing is the clear win at c>=2;
+the 1 MiB two-shot ceiling keeps the wider-batch wide-residual all-reduces on
+the pull kernel (the 216 KiB 12-token reduce is above the 128 KiB default).
+`VLLM_GFX906_MQA_LOGITS_TUNE=1` showed no clear prefill gain in this sample and
+is not in the default recipe. For comparison on the same code, TP8 (no PP,
+gmu 0.94, max-model-len 262144) measured 122-125 tok/s at c=1, 174 at c=2 and
+**206-210 at c=4** (52-62 per stream) with 2,031,616 KV tokens (7.75x at 262k):
+the ~200 tok/s c=4 figures belong to a TP8/TP4 topology, not TP4xPP2, whose
+pipeline handoff bounds concurrent step overlap. TP4xPP2 remains the topology
+for the 3.5M-token / 1M-context capacity target.
+
 ## Pipeline parallelism
 
 TP4×PP2 (8 GPUs) serves this model, including the MTP drafter, and is the
