@@ -174,6 +174,36 @@ these batch sizes. Treat PP here as a capacity choice, and note that a
 single-request decode keeps both stages serialized, so it does not by itself
 overlap the drafter with the target.
 
+## Long prefill: the dense indexer logits buffer is grown, not re-allocated
+
+At `gmu 0.85` a prompt longer than ~49k tokens OOMed on a 384 MiB allocation,
+and a ~59k prompt at `gmu 0.9` on 464 MiB — even though the KV budget was sized
+to the device. Both are the sparse indexer's prefill logits matrix in
+`fp8_mqa_logits_tiled`:
+
+    out = torch.full((M, N), -inf, fp32)   # M = 2048 query tokens, N = context
+
+`2048 * 49152 * 4 = 384 MiB` and `2048 * 59392 * 4 = 464 MiB`. The chunker caps
+a single buffer at `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (512), but with chunked
+prefill the context N grows by the chunk size every step, so each chunk's
+buffer is a new, larger size. PyTorch's caching allocator keeps one segment per
+size and cannot reuse a smaller freed block for a larger request, so reserved
+memory accumulates as `16 MiB * K(K+1)/2` — measured exactly: +2.9 GiB after a
+fresh 36.6k-token prompt (18 chunks), a further +0.6 GiB at 40.3k (chunks 19-20),
+4.7 GiB at 49k, none of which the short-context `profile_run` ever sees (its
+`peak_activation_memory` is 0.64-0.69 GiB).
+
+Fix: the logits matrix and its fp16 K copy are now served from a per-device
+grow-once scratch (`_prefill_scratch`): the buffer is sliced for each chunk and
+only replaced (with an `empty_cache()` before growing) when a larger one is
+needed. Peak stays at the largest chunk only. Verified: 49,033- and 60,009-token
+prompts now complete (previously OOM at 49,152), VRAM grows by ~0.75 GiB for a
+60k prompt instead of accumulating per chunk, and a 5-needle recall at 3495
+tokens still returns 5/5. Not PP-specific: the TP8 OOM was the same buffer, so a
+PP partition change would not fix it (PP0/PP1 balancing is a separate capacity
+item — the last stage carries the MTP drafter's own sparse-attention KV layer,
+~3.1 GiB, plus 0.84 GiB of weights).
+
 ## Images: the last vision block must run in float32 under fp16 serving
 
 `--dtype float16` (the only fast precision on gfx906) makes the Mistral Large 5

@@ -118,7 +118,9 @@ def test_scale_may_arrive_as_a_column():
     scores by the wrong token's scale."""
     M, N, H, D = 8, 512, 32, 128
     q, (k, scale), w, ks, ke = make_case(M, H, D, N, seed=11)
-    a = R.fp8_mqa_logits_tiled(q, (k, scale), w, ks, ke)
+    # The logits buffer is a grow-once scratch view (see _prefill_scratch), so a
+    # second call reuses the storage: clone the first result before comparing.
+    a = R.fp8_mqa_logits_tiled(q, (k, scale), w, ks, ke).clone()
     b = R.fp8_mqa_logits_tiled(q, (k, scale.reshape(-1)), w, ks, ke)
     assert torch.equal(a, b)
 
@@ -264,3 +266,32 @@ def test_wide_dtypes_are_not_clamped_to_the_fp16_exponent_range(dtype):
     fin = torch.isfinite(ref)
     rel = (got.to(torch.float64)[fin] - ref[fin]).abs() / ref[fin].abs().clamp(min=1.0)
     assert rel.median() < 1e-4, rel.median().item()
+
+
+@needs_cuda
+def test_context_sized_logits_buffer_is_reused_not_accumulated():
+    """Chunked prefill calls this once per chunk with N growing by the chunk
+    size. Fresh per-chunk allocation left one cached segment per distinct N in
+    PyTorch's allocator (each request larger than the last, so nothing could be
+    reused) -- 4.7 GiB of reserved VRAM at a 49k-token prompt, which OOMed a
+    gmu 0.85 server. The logits buffer must be a grow-once scratch view.
+    """
+    M, H, D = 16, 4, 128
+    ptrs = []
+    sizes = []
+    for chunk_n in (512, 1024, 2048):
+        q, (k, scale), w, ks, ke = make_case(M, H, D, chunk_n, seed=chunk_n)
+        out = R.fp8_mqa_logits_tiled(q, (k, scale), w, ks, ke)
+        ptrs.append(out.data_ptr())
+        sizes.append(out.shape)
+    # Same storage reused as N grows (first call allocates it, later calls slice it).
+    assert ptrs[0] == ptrs[1] == ptrs[2], ptrs
+    assert sizes == [(M, 512), (M, 1024), (M, 2048)]
+    # Content must still be correct after the reuse.
+    torch.manual_seed(5)
+    q, (k, scale), w, ks, ke = make_case(M, H, D, 2048, seed=7)
+    out = R.fp8_mqa_logits_tiled(q, (k, scale), w, ks, ke)
+    ref = reference_f64(q, (k, scale), w, ks, ke)
+    fin = torch.isfinite(ref)
+    err = (out.to(torch.float64)[fin] - ref[fin]).abs()
+    assert err.max() < 1.0

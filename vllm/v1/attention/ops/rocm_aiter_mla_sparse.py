@@ -1214,6 +1214,46 @@ def fp8_paged_mqa_logits_tiled(
     return out
 
 
+# Grow-once scratch for the prefill indexer's context-sized buffers.
+#
+# The dense [M, N] fp32 logits matrix and its fp16 K copy are sized by
+# N = the chunk's total sequence length, which grows by the chunk size at every
+# step of a chunked prefill. Allocating them fresh each chunk makes every step
+# a new, larger size; PyTorch's caching allocator keeps one cached block per
+# size and cannot reuse a smaller freed block for a larger request, so the
+# reserved bytes accumulate as the sum over chunks (measured +2.9 GiB after a
+# single 36.6k-token prompt, 4.7 GiB at 49k -- where the 384 MiB logits
+# allocation OOMed with 148 MiB free on a gmu 0.85 server, and identically on
+# TP8 without pipeline parallelism). One grow-once buffer per (device, role)
+# keeps the peak at the largest chunk only.
+#
+# Every consumer consumes the result on the same stream before the next call
+# (logits -> top-k -> done, per chunk/layer), so reusing the storage is safe.
+# The returned tensor is invalidated by the next call with the same role:
+# clone it if it must outlive one.
+_PREFILL_SCRATCH: dict[tuple["torch.device", str], torch.Tensor] = {}
+
+
+def _prefill_scratch(
+    device: torch.device, role: str, numel: int, dtype: torch.dtype
+) -> torch.Tensor:
+    key = (device, role)
+    buf = _PREFILL_SCRATCH.get(key)
+    if buf is not None and buf.dtype == dtype and buf.numel() >= numel:
+        return buf
+    _PREFILL_SCRATCH.pop(key, None)
+    del buf
+    # Return the old tensor's cached segments to the driver before growing.
+    # Without this the caching allocator keeps the old size's blocks pinned as
+    # well, and the accumulation this function exists to stop comes straight
+    # back on every growth step.
+    if not torch.cuda.is_current_stream_capturing():
+        torch.accelerator.empty_cache()
+    buf = torch.empty(numel, dtype=dtype, device=device)
+    _PREFILL_SCRATCH[key] = buf
+    return buf
+
+
 def fp8_mqa_logits_tiled(
     q: torch.Tensor,
     kv: tuple[torch.Tensor, torch.Tensor],
@@ -1253,9 +1293,13 @@ def fp8_mqa_logits_tiled(
     k_fp8, scale = kv
     M, H, D = q.shape
     N = k_fp8.shape[0]
-    out = torch.full((M, N), float("-inf"), dtype=torch.float32, device=q.device)
     if M == 0 or N == 0:
-        return out
+        return torch.full((M, N), float("-inf"), dtype=torch.float32, device=q.device)
+    # Grow-once views: see _prefill_scratch. out is filled with -inf first
+    # because the kernel leaves out-of-range tiles untouched.
+    out = _prefill_scratch(q.device, "prefill_logits", M * N, torch.float32)
+    out = out[: M * N].view(M, N)
+    out.fill_(float("-inf"))
 
     # dtype policy, and it is a correctness choice rather than a speed one: e4m3
     # must become fp16 (every e4m3 value is exactly representable, max 448, and it is
@@ -1267,11 +1311,20 @@ def fp8_mqa_logits_tiled(
     _FP8 = (torch.float8_e4m3fn,
             getattr(torch, "float8_e4m3fnuz", torch.float8_e4m3fn))
 
-    def _narrow_for_cdna1(t):
-        return t.to(torch.float16) if t.dtype in _FP8 else t
+    def _narrow_for_cdna1(t, role: str | None = None):
+        if t.dtype not in _FP8:
+            return t
+        if role is None:
+            return t.to(torch.float16)
+        # K is [N, D] with N the context length: also context-sized, so it gets
+        # the same grow-once treatment as the logits.
+        buf = _prefill_scratch(t.device, role, t.numel(), torch.float16)
+        out_ = buf[: t.numel()].view(t.shape)
+        out_.copy_(t)
+        return out_
 
     q16 = _narrow_for_cdna1(q).contiguous()
-    k16 = _narrow_for_cdna1(k_fp8).contiguous()
+    k16 = _narrow_for_cdna1(k_fp8, "prefill_k16").contiguous()
     sc = scale.reshape(-1).to(torch.float32).contiguous()
     w = weights.to(torch.float32).contiguous()
     ks = cu_seqlen_ks.contiguous()
