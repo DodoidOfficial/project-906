@@ -552,6 +552,24 @@ std::tuple<int64_t, torch::stable::Tensor> allocate_shared_buffer_and_handle(
 int64_t open_mem_handle(torch::stable::Tensor& mem_handle);
 void free_shared_buffer(int64_t buffer);
 
+// Pipeline-parallel stage handoff over IPC-mapped peer memory.
+// Payload and polled sequence words live in caller-owned IPC buffers
+// (allocated uncached on gfx906). `seq` is a monotonic 1-based publish count.
+void pp_handoff_publish_forward(int64_t dst_ptr, int64_t sig_ptr, int64_t seq,
+                                torch::stable::Tensor& src);
+void pp_handoff_pull_forward(int64_t src_ptr, int64_t sig_ptr, int64_t seq,
+                             torch::stable::Tensor& dst);
+void pp_handoff_publish_reverse(int64_t dst_ptr, int64_t sig_ptr, int64_t seq,
+                                torch::stable::Tensor& sampled,
+                                torch::stable::Tensor& num_sampled,
+                                torch::stable::Tensor& num_rejected,
+                                torch::stable::Tensor& draft);
+void pp_handoff_pull_reverse(int64_t src_ptr, int64_t sig_ptr, int64_t seq,
+                             torch::stable::Tensor& sampled,
+                             torch::stable::Tensor& num_sampled,
+                             torch::stable::Tensor& num_rejected,
+                             torch::stable::Tensor& draft);
+
 // Activation kernels (shared CUDA/ROCm)
 void silu_and_mul(torch::stable::Tensor& out, torch::stable::Tensor& input);
 void silu_and_mul_clamp(torch::stable::Tensor& out,

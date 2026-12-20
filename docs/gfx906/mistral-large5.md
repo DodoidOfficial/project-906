@@ -204,6 +204,55 @@ Served check at 22,18: 49,034-token prompt OK, 3995-token 5-needle recall 5/5,
 single-stream decode span ~11.5 ms median (84.5 tok/s client, 204 tokens), in
 line with the earlier TP4xPP2 spans.
 
+## Pipeline stage handoff: IPC pull ring for decode-sized batches
+
+Measuring the TP4xPP2 boundary (addendum 14 in
+`FINDING-20261219-mistral-large5-gfx906-served.md`) showed it cost ~0.77 ms per
+active decode step on the forward path (0.175 ms gloo metadata + slice p2p +
+receiver TP all-gather) and ~0.75 ms on the reverse path (three tiny NCCL
+broadcasts for sampled tokens, sampled/rejected counts and draft tokens), out of
+a 19.8 ms active-step cycle. The forward hidden state is `[tokens, 9216]` fp16
+from the three wide-residual streams; at decode sizes (<= 12 tokens) one batch
+is ~18-221 KiB, which fits the peer-pull regime rather than a collective.
+
+The handoff is now a runtime-selected IPC pull ring (`vllm/v1/worker/gpu/pp_handoff.py`
+and `csrc/pp_handoff.cu`, registered as `_C_custom_ar.pp_handoff_*`):
+
+- each PP pair allocates a small ring of 4 **uncached** payload slots (a cached
+  peer allocation read back zeros across this PCIe link even after a
+  system-scope release, the same fabric rule the pull all-reduce follows) and a
+  tiny uncached signal buffer, exchanges IPC handles over the PP CPU (gloo)
+  group at model load, and checks that both sides mapped every handle before
+  enabling;
+- producer writes into its own slot and publishes a 1-based sequence number
+  with `__threadfence_system()` + system-scope release; consumer acquire-polls
+  the peer's signal word and copies straight out of the peer slot;
+- **forward**: stage 0 publishes the `hidden_states` intermediate tensor; stage
+  1 pulls directly into the persistent `self.intermediate_tensors` buffer its
+  forward graph reads (no gloo metadata, no TP all-gather, no extra copy);
+- **reverse**: the last stage packs sampled tokens + `num_sampled` /
+  `num_rejected` + draft tokens into one slot and one sequence publication;
+  stage 0 pulls them on its broadcast stream into the same `PendingRecv`
+  buffers as before;
+- selection is per scheduler output: only a single-`hidden_states` V2 runner,
+  ROCm, 2-stage PP, with `0 < total_num_scheduled_tokens <= max_num_reqs *
+  decode_query_len` (12 here) uses the ring. Larger prefill chunks and any
+  unsupported setup keep the existing gloo/RCCL tensor-dict or NCCL-broadcast
+  path, and the pair agrees before enabling so both stages always take the same
+  branch. `VLLM_GFX906_PP_IPC=0` disables the feature as an escape hatch.
+
+Verified on 8x MI50 (`tests/gfx906_pp_handoff.py`, 2-rank gate: 120 forward +
+reverse iterations plus empty-draft case, 0 failures; interleaved both
+directions ~134-145 us/round host+sync, against 1.52 ms for the old primitives
+and 26-33 us for a bare peer copy). Served A/B on the 22,18 / gmu 0.94 / TP4xPP2
+/ MTP k=2 config, c=1 chat streaming 256 tokens, temp 0, `ignore_eos`, four
+distinct prompts: per-request decode median **96.0 tok/s** with the handoff
+(two boots: 95.9-96.0) vs **89.6 tok/s** disabled (**+7.1%**; matches the ~1.5 ms
+boundary being ~7.5% of the active-step cycle). KV cache cost is 255 tokens
+(3,500,438 vs 3,500,693, -0.007%). Correctness witness: coherent chat answers,
+5/5 needle recall at 3,495 tokens, 49,034-token prefill still OK (prefill keeps
+the old path). No math changes; the handoff only moves unmodified tensors.
+
 ## Long prefill: the dense indexer logits buffer is grown, not re-allocated
 
 At `gmu 0.85` a prompt longer than ~49k tokens OOMed on a 384 MiB allocation,

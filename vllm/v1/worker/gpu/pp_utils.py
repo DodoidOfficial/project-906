@@ -14,10 +14,13 @@ from vllm import gfx906_skew_log
 
 import vllm.envs as envs
 from vllm.distributed.parallel_state import get_pp_group
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
+
+logger = init_logger(__name__)
 
 
 @dataclass
@@ -73,6 +76,7 @@ class PPHandler:
         self.last_rank = get_pp_group().last_rank
         self.max_sample_len = num_speculative_steps + 1
         self.num_speculative_steps = num_speculative_steps
+        self.max_num_reqs = max_num_reqs
         self.device = device
         self.main_stream = torch.cuda.current_stream(device)
         self.broadcast_stream = torch.cuda.Stream(device)
@@ -99,6 +103,15 @@ class PPHandler:
             group_desc="pp_broadcast"
         )
         self.aux_hidden_state_relay_keys: tuple[str, ...] = ()
+        # IPC peer-pull transport, initialized after model load. None keeps
+        # the existing gloo/RCCL tensor-dict and NCCL-broadcast paths.
+        self.handoff = None
+        self._ipc_pending_send: (
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None
+        ) = None
+        self._ipc_empty_draft = torch.empty(
+            0, dtype=torch.int64, device=device
+        )
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -109,6 +122,52 @@ class PPHandler:
         )
 
         self.aux_hidden_state_relay_keys = aux_hidden_state_relay_keys(model)
+
+    def init_handoff(
+        self,
+        *,
+        max_forward_tokens: int,
+        hidden_width: int,
+        dtype: torch.dtype,
+        ok: bool = True,
+    ) -> None:
+        """Set up the pairwise IPC pull handoff (collective over the PP pair)."""
+        if self.handoff is not None or not envs.VLLM_GFX906_PP_IPC:
+            return
+        from vllm.v1.worker.gpu.pp_handoff import PPHandoff, agree_handoff_supported
+
+        pp = get_pp_group()
+        cpu_group = getattr(pp, "cpu_group", None)
+        if pp.world_size != 2 or cpu_group is None:
+            return
+        ok = ok and not self.aux_hidden_state_relay_keys
+        if not agree_handoff_supported(cpu_group, ok):
+            return
+        try:
+            handoff = PPHandoff(
+                max_forward_tokens=max_forward_tokens,
+                hidden_width=hidden_width,
+                dtype=dtype,
+                max_num_reqs=self.max_num_reqs,
+                max_sample_len=self.max_sample_len,
+                num_spec_steps=self.num_speculative_steps,
+                device=self.device,
+                cpu_group=cpu_group,
+            )
+        except Exception as exc:  # pragma: no cover - platform failure path
+            logger.warning("PP IPC handoff disabled: %s", exc)
+            agree_handoff_supported(cpu_group, False)
+            return
+        if not agree_handoff_supported(cpu_group, True):
+            handoff.close()
+            return
+        self.handoff = handoff
+        logger.info(
+            "PP IPC handoff enabled: slot=%d B fwd_max=%d B max_tokens=%d",
+            handoff.slot_bytes,
+            handoff.fwd_max_bytes,
+            handoff.max_forward_tokens,
+        )
 
     def relay_aux_hidden_states(
         self,
@@ -195,6 +254,23 @@ class PPHandler:
         assert self.is_last_rank
         if compute_need_sampled_mask(input_batch) is None:
             return
+        if self.handoff is not None:
+            pending = self._ipc_pending_send
+            if pending is None:
+                return
+            send_tokens, num_sampled_c, num_rejected_c = pending
+            with torch.cuda.stream(self.broadcast_stream):
+                self.broadcast_stream.wait_stream(self.main_stream)
+                send = draft_tokens[input_batch.idx_mapping].contiguous()
+                input_batch.idx_mapping.record_stream(self.broadcast_stream)
+                self.handoff.publish_reverse(
+                    send_tokens,
+                    num_sampled_c,
+                    num_rejected_c,
+                    send,
+                )
+            self._ipc_pending_send = None
+            return
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
             send = draft_tokens[input_batch.idx_mapping].contiguous()
@@ -226,12 +302,6 @@ class PPHandler:
                 num_reqs, self.max_sample_len, dtype=torch.int64, device=self.device
             )
             combined = torch.empty(2, num_reqs, dtype=torch.int32, device=self.device)
-            torch.distributed.broadcast(
-                sampled_tokens, src=self.last_rank, group=self.broadcast_group
-            )
-            torch.distributed.broadcast(
-                combined, src=self.last_rank, group=self.broadcast_group
-            )
             draft_tokens = None
             if self.num_speculative_steps > 0:
                 draft_tokens = torch.empty(
@@ -240,9 +310,26 @@ class PPHandler:
                     dtype=torch.int64,
                     device=self.device,
                 )
-                torch.distributed.broadcast(
-                    draft_tokens, src=self.last_rank, group=self.broadcast_group
+            if self.handoff is not None:
+                self.handoff.pull_reverse(
+                    sampled_tokens,
+                    combined[0],
+                    combined[1],
+                    draft_tokens
+                    if draft_tokens is not None
+                    else self._ipc_empty_draft,
                 )
+            else:
+                torch.distributed.broadcast(
+                    sampled_tokens, src=self.last_rank, group=self.broadcast_group
+                )
+                torch.distributed.broadcast(
+                    combined, src=self.last_rank, group=self.broadcast_group
+                )
+                if draft_tokens is not None:
+                    torch.distributed.broadcast(
+                        draft_tokens, src=self.last_rank, group=self.broadcast_group
+                    )
             event = self.broadcast_stream.record_event()
             num_sampled, num_rejected = combined.unbind(dim=0)
             # Must record_stream since these were allocated on broadcast stream but
@@ -286,23 +373,48 @@ class PPHandler:
         if current_platform.is_xpu():
             self.main_stream.synchronize()
 
-        with torch.cuda.stream(self.broadcast_stream):
-            self.broadcast_stream.wait_stream(self.main_stream)
-            send_tokens = torch.nn.functional.pad(
-                sampled_token_ids,
-                (0, self.max_sample_len - sampled_token_ids.shape[-1]),
-            )
-            torch.distributed.broadcast(
-                send_tokens.contiguous(),
-                src=self.last_rank,
-                group=self.broadcast_group,
-            )
-            combined = torch.stack((num_sampled, num_rejected), dim=0)
-            torch.distributed.broadcast(
-                combined, src=self.last_rank, group=self.broadcast_group
-            )
-            for tensor in (sampled_token_ids, num_sampled, num_rejected):
-                tensor.record_stream(self.broadcast_stream)
+        if self.handoff is not None:
+            with torch.cuda.stream(self.broadcast_stream):
+                self.broadcast_stream.wait_stream(self.main_stream)
+                send_tokens = torch.nn.functional.pad(
+                    sampled_token_ids,
+                    (0, self.max_sample_len - sampled_token_ids.shape[-1]),
+                ).contiguous()
+                num_sampled_c = num_sampled.contiguous()
+                num_rejected_c = num_rejected.contiguous()
+                for tensor in (sampled_token_ids, num_sampled, num_rejected):
+                    tensor.record_stream(self.broadcast_stream)
+                if self.num_speculative_steps > 0:
+                    self._ipc_pending_send = (
+                        send_tokens,
+                        num_sampled_c,
+                        num_rejected_c,
+                    )
+                else:
+                    self.handoff.publish_reverse(
+                        send_tokens,
+                        num_sampled_c,
+                        num_rejected_c,
+                        self._ipc_empty_draft,
+                    )
+        else:
+            with torch.cuda.stream(self.broadcast_stream):
+                self.broadcast_stream.wait_stream(self.main_stream)
+                send_tokens = torch.nn.functional.pad(
+                    sampled_token_ids,
+                    (0, self.max_sample_len - sampled_token_ids.shape[-1]),
+                )
+                torch.distributed.broadcast(
+                    send_tokens.contiguous(),
+                    src=self.last_rank,
+                    group=self.broadcast_group,
+                )
+                combined = torch.stack((num_sampled, num_rejected), dim=0)
+                torch.distributed.broadcast(
+                    combined, src=self.last_rank, group=self.broadcast_group
+                )
+                for tensor in (sampled_token_ids, num_sampled, num_rejected):
+                    tensor.record_stream(self.broadcast_stream)
         if gfx906_skew_log.enabled():
             _pp = get_pp_group().rank_in_group
             gfx906_skew_log.log_worker(_pp, -1, kind="broadcast",

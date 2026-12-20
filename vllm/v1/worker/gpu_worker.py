@@ -1366,9 +1366,15 @@ class Worker(WorkerBase):
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
+        _pp_ipc_eligible = getattr(self.model_runner, "pp_ipc_eligible", None)
+        use_pp_ipc = bool(
+            forward_pass
+            and _pp_ipc_eligible is not None
+            and _pp_ipc_eligible(scheduler_output)
+        )
         _t_rcv = time.perf_counter() if _skew else 0.0
         _irecv_ms = 0.0
-        if forward_pass and not get_pp_group().is_first_rank:
+        if forward_pass and not get_pp_group().is_first_rank and not use_pp_ipc:
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
                     all_gather_group=get_tp_group(),
@@ -1417,6 +1423,11 @@ class Worker(WorkerBase):
             parallel_config.distributed_executor_backend != "external_launcher"
             and not get_pp_group().is_last_rank
         )
+        if use_pp_ipc:
+            # The V2 runner already published the intermediate tensor through
+            # the IPC pull ring (the stage boundary), so there is nothing to
+            # send through the gloo/RCCL tensor-dict path.
+            return None
 
         # Non-blocking send of the intermediate tensors. The metadata handle
         # is reaped lazily by the GroupCoordinator; the device handles are

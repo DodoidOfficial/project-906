@@ -692,10 +692,68 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 device=self.device,
             )
 
+        self._maybe_init_pp_handoff()
+
         get_offloader().post_init()
 
         if self.compilation_config.mode == CompilationMode.STOCK_TORCH_COMPILE:
             compile_model_with_stock_torch(self.model, self.vllm_config)
+
+    def _maybe_init_pp_handoff(self) -> None:
+        if (
+            not self.use_pp
+            or self.pp_handler is None
+            or not envs.VLLM_GFX906_PP_IPC
+            or not current_platform.is_rocm()
+            or self.is_encoder_decoder
+            or self.is_pooling_model
+        ):
+            return
+        ok = True
+        hidden_width = 0
+        dtype = self.model_config.dtype
+        try:
+            empty = self.model.make_empty_intermediate_tensors(
+                batch_size=1,
+                dtype=self.model_config.dtype,
+                device=self.device,
+            )
+            if not isinstance(empty, IntermediateTensors):
+                ok = False
+            elif list(empty.tensors.keys()) != ["hidden_states"]:
+                ok = False
+            else:
+                hidden = empty.tensors["hidden_states"]
+                if hidden.ndim != 2:
+                    ok = False
+                else:
+                    hidden_width = int(hidden.shape[1])
+                    dtype = hidden.dtype
+        except Exception:
+            ok = False
+        max_forward_tokens = int(
+            self.max_num_reqs * max(1, self.decode_query_len)
+        )
+        self.pp_handler.init_handoff(
+            max_forward_tokens=max_forward_tokens,
+            hidden_width=hidden_width,
+            dtype=dtype,
+            ok=ok,
+        )
+
+    def pp_ipc_eligible(
+        self, scheduler_output: SchedulerOutput, dummy_run: bool = False
+    ) -> bool:
+        if (
+            dummy_run
+            or self.is_encoder_decoder
+            or self.is_pooling_model
+            or self.pp_handler is None
+            or self.pp_handler.handoff is None
+        ):
+            return False
+        total = scheduler_output.total_num_scheduled_tokens
+        return 0 < total <= self.pp_handler.handoff.max_forward_tokens
 
     @property
     def dp_size(self) -> int:
@@ -2155,17 +2213,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             model_inputs["inputs_embeds"] = None
 
             # Prepare the intermediate tensors.
-            assert intermediate_tensors is not None
             assert self.intermediate_tensors is not None
             n = input_batch.num_tokens_after_padding
-            new_tensors = {
-                k: v[:n]
-                if dummy_run
-                else v[:n].copy_(intermediate_tensors.tensors[k][:n])
-                for k, v in self.intermediate_tensors.tensors.items()
-            }
+            if intermediate_tensors is None and self.pp_ipc_eligible(
+                scheduler_output, dummy_run
+            ):
+                # IPC pull writes straight into the persistent buffer the
+                # forward graph reads; no metadata, no TP all-gather, no copy.
+                self.pp_handler.handoff.pull_forward(
+                    self.intermediate_tensors.tensors["hidden_states"][:n]
+                )
+                new_tensors = {
+                    k: v[:n] for k, v in self.intermediate_tensors.tensors.items()
+                }
+            else:
+                assert intermediate_tensors is not None
+                new_tensors = {
+                    k: v[:n]
+                    if dummy_run
+                    else v[:n].copy_(intermediate_tensors.tensors[k][:n])
+                    for k, v in self.intermediate_tensors.tensors.items()
+                }
+                del intermediate_tensors
             model_inputs["intermediate_tensors"] = IntermediateTensors(new_tensors)
-            del intermediate_tensors
 
         # Update the EPLB meta.
         ubatch_slices = ubatch_state.slices if ubatch_state is not None else None
@@ -2263,6 +2333,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Non-last PP rank: return IntermediateTensors for sending.
             assert output_intermediate_tensors is not None
             assert self.pp_handler is not None
+            if self.pp_ipc_eligible(scheduler_output, dummy_run):
+                hidden = output_intermediate_tensors.tensors.get("hidden_states")
+                if hidden is None or len(output_intermediate_tensors.tensors) != 1:
+                    raise RuntimeError(
+                        "PP IPC handoff requires a single hidden_states "
+                        "intermediate tensor"
+                    )
+                self.pp_handler.handoff.publish_forward(hidden)
             return self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
             )

@@ -3517,6 +3517,46 @@ def free_shared_buffer(ptr: int) -> None:
     torch.ops._C_custom_ar.free_shared_buffer(ptr)
 
 
+def pp_handoff_publish_forward(
+    dst_ptr: int, sig_ptr: int, seq: int, src: torch.Tensor
+) -> None:
+    torch.ops._C_custom_ar.pp_handoff_publish_forward(
+        dst_ptr, sig_ptr, seq, src)
+
+
+def pp_handoff_pull_forward(
+    src_ptr: int, sig_ptr: int, seq: int, dst: torch.Tensor
+) -> None:
+    torch.ops._C_custom_ar.pp_handoff_pull_forward(
+        src_ptr, sig_ptr, seq, dst)
+
+
+def pp_handoff_publish_reverse(
+    dst_ptr: int,
+    sig_ptr: int,
+    seq: int,
+    sampled: torch.Tensor,
+    num_sampled: torch.Tensor,
+    num_rejected: torch.Tensor,
+    draft: torch.Tensor,
+) -> None:
+    torch.ops._C_custom_ar.pp_handoff_publish_reverse(
+        dst_ptr, sig_ptr, seq, sampled, num_sampled, num_rejected, draft)
+
+
+def pp_handoff_pull_reverse(
+    src_ptr: int,
+    sig_ptr: int,
+    seq: int,
+    sampled: torch.Tensor,
+    num_sampled: torch.Tensor,
+    num_rejected: torch.Tensor,
+    draft: torch.Tensor,
+) -> None:
+    torch.ops._C_custom_ar.pp_handoff_pull_reverse(
+        src_ptr, sig_ptr, seq, sampled, num_sampled, num_rejected, draft)
+
+
 # quick all reduce
 def init_custom_qr(rank: int, world_size: int, qr_max_size: int | None = None) -> int:
     return torch.ops._C_custom_ar.init_custom_qr(rank, world_size, qr_max_size)

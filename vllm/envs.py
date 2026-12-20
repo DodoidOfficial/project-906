@@ -1720,6 +1720,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Setting VLLM_GFX906_CUSTOM_AR=0 turns the whole custom path off and every
     # collective goes back to RCCL; that is the escape hatch.
     "VLLM_GFX906_CUSTOM_AR": lambda: os.environ.get("VLLM_GFX906_CUSTOM_AR", "1") == "1",
+    # IPC pull handoff for a two-stage pipeline (decode-sized payloads) on
+    # gfx906.  Replaces the gloo metadata + RCCL slice p2p + TP all-gather
+    # forward boundary and the three tiny NCCL token/draft broadcasts on the
+    # reverse boundary with a peer-memory ring; larger (prefill) payloads keep
+    # the existing tensor-dict path.  Escape hatch: set to 0.
+    "VLLM_GFX906_PP_IPC": lambda: os.environ.get("VLLM_GFX906_PP_IPC", "1") == "1",
     # Opt in to running GLM-5.3-Flash's REAL DSA sparse path on gfx906 (no
     # AITER). The indexer's kpool>1 path degrades to torch / in-tree Triton
     # fallbacks (fp8_mqa_logits_torch, deep_select_topk); without this the ROCm

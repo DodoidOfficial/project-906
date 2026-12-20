@@ -1131,6 +1131,20 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_custom_ar, custom_ar) {
       "(int, Tensor)");
   custom_ar.def("open_mem_handle(Tensor mem_handle) -> int");
   custom_ar.def("free_shared_buffer(int ptr) -> ()");
+  // Pipeline-parallel stage handoff (IPC pull).
+  custom_ar.def(
+      "pp_handoff_publish_forward(int dst_ptr, int sig_ptr, int seq, Tensor "
+      "src) -> ()");
+  custom_ar.def(
+      "pp_handoff_pull_forward(int src_ptr, int sig_ptr, int seq, Tensor! "
+      "dst) -> ()");
+  custom_ar.def(
+      "pp_handoff_publish_reverse(int dst_ptr, int sig_ptr, int seq, Tensor "
+      "sampled, Tensor num_sampled, Tensor num_rejected, Tensor draft) -> ()");
+  custom_ar.def(
+      "pp_handoff_pull_reverse(int src_ptr, int sig_ptr, int seq, Tensor! "
+      "sampled, Tensor! num_sampled, Tensor! num_rejected, Tensor! draft) -> "
+      "()");
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_custom_ar, CUDA, custom_ar) {
@@ -1155,6 +1169,14 @@ STABLE_TORCH_LIBRARY_IMPL(_C_custom_ar, CompositeExplicitAutograd, custom_ar) {
   custom_ar.impl("allocate_shared_buffer_and_handle",
                  TORCH_BOX(&allocate_shared_buffer_and_handle));
   custom_ar.impl("free_shared_buffer", TORCH_BOX(&free_shared_buffer));
+  custom_ar.impl("pp_handoff_publish_forward",
+                 TORCH_BOX(&pp_handoff_publish_forward));
+  custom_ar.impl("pp_handoff_pull_forward",
+                 TORCH_BOX(&pp_handoff_pull_forward));
+  custom_ar.impl("pp_handoff_publish_reverse",
+                 TORCH_BOX(&pp_handoff_publish_reverse));
+  custom_ar.impl("pp_handoff_pull_reverse",
+                 TORCH_BOX(&pp_handoff_pull_reverse));
 }
 
 STABLE_TORCH_LIBRARY_IMPL(_C_cache_ops, CPU, ops) {
