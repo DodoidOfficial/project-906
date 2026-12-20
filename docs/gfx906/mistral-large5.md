@@ -174,6 +174,34 @@ these batch sizes. Treat PP here as a capacity choice, and note that a
 single-request decode keeps both stages serialized, so it does not by itself
 overlap the drafter with the target.
 
+## Images: the last vision block must run in float32 under fp16 serving
+
+`--dtype float16` (the only fast precision on gfx906) makes the Mistral Large 5
+vision tower overflow at its final transformer block. Measured on real 256x256
+images with the fp32 reference: layer 29 reaches max |gate_up| 3.4e2,
+|activation| 1.4e4 and |down_proj| 8.8e4 against fp16's 65504 ceiling, while
+layers 0-28 stay under ~800. The burst is present in fp32 too, so it is the
+checkpoint's own outlier structure and not a kernel bug. In fp16 the inf
+propagates into the pre-projector RMSNorm, the image embeddings become NaN, and
+the model emits degenerate loops ("ente", then token 0 = `<unk>`, which the
+Mistral tool grammar rejects -> HTTP 500 / EngineDeadError). Uniform images
+(black/red/blue) stay below the ceiling, which is why only some screenshots
+tripped it.
+
+Fix: when the tower dtype is float16, the last vision block and the
+pre-projector norm are cast to float32; the normalized features are cast back
+to the model dtype right after the norm. Layers 0-28 stay fp16 and keep the
+gfx906 ViT flash-attention path; the fp32 last block's attention falls back to
+SDPA through a dtype guard in `MMEncoderAttention._forward_gfx906_fa`. Cost:
++0.02 GiB/rank, KV cache 997,407 -> 995,391 tokens (~0.2 %).
+
+Verified: red/blue/green/white probes, "thick red square outline on a white
+background, with a solid blue circle centered inside it", OCR of "HELLO 2026",
+and a long-context `describe_image` tool call. Note the upstream vLLM
+Mistral-native complex RoPE is correct for this checkpoint; HF's current
+transformers Pixtral rope (rotary-half split) is a different convention and
+degrades image understanding when applied to Mistral-native weights.
+
 ## The indexer K cache layout: flat, not 16x16 preshuffled
 
 The gfx906 paged indexer-logits path derived its cache layout from the block
