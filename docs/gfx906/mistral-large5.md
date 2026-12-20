@@ -244,6 +244,43 @@ mixed-prefill window (~59-66 aggregate, ~5 s TTFT). Verified: coherent chat,
 5/5 needle recall at 3,495 tokens, 49,033-token prompt OK, and an auto
 tool-choice request returns one well-formed tool call.
 
+## Higher concurrency: max-num-seqs 8, phase balancing, and a mixed-window livelock
+
+With `--max-num-seqs 8` (was 4) and balanced phase packing beyond
+`pack * pp_size`, TP4xPP2 short-prompt (44 tokens / 128 generated) aggregate
+decode at c=4/6/8 is:
+
+| concurrency | aggregate tok/s | per stream | max TTFT |
+|---|---:|---:|---:|
+| c=4 | 206-213 | 55-66 | 1.5-2.1 s |
+| c=6 | 246-261 | 41-55 | 2.2-2.3 s |
+| c=8 | 254-264 | 38-47 | 3.0-3.1 s |
+
+c=1/c=2 are unchanged within noise (106-110 / 134-136 tok/s). KV capacity is
+3,473,152 tokens (3.31x at 1M), -0.8 % versus max-num-seqs 4 from the larger
+max-num-reqs buffers; the IPC handoff forward slot grows to 442,368 B
+(`max_forward_tokens` 8 * 3 = 24). Long-prompt c=8 is prefill-window dominated
+(~97 aggregate, 7.0 s max TTFT) and uneven per request; c=4 long measured
+~75 agg.
+
+Two scheduler fixes were needed for this:
+
+- **Mixed-window livelock when the running set is full.** With
+  `VLLM_GFX906_MIXED_WINDOWS=1`, a newly waiting request while only decode
+  requests are running selects a prefill window (`_prefill_ready` included
+  `len(waiting) > 0`). If `max_num_seqs` (or KV capacity) prevents admitting
+  the waiting request, the prefill window skips the running decode requests,
+  schedules 0 tokens, and `_mw_work` only advances on non-empty steps, so the
+  scheduler stays in prefill mode forever emitting 0.05 ms empty steps
+  (observed 563k empty steps with 4 running / 2 waiting and GPU idle).
+  `_mixed_window_prefill_stalled` now falls back to decode after an empty
+  prefill window when only decode requests are running. With max-num-seqs 8,
+  c=10 (2 queued behind the 8 slots) completes in ~4 s without hanging.
+- **Phase packing beyond capacity.** `_gf_assign_phases` chose the *most*
+  loaded phase when all phases were at `pack`, so c=8 with `PP_PHASE_PACK=2`
+  stacked 6+2; it now balances the overflow (c=6 -> 3+3, c=8 -> 4+4) while
+  preserving the fill-to-pack behaviour at c=2/3/4.
+
 ## Pipeline partition: `22,18` balances the two stages
 
 With the default partition the 40 target layers split evenly (20/20), but the

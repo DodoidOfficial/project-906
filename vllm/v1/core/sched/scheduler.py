@@ -82,6 +82,29 @@ from vllm.v1.utils import record_function_or_nullcontext
 logger = init_logger(__name__)
 
 
+def _mixed_window_prefill_stalled(
+    mw_mode: str | None,
+    total_scheduled_tokens: int,
+    running: list,
+) -> bool:
+    """True when a prefill window scheduled nothing but decode work is waiting.
+
+    A prefill window can stall when waiting requests cannot be admitted (for
+    example max_num_seqs is full or KV capacity is exhausted) while the running
+    requests are all decoding. _mw_work only advances on non-empty steps, so
+    without falling back to decode the window would never switch back.
+    """
+    if mw_mode != "prefill" or total_scheduled_tokens != 0:
+        return False
+    has_decode = any(
+        r.num_computed_tokens >= r.num_prompt_tokens for r in running
+    )
+    has_prefill = any(
+        r.num_computed_tokens < r.num_prompt_tokens for r in running
+    )
+    return has_decode and not has_prefill
+
+
 class Scheduler(SchedulerInterface):
     def __init__(
         self,
@@ -1635,6 +1658,13 @@ class Scheduler(SchedulerInterface):
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
+        if _mixed_window_prefill_stalled(
+            self._mw_mode_now, total_num_scheduled_tokens, self.running
+        ):
+            # Do not leave the decode requests starved in a prefill window
+            # that cannot admit anything; try decode on the next step.
+            self._mw_mode = "decode"
+            self._mw_work = 0.0
         if self._gf_phase_pack > 0 and self._gf_pp_size > 1:
             self._gf_assign_phases()
         from vllm import gfx906_skew_log as _skew
@@ -1776,11 +1806,15 @@ class Scheduler(SchedulerInterface):
                 loads[ph] += 1
         for req in unassigned:
             cands = [i for i in range(pp) if loads[i] < pack]
-            if not cands:
-                cands = list(range(pp))
-            # Pack: fill an existing phase up to `pack` before opening an
-            # empty phase (c=2 -> one phase, c=3 -> 2+1, c=4 -> 2+2).
-            ph = min(cands, key=lambda i: (-loads[i], i))
+            if cands:
+                # Pack: fill an existing phase up to `pack` before opening an
+                # empty phase (c=2 -> one phase, c=3 -> 2+1, c=4 -> 2+2).
+                ph = min(cands, key=lambda i: (-loads[i], i))
+            else:
+                # Every phase already has `pack` requests; keep the extra
+                # requests balanced across phases instead of piling them onto
+                # one (c=6 with pack=2 -> 3+3, c=8 -> 4+4).
+                ph = min(range(pp), key=lambda i: (loads[i], i))
             loads[ph] += 1
             req._gf_phase = ph
             nxt = max(int(getattr(req, "next_decode_eligible_step", 0)),
