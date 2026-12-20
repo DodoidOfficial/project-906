@@ -435,6 +435,16 @@ short chat completion before declaring the service healthy.
 
 ## Other model notes
 
+### Mistral Large 5 (NemoChonk)
+
+The Mistral Large 5 support (32 GDP linear-attention + 8 sparse-MQA DSA
+blocks, latent MXFP4 MoE, MTP head) is documented in
+[`mistral-large5.md`](mistral-large5.md): the ROCm kernel fixes, tool-calling
+grammar/parser notes, TP4×PP2 partition (`22,18`), IPC pull handoff, the
+structured-output + async-spec-decode validation fix, mixed-window/phase-pack
+scheduler settings, and the tested `--max-num-seqs 8` / gmu 0.94 / 1M-context
+recipe.
+
 ### Gemma-4 (VL): per-layer attention backends, and which KV layout to use
 
 Gemma-4's 30 layers split into 25 `sliding_attention` (hd 256) and 5

@@ -58,8 +58,10 @@ for 3.49 concurrent full-context 1,048,576 sessions. In practice, four sessions 
 provided they *average* a context depth below ~915k tokens each.
 
 See [`docs/gfx906/running.md`](docs/gfx906/running.md) for additional configuration
-and model information, and [`docs/gfx906/glm53-flash.md`](docs/gfx906/glm53-flash.md)
-for GLM-5.3-Flash implementation and tuning notes.
+and model information, [`docs/gfx906/glm53-flash.md`](docs/gfx906/glm53-flash.md)
+for GLM-5.3-Flash implementation and tuning notes, and
+[`docs/gfx906/mistral-large5.md`](docs/gfx906/mistral-large5.md) for Mistral
+Large 5 (NemoChonk) implementation, PP/IPC handoff, and tuned serving notes.
 
 Users with short-context workloads may gain some performance, in both prefill and
 decode, by disabling DCP. With DCP disabled, total KV cache is approximately 900k
